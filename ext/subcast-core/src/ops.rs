@@ -2332,12 +2332,12 @@ async fn download_episode_audio(
     Ok(dest)
 }
 
-/// Whether the listener shares what SubCast makes (Settings, on by default).
+/// Whether the listener shares what SubCast makes (Settings, off by default).
 fn sharing_on(ctx: &CoreCtx) -> bool {
     db::get_setting(&ctx.db.lock(), "app").ok().flatten()
         .and_then(|r| serde_json::from_str::<Value>(&r).ok())
         .and_then(|s| s["shareTranscripts"].as_bool())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// What goes with a transcript to the shared library: titles, length, how it was made, its language, the cached
@@ -2634,7 +2634,7 @@ pub async fn share_translation(
             .flatten()
             .and_then(|r| serde_json::from_str::<Value>(&r).ok())
             .and_then(|s| s["shareTranscripts"].as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         (ep, t, items, made_by, on, install_id(&conn))
     };
     let episode_id = ep.id.as_str();
@@ -2716,7 +2716,7 @@ pub async fn share_guide(ctx: &CoreCtx, episode_id: &str, text: &str, model: &st
             .flatten()
             .and_then(|r| serde_json::from_str::<Value>(&r).ok())
             .and_then(|s| s["shareTranscripts"].as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         let _ = db::set_blob(&conn, &ep.id, "summary-from", "");
         (ep, on, install_id(&conn))
     };
@@ -2763,7 +2763,7 @@ pub async fn share_article(ctx: &CoreCtx, episode_id: &str, text: &str, model: &
             .flatten()
             .and_then(|r| serde_json::from_str::<Value>(&r).ok())
             .and_then(|s| s["shareTranscripts"].as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         let _ = db::set_blob(&conn, &ep.id, "article-from", "");
         (ep, on, install_id(&conn))
     };
@@ -2829,7 +2829,7 @@ pub async fn share_chapters(ctx: &CoreCtx, episode_id: &str, json: &str, model: 
             .flatten()
             .and_then(|r| serde_json::from_str::<Value>(&r).ok())
             .and_then(|s| s["shareTranscripts"].as_bool())
-            .unwrap_or(true);
+            .unwrap_or(false);
         let _ = db::set_blob(&conn, &ep.id, "chapters-from", "");
         (ep, on, install_id(&conn))
     };

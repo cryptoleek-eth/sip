@@ -1,7 +1,7 @@
 //! Shared subtitles (subcast.qiaomu.ai): before transcribing we ask whether someone else already
 //! shared this episode's subtitles, which skips the whole download + ASR pass; after transcribing
 //! we upload ours so later listeners skip it too. Reading is always on; uploading follows the
-//! "shareTranscripts" setting (default on). Uploads are anonymous: a random install id, no account.
+//! "shareTranscripts" setting (default off). Uploads are anonymous: a random install id, no account.
 use crate::model::{Episode, Segment, Transcript};
 use crate::net;
 use serde::{Deserialize, Serialize};

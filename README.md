@@ -96,7 +96,7 @@ shasum -a 256 Sip-macos-x86_64.dmg  # Intel
 ## 数据和隐私
 
 - 阅读进度、订阅、划线和笔记保存在 Mac 上的 SQLite 数据库。音视频订阅、字幕和模型默认与同机 SubCast 共用。订阅刷新、在线书源、微信读书同步和模型下载需要联网。
-- **社区共享默认开启。** Sip 会查询 SubCast 社区缓存。符合条件的字幕、导读、精读和 AI 图文卡片可能上传到共享服务。处理私密材料前，请避开这些功能。详见[共享逻辑](ext/sip-native/src/cards.rs)和[数据说明](SECURITY.md)。
+- **本开发分支默认关闭社区上传，已有设置保留。** Sip 会查询 SubCast 社区缓存。符合条件的字幕、导读、精读和 AI 图文卡片可能上传到共享服务。处理私密材料前，请避开这些功能。详见[共享逻辑](ext/sip-native/src/cards.rs)和[数据说明](SECURITY.md)。
 - 使用在线翻译、云端转写或 AI 伴读时，所选内容、音频或上下文会发送给相应服务。只把本机 MCP 的访问令牌交给你信任的客户端。
 
 ## 从源码运行
@@ -169,7 +169,7 @@ Sip 自有代码使用 [AGPL-3.0-only](LICENSE)。第三方组件、字体、书
 - Search bilingual transcripts and click a line to replay it. Save words with their context or send them to Anki.
 - Drop an EPUB or PDF onto the bookshelf. Turn a highlight into a poster, search with `⌘K` or let Random Walk bring back a forgotten passage.
 
-**Privacy and costs.** Reading history and notes are stored locally. Sip shares media data with the local SubCast installation by default. Community sharing is on by default. Eligible transcripts, guides, deep reads and AI card decks may be uploaded to SubCast. Avoid those features for confidential material. Translation and AI providers may receive the selected text and context. Cloud transcription sends audio. Local CLI agents may still use paid cloud services. Local transcription requires a model download.
+**Privacy and costs.** Reading history and notes are stored locally. Sip shares media data with the local SubCast installation by default. In this development branch, community uploads default to off. Existing settings still apply and community lookups remain enabled. Eligible transcripts, guides, deep reads and AI card decks may be uploaded to SubCast. Avoid those features for confidential material. Translation and AI providers may receive the selected text and context. Cloud transcription sends audio. Local CLI agents may still use paid cloud services. Local transcription requires a model download.
 
 **Build from source.** Follow the [commands above](#从源码运行) with NSH 0.9.0, Rust 1.99.1, CMake, Python 3 and Xcode Command Line Tools. `subcast-core` and its offline dictionary are bundled directly inside the Sip repository (`ext/subcast-core/`), requiring no sibling checkout. The setup script verifies bundled assets and creates a six-entry sample catalog without third-party reviews or covers. Some tests use the network. See the [build notes](CONTRIBUTING.md), [security policy](SECURITY.md) and [third-party notices](NOTICE.md). Sip’s own code is licensed under [AGPL-3.0-only](LICENSE).
 

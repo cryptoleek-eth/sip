@@ -195,7 +195,7 @@ pub fn defaults_json() -> Value {
     for (k, v) in kvs {
         m.insert((*k).into(), v.clone());
     }
-    m.insert("shareTranscripts".into(), true.into());
+    m.insert("shareTranscripts".into(), false.into());
     m.insert("sync".into(), json!({
         "cloudEnabled": false,
         "cloudUrl": "",
@@ -743,6 +743,11 @@ pub fn resolve_tts_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn community_uploads_default_off() {
+        assert_eq!(defaults_json()["shareTranscripts"], json!(false));
+    }
 
     #[test]
     fn get_and_set_path_preserves_unknown_fields() {
