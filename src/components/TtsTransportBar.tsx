@@ -37,6 +37,8 @@ export interface TtsTransportBarProps {
   onClose: () => void;
   /** Called when user clicks Locate/Return-to-reading */
   onLocate?: () => void;
+  showingOriginal?: () => boolean;
+  onToggleOriginal?: () => void;
   /** Optional "Read from current page" action (shown when user browsed away) */
   onReadFromHere?: () => void;
   /** Called when user clicks Restart from beginning */
@@ -271,6 +273,16 @@ export function TtsTransportBar(props: TtsTransportBarProps) {
 
         {/* Right Controls: Locate/Follow + Optional Read-Here + Settings + Stop */}
         <View class="flex-row items-center gap-1">
+          <If when={Boolean(props.onToggleOriginal)}>
+            <View testID="article-toggle-original" role="button"
+              class="h-7 px-2 rounded-md justify-center hover:bg-accent"
+              style={{ cursor: "pointer" }}
+              onPress={() => props.onToggleOriginal?.()}>
+              <Text class="text-[12px] text-muted-foreground">
+                {props.showingOriginal?.() ? "回到朗读" : "查看原文"}
+              </Text>
+            </View>
+          </If>
           {/* Permanent Follow / Locate Control (never shifts layout) */}
           <View
             testID="read-follow"

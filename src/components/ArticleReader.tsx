@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Popup 在根层显示菜单。SelectionBar 传递原始文章、上下文和选区起点。WordCard 提供选词与语境收藏。WalkView 提供漫步返回按钮。SipTooltip 提供自定义图标悬停提示。SIP_ACCENT 提供品牌橙。bilingual 提供段落双语合成，articleImages 提供文档内联图片归一化与全屏灯箱入口，AdaptiveMediaGrid 提供自适应自然比例画廊，SocialVideoPlayer 提供行内视频播放，HnReaderPane 提供 Hacker News 原文×速读×评论双核阅读。depends on nsh primitives (AudioPlayer, Clipboard, openUrl, Overlay), TextView/Input from "nsh/base", appStore, fonts, socialMeta (incl. formatDisplaySocialHandle), textHighlights, Icons, MediaCardDeckPanel, SipPixelFriend, ReadingType
- * [OUTPUT]: 用收藏夹保存文章，非中文文章/动态与引用自动双语对照（失败或空返回时就近展示行内重试/AI 设置/仅看原文恢复条，零静默吞错），支持微博截断长文与引用按需展开（`/social/weibo-hydrate`）、行内视频播放、外链抓全文与 Hacker News 双核精读，正文/外链/问答图片点击直达全局 MediaLightbox。 exports ArticleReader with Readwise-style header, custom toolbar tooltips, persistent in-article TextView highlights, anchored selection pill, and 3-tab Inspector (AI 对话 | 卡片 | 摘录笔记)
+ * [OUTPUT]: 用收藏夹保存文章，非中文文章/动态与引用自动双语对照（失败或空返回时就近展示行内重试/AI 设置/仅看原文恢复条，零静默吞错），支持微博截断长文与引用按需展开（`/social/weibo-hydrate`）、行内视频播放、外链抓全文与 Hacker News 双核精读，正文/外链/问答图片点击直达全局 MediaLightbox。 exports ArticleReader with synchronized read-aloud sentences, Readwise-style header, custom toolbar tooltips, persistent in-article TextView highlights, anchored selection pill, and 3-tab Inspector (AI 对话 | 卡片 | 摘录笔记)
  * [POS]: 信息流或正文加载时先显示骨架。加载结束仍未选文时显示阅读提示。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -13,6 +13,8 @@ import {
   computed,
   effect,
   Image,
+  List,
+  type ListRef,
   openUrl,
   Overlay,
   Scroll,
@@ -25,6 +27,7 @@ import {
 import { colorScheme } from "nsh";
 import { Menu } from "nsh/desktop";
 import { SelectionBar,selectionAction } from "./SelectionTools";
+import { isVerticalWheelIntent } from "../utils/scrollFollowIntent";
 import { TtsTransportBar } from "./TtsTransportBar";
 import { resolveActiveTtsProfile } from "../utils/ttsCatalog";
 import { sipTts } from "../utils/ttsController";
@@ -326,6 +329,29 @@ export function ArticleReader(props: { hideSidebarToggle?: boolean } = {}) {
   const readProgress = signal(0);
   const ARTICLE_TTS_OWNER = "article-reader";
   const ttsOpen = signal(false);
+  const originalDuringSpeech = signal(false);
+  const showSentences = computed(() =>
+    ttsOpen() && sipTts.isOwner(ARTICLE_TTS_OWNER) && !originalDuringSpeech()
+  );
+  let sentenceList: ListRef | undefined;
+  function locateSentence() {
+    if (!sipTts.isOwner(ARTICLE_TTS_OWNER)) return;
+    originalDuringSpeech.set(false);
+    const index = sipTts.index();
+    if (index >= 0 && index < sipTts.items().length) {
+      sentenceList?.scrollToIndex({ index, viewPosition: 0.35, animated: false });
+    }
+  }
+
+  // React to the actual queue index, including paused seeks and saved positions.
+  effect(() => {
+    if (!showSentences() || !sipTts.follow()) return;
+    const index = sipTts.index();
+    const timer = setTimeout(() => {
+      if (showSentences() && sipTts.follow() && index === sipTts.index()) locateSentence();
+    }, 0);
+    cleanup(() => clearTimeout(timer));
+  });
   const ttsLoading = computed(() => ttsOpen() && sipTts.isOwner(ARTICLE_TTS_OWNER) && sipTts.state() === "loading");
   const ttsPlaying = computed(() => ttsOpen() && sipTts.isOwner(ARTICLE_TTS_OWNER) && sipTts.state() === "playing");
   let player: AudioPlayer | null = null;
@@ -500,6 +526,8 @@ export function ArticleReader(props: { hideSidebarToggle?: boolean } = {}) {
       return;
     }
 
+    selectedText.set("");
+    originalDuringSpeech.set(false);
     ttsOpen.set(true);
     sipTts.start({
       ownerId: ARTICLE_TTS_OWNER,
@@ -1808,12 +1836,64 @@ export function ArticleReader(props: { hideSidebarToggle?: boolean } = {}) {
       <If when={ttsOpen() && Boolean(activeArticle())}>
         <TtsTransportBar
           onClose={stopTts}
+          onLocate={locateSentence}
+          showingOriginal={originalDuringSpeech}
+          onToggleOriginal={() => {
+            if (originalDuringSpeech()) {
+              sipTts.setFollow(true);
+              locateSentence();
+            } else {
+              sipTts.markManualScroll();
+              originalDuringSpeech.set(true);
+            }
+          }}
           onRestart={() => startArticleReadAloud({ fromStart: true })}
         />
       </If>
 
-      {/* Main Article Scroll Canvas */}
+      {/* Keep the formatted article mounted at its original scroll position. */}
+      <If when={showSentences()}>
+        <List
+          testID="article-sentences"
+          class="flex-1 bg-background"
+          contentClass="px-8 py-8"
+          ref={(r: ListRef) => { sentenceList = r; }}
+          each={sipTts.items()}
+          estimatedItemSize={88}
+          keyExtractor={(_, i) => String(i)}
+          initialScrollIndex={Math.max(0, Math.min(sipTts.index(), sipTts.items().length - 1))}
+          onScrollDragStart={() => sipTts.markManualScroll()}
+          onWheel={(e: any) => {
+            if (!e?.ctrlKey && isVerticalWheelIntent({ deltaX: e?.deltaX, deltaY: e?.deltaY ?? 1 })) {
+              sipTts.markManualScroll();
+            }
+          }}
+        >
+          {(item, i) => (
+            <View class="items-center py-0.5">
+              <View
+                testID={"article-sentence-" + i()}
+                role="button"
+                style={{ maxWidth: sipSettings().maxWidth, cursor: "pointer" }}
+                class={sipTts.index() === i()
+                  ? "w-full rounded-lg px-4 py-2 bg-sip-dot/12"
+                  : "w-full rounded-lg px-4 py-2 hover:bg-accent"}
+                onPress={() => {
+                  sipTts.playIndex(i());
+                  sipTts.setFollow(true);
+                }}
+              >
+                <Text
+                  class={sipTts.index() === i() ? SIP_ACCENT.text : "text-foreground"}
+                  style={editorialTextStyles().root}
+                >{item().text}</Text>
+              </View>
+            </View>
+          )}
+        </List>
+      </If>
       <Scroll
+        style={{ display: showSentences() ? "none" : "flex" }}
         class={
           companionPrefs().articlePaper === "paper"
             ? "flex-1 bg-[#FBF8F1] dark:bg-[#141311]"
