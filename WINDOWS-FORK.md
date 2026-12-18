@@ -2,6 +2,12 @@
 
 This branch tracks our changes to Sip v0.3.8. The fork's main branch is a mirror. Review incoming changes before merging main into dev. The upstream download buttons in README lead to the original publisher's binaries.
 
+## Windows zoom
+
+Hold Ctrl and roll the wheel over the article or sidebar to resize the entire interface. Ctrl+plus, Ctrl+minus and Ctrl+0 enlarge, shrink and reset. Zoom ranges from 80% to 180% and is saved in window-zoom.txt under SIP_DATA_DIR or the local SipDev application folder. Embedded web content may consume its own wheel events.
+
+The preparation script below verifies the NSH 0.9.0 Windows crate, extracts a project-local copy and generates a Cargo path override for this checkout. It leaves the shared Cargo registry intact. Use Python 3.12 or newer. Run the script again after changing the zoom implementation.
+
 ## Try a subscription
 
 - In the media subscription screen, paste a public YouTube channel URL. The fork requests all recent uploads, including Shorts. Existing subscription identifiers stay the same. If the channel feed fails, Sip can fall back to the long-form playlist.
@@ -17,6 +23,7 @@ Community uploads default to off in dev. A pre-existing shareTranscripts value s
 Use the Windows prerequisites in README, NSH 0.9.0, MSVC, CMake, Python, Rust 1.99.1 and libclang 18. Set LIBCLANG_PATH to the folder containing libclang.dll.
 
 ~~~powershell
+python windows-zoom/prepare.py
 python scripts/pack-hackerbooks.py --sample
 nsh check
 ~~~

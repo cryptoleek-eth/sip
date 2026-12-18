@@ -1,4 +1,5 @@
 .nsh/
+/.cargo/config.toml
 target/
 node_modules/
 .DS_Store
