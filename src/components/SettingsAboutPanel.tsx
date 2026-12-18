@@ -48,7 +48,7 @@ import {
 import { SipBrewLogo } from "./SipArt";
 import { SipButton } from "./SipButton";
 import { bilibiliAuth, openBilibiliLogin, refreshBilibiliAuthStatus } from "./BilibiliLoginDialog";
-import { openYouTubeLogin, refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
+import { windowsYouTube, openWindowsYouTubeLogout, openYouTubeLogin, refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
 import { isLabEnabled, LAB_ITEMS, labsUnlocked, setLabEnabled, unlockLabs } from "../utils/labs";
 
 const SHORTCUTS = [
@@ -227,6 +227,7 @@ export function SettingsGeneralSection() {
     if (ytSigningOut()) return;
     ytSigningOut.set(true);
     try {
+      if (windowsYouTube) return openWindowsYouTubeLogout();
       await sipApi.youtubeSignOut();
       youtubeSignedIn.set(false);
       notify("已退出 YouTube 登录");
@@ -414,7 +415,7 @@ export function SettingsGeneralSection() {
               </If>
             </View>
             <Text class="text-[12px] leading-[18px] text-muted-foreground">
-              登录后可在「发现 → 视频与播客」一键导入已订阅频道、搜索频道与单条视频，并在代理节点触发机器人验证时自动复用会话。凭证仅保存在本机。
+              {windowsYouTube ? "在本机 YouTube 网页确认登录后，可在「发现 → 视频与播客」选择并导入频道。独立播放与转写工具不会获得网页登录凭证。" : "登录后可在「发现 → 视频与播客」一键导入已订阅频道、搜索频道与单条视频，并在代理节点触发机器人验证时自动复用会话。凭证仅保存在本机。"}
             </Text>
           </View>
           <If

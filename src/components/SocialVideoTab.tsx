@@ -14,7 +14,7 @@ import { Download, Ellipsis, Ico, Play, Plus, RefreshCw, Search, Trash2, Tv } fr
 import { PlatformIcon } from "./PlatformIcon";
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
-import { openYouTubeLogin, refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
+import { windowsYouTube, openWindowsChannels, openWindowsYouTubeLogout, openYouTubeLogin, refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
 
 export type ManagedVideoPlatform = "youtube" | "bilibili";
 
@@ -103,6 +103,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
     signingOut.set(true);
     try {
       if (isYt()) {
+        if (windowsYouTube) return openWindowsYouTubeLogout();
         await sipApi.youtubeSignOut();
         youtubeSignedIn.set(false);
         notify("已退出 YouTube 登录态");
@@ -182,7 +183,11 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
     }
   }
 
-  async function openImportModal() {
+  async function openImportModal(channels?: ImportAccountItem[]) {
+    if (windowsYouTube && isYt() && !channels) {
+      openWindowsChannels(items => void openImportModal(items));
+      return;
+    }
     if (!isConnected()) {
       if (isYt()) {
         openYouTubeLogin(() => void openImportModal());
@@ -199,6 +204,11 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
     importPage.set(1);
     importHasMore.set(false);
     importTotal.set(0);
+    if (channels) {
+      importItems.set(channels);
+      importTotal.set(channels.length);
+      return;
+    }
     await loadImportPage(1, false);
   }
 
@@ -330,7 +340,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
               </View>
               <Text class="text-[12px] text-muted-foreground">
                 {isYt()
-                  ? "登录后可一键导入你的 YouTube 订阅频道、搜索频道与单视频，并在代理触发机器人验证时自动复用会话。"
+                  ? windowsYouTube ? "确认网页登录后，点击「导入订阅」选择频道。登录不会自动添加频道。" : "登录后可一键导入你的 YouTube 订阅频道、搜索频道与单视频，并在代理触发机器人验证时自动复用会话。"
                   : "扫码登录后可搜索 UP 主与视频、一键导入关注列表，并解锁 B 站高清播放流与官方/AI 字幕精读。"}
               </Text>
             </View>
@@ -344,7 +354,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
                   testID={`social-${props.platform}-login-btn`}
                   size="sm"
                   variant="primary"
-                  label={isYt() ? "登录 YouTube" : "扫码登录 B 站"}
+                  label={isYt() ? windowsYouTube ? "检测 / 登录 YouTube" : "登录 YouTube" : "扫码登录 B 站"}
                   onPress={handleOpenLogin}
                 />
               }

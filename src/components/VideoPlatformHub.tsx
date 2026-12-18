@@ -13,7 +13,7 @@ import { bilibiliAuth, openBilibiliLogin, refreshBilibiliAuthStatus } from "./Bi
 import { Check, Clapperboard, Download, Ico, Plus, Search, Tv } from "./Icons";
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
-import { openYouTubeLogin, refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
+import { windowsYouTube, openWindowsChannels, openYouTubeLogin, refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
 
 type VideoPlatform = "youtube" | "bilibili";
 type SearchMode = "channel" | "video";
@@ -136,7 +136,11 @@ export function VideoPlatformHub(props: {
     await handleSubscribeUrl(item.feedUrl, item.title);
   }
 
-  async function openImportModal(targetPlatform: VideoPlatform) {
+  async function openImportModal(targetPlatform: VideoPlatform, channels?: ImportAccountItem[]) {
+    if (windowsYouTube && targetPlatform === "youtube" && !channels) {
+      openWindowsChannels(items => void openImportModal("youtube", items));
+      return;
+    }
     platform.set(targetPlatform);
     const authed =
       targetPlatform === "youtube" ? Boolean(youtubeSignedIn()) : Boolean(bilibiliAuth()?.signedIn);
@@ -156,6 +160,11 @@ export function VideoPlatformHub(props: {
     importPage.set(1);
     importHasMore.set(false);
     importTotal.set(0);
+    if (channels) {
+      importItems.set(channels);
+      importTotal.set(channels.length);
+      return;
+    }
     await loadImportPage(targetPlatform, 1, false);
   }
 
