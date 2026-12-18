@@ -1,0 +1,41 @@
+# Windows development branch
+
+This branch tracks our changes to Sip v0.3.8. The fork's main branch is a mirror. Review incoming changes before merging main into dev. The upstream download buttons in README lead to the original publisher's binaries.
+
+## Try a subscription
+
+- In the media subscription screen, paste a public YouTube channel URL. The fork requests all recent uploads, including Shorts. Existing subscription identifiers stay the same. If the channel feed fails, Sip can fall back to the long-form playlist.
+- In social subscriptions, paste a creator URL such as https://www.tiktok.com/@creator or https://www.douyin.com/user/SEC_UID. This converts the creator path to an RSSHub route. A working RSSHub server is required. The configured server receives the creator identifier. A 403 response means the server refused the request. Open the original platform for videos that require sign-in or do not play inline.
+- This does not implement a general TikTok or Douyin player or guarantee historical Shorts backfill.
+
+## Privacy for a first run
+
+Community uploads default to off in dev. A pre-existing shareTranscripts value still takes precedence. Community lookups, feed refreshes and cloud providers can still access the network. Use separate SIP_DATA_DIR and SUBCAST_DATA_DIR folders, and try a public channel before entering credentials. Some API keys are stored locally as plain JSON.
+
+## Rebuild
+
+Use the Windows prerequisites in README, NSH 0.9.0, MSVC, CMake, Python, Rust 1.99.1 and libclang 18. Set LIBCLANG_PATH to the folder containing libclang.dll.
+
+~~~powershell
+python scripts/pack-hackerbooks.py --sample
+nsh check
+~~~
+
+If icon crates pull in both nsh-core 0.10.0 and 0.9.0, align the generated workspace to the version required by NSH 0.9.0. This adjustment is specific to that toolchain.
+
+~~~powershell
+cargo update --manifest-path .nsh/rust-describe/Cargo.toml -p nsh-core@0.10.0 --precise 0.9.0
+nsh check
+~~~
+
+~~~powershell
+cargo test --locked --manifest-path ext/subcast-core/Cargo.toml --lib -- feeds:: community_uploads_default_off
+cargo test --locked --manifest-path ext/sip-native/Cargo.toml --lib creator_profiles_only
+nsh package --target windows
+~~~
+
+The package is created in .nsh/out. Keep the executable and its companion files together. The optional live test below contacts a public YouTube channel and expects recent Shorts to be present.
+
+~~~powershell
+cargo test --locked --manifest-path ext/sip-native/Cargo.toml --test live_shorts -- --ignored --nocapture
+~~~
