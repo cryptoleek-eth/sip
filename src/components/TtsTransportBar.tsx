@@ -1,12 +1,12 @@
 /**
  * [INPUT]: depends on nsh primitives (cleanup, PanResponder, signal, Text, View), appStore, ttsCatalog, ttsController, Icons, PlaybackControls, Popup, SipSpinner, SipTooltip, TtsVoicePopover
- * [OUTPUT]: exports TtsTransportBar zero-jitter unified read-aloud bar with sentence slider (drag preview, release commit), paused seeking, permanent follow/locate control, searchable voice picker, and live rate switching
+ * [OUTPUT]: Uses platform-specific system voices; exports TtsTransportBar zero-jitter unified read-aloud bar with sentence slider (drag preview, release commit), paused seeking, permanent follow/locate control, searchable voice picker, and live rate switching
  * [POS]: Shared read-aloud transport bar mounted in BookReaderWorkspace, ArticleReader, and DeepReader
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { cleanup, PanResponder, signal, Text, View } from "nsh";
 import { openSettingsPage, updateSipTypography } from "../store/appStore";
-import { formatTtsVoiceLabel, type TtsProfile } from "../utils/ttsCatalog";
+import { loadSystemVoices, systemVoices, formatTtsVoiceLabel, type TtsProfile } from "../utils/ttsCatalog";
 import { sipTts } from "../utils/ttsController";
 import { SIP_ACCENT, SIP_BACKDROP } from "../utils/tokens";
 import {
@@ -26,7 +26,7 @@ import { RateMenu } from "./PlaybackControls";
 import { Popup, popupAnchor } from "./Popup";
 import { SipSpinner } from "./SipArt";
 import { SipTooltip } from "./SipTooltip";
-import { ensureMacVoicesLoaded, sharedMacVoices, TtsVoicePopover } from "./TtsVoicePopover";
+import { TtsVoicePopover } from "./TtsVoicePopover";
 
 export interface TtsTransportBarProps {
   /** Compact layout for side-panel readers like DeepReader */
@@ -85,7 +85,7 @@ export function TtsTransportBar(props: TtsTransportBarProps) {
 
   const voiceLabel = () => {
     const prof = sipTts.profile();
-    return formatTtsVoiceLabel(prof.engine, prof.voice, sharedMacVoices());
+    return formatTtsVoiceLabel(prof.engine, prof.voice, systemVoices());
   };
 
   const previewFraction = () => {
@@ -151,7 +151,7 @@ export function TtsTransportBar(props: TtsTransportBarProps) {
             tooltip={<SipTooltip label="切换音色与引擎" disabled={voiceOpen} />}
             style={{ cursor: "pointer" }}
             onPress={() => {
-              ensureMacVoicesLoaded();
+              loadSystemVoices();
               voiceOpen.update((v) => !v);
             }}
             class="flex-row items-center gap-1.5 rounded-lg border border-border bg-card px-2 h-7 hover:bg-accent active:opacity-75 max-w-[152px]"

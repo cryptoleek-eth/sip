@@ -1,9 +1,11 @@
 /**
- * [INPUT]: depends on sipApi from ../api/client, unifiedSettings from ../store/appStore, and MacOsVoiceItem from ../types
+ * [INPUT]: OS platform, installed system voices, sipApi from ../api/client, unifiedSettings from ../store/appStore, and MacOsVoiceItem from ../types
  * [OUTPUT]: exports TTS_VOICE_CATALOG, OPENAI_VOICES, TtsProfile, TtsRecentChoice, ttsPreviewTextForVoice, voice label resolution, recent-choice LRU management (max 8, credential-free), and unified TTS settings persistence
  * [POS]: Single source of truth for TTS voice catalogs, active profile resolution, preview sample copy, and recent voice history across SettingsVoicePanel, TtsVoicePopover, and SipTtsController
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import { signal } from "nsh";
+import { platform } from "os";
 import { sipApi } from "../api/client";
 import { unifiedSettings } from "../store/appStore";
 import type { MacOsVoiceItem } from "../types";
@@ -34,6 +36,47 @@ export interface TtsRecentChoice {
   model?: string;
   baseUrl?: string;
   resource?: string;
+}
+
+export const WINDOWS_TTS = platform() === "windows";
+export const SYSTEM_ENGINE = WINDOWS_TTS ? "system" : "macos";
+export const systemVoices = signal<MacOsVoiceItem[]>([]);
+export const loadingVoices = signal(false);
+
+export function windowsVoiceId(value: unknown): string {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (/^(Samantha|Tingting)$|_bigtts$|Neural$/i.test(name)) return "";
+  const installed = systemVoices();
+  return !installed.length || installed.some(v => v.id === name) ? name : "";
+}
+
+export function loadSystemVoices(): void {
+  if (loadingVoices() || systemVoices().length) return;
+  loadingVoices.set(true);
+  // The original IPC name is retained for compatibility with older builds.
+  void sipApi.listMacOsVoices()
+    .then(r => systemVoices.set(r.voices ?? []))
+    .catch(() => {})
+    .finally(() => loadingVoices.set(false));
+}
+
+export function systemVoiceOptions(): TtsVoiceOption[] {
+  const options = systemVoices().map(v => ({
+    id: v.id,
+    label: WINDOWS_TTS
+      ? v.name.replace(/^Microsoft /, "").replace(/ Desktop$/, "") + " · " + v.lang
+      : v.name + " · " + v.lang + (v.quality === "premium" ? " (Premium)" : v.quality === "enhanced" ? " (Enhanced)" : ""),
+  }));
+  if (WINDOWS_TTS) options.unshift({ id: "", label: "自动选择（中英文）" });
+  return options;
+}
+
+export function speechUrl(path: string): string {
+  if (/^[a-z]:[\\/]/i.test(path)) {
+    const tail = path.slice(3).split(/[\\/]/).map(part => encodeURIComponent(part)).join("/");
+    return "file:///" + path.slice(0, 2) + "/" + tail;
+  }
+  return path.startsWith("file://") ? path : "file://" + path;
 }
 
 const MAX_RECENT = 8;
@@ -209,6 +252,7 @@ export function ttsPreviewTextForVoice(engine: string, voice: string): string {
   const v = voice.trim();
   if (
     /^en[-_]/i.test(v) ||
+    (engine === "system" && (!voice || systemVoices().some(item => item.id === voice && item.lang.startsWith("en")))) ||
     (engine === "elevenlabs" && ENGLISH_VOICE_IDS.has(v))
   ) {
     return TTS_PREVIEW_EN;
@@ -221,6 +265,8 @@ export function cleanTtsChoice(value: unknown): TtsRecentChoice | null {
   const raw = value as Record<string, unknown>;
   const engine = typeof raw.engine === "string" ? raw.engine.trim() : "";
   if (!engine || engine.length > 64) return null;
+  if (WINDOWS_TTS && engine === "macos") return { engine: "system", voice: "" };
+  if (WINDOWS_TTS && engine === "system") return { engine, voice: windowsVoiceId(raw.voice) };
   const voice = typeof raw.voice === "string" ? raw.voice.trim().slice(0, 256) : "";
   const choice: TtsRecentChoice = { engine, voice };
   if (typeof raw.model === "string" && raw.model.trim() && raw.model.length <= 256) {
@@ -274,11 +320,16 @@ export function prependRecentChoice(existing: unknown, profile: TtsProfile): { l
 export function resolveActiveTtsProfile(): TtsProfile {
   const u = unifiedSettings();
   const sub = (u?.subcast ?? {}) as Record<string, unknown>;
-  const rawEngine = typeof sub.ttsEngine === "string" && sub.ttsEngine.trim() ? sub.ttsEngine.trim() : "edge";
-  const engine = rawEngine === "system" ? "macos" : rawEngine;
+  const rawEngine = typeof sub.ttsEngine === "string" && sub.ttsEngine.trim() ? sub.ttsEngine.trim() : WINDOWS_TTS ? "system" : "edge";
+  const engine = rawEngine === "system" || rawEngine === "macos" ? SYSTEM_ENGINE : rawEngine;
   const preset = u?.ttsPresets?.find((p) => p.id === engine);
   const services = (sub.ttsServices as Record<string, Record<string, unknown>> | undefined) ?? {};
   const svc = services[engine] ?? services[rawEngine] ?? {};
+  if (WINDOWS_TTS && engine === "system") {
+    // Global ttsVoice may be an unrelated provider's ID even on fresh installs.
+    const saved = windowsVoiceId(services.system?.voice);
+    return { engine, protocol: "system", voice: saved };
+  }
   const voice =
     (typeof svc.voice === "string" && svc.voice.trim()) ||
     (typeof sub.ttsVoice === "string" && sub.ttsVoice.trim()) ||
@@ -300,6 +351,7 @@ export function getRecentTtsChoices(): TtsRecentChoice[] {
 }
 
 export function engineDisplayName(engine: string): string {
+  if (WINDOWS_TTS && (engine === "system" || engine === "macos")) return "Windows 本机";
   const preset = unifiedSettings()?.ttsPresets?.find((p) => p.id === engine);
   if (preset?.name) return preset.name.split("（")[0].split("(")[0].trim();
   return TTS_ENGINE_LABELS[engine] || engine;
@@ -311,6 +363,9 @@ export function formatTtsVoiceLabel(
   macVoices: MacOsVoiceItem[] = []
 ): string {
   const engLabel = engineDisplayName(engine);
+  if (WINDOWS_TTS && (engine === "system" || engine === "macos")) {
+    return engLabel + " · " + (voice.replace(/^Microsoft /, "").replace(/ Desktop$/, "") || "自动");
+  }
   if (!voice) return `${engLabel} · 默认`;
   if (engine === "macos" || engine === "system") {
     const found = macVoices.find((v) => v.id === voice || v.name === voice);

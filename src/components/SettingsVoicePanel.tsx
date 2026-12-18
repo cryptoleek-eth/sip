@@ -1,6 +1,6 @@
 /**
  * [INPUT]: recognition 读取本机默认模型。SIP_ACCENT 提供品牌橙。SettingsSegmentedTabs 与 SettingsSecretField 提供子标签切换与已保存密钥安全态。depends on nsh primitives (AudioPlayer, cleanup, computed, effect, signal, Text, View), Input from "nsh/base", sipApi, appStore, ttsCatalog (TTS_VOICE_CATALOG, persistTtsProfile, ttsPreviewTextForVoice), Icons, SipArt (SipSpinner), SipButton, SipTooltip
- * [OUTPUT]: exports SettingsVoicePanel (ASR + TTS sub-tabs), SettingsAsrSection (local/cloud tabbed switcher), and SettingsTtsSection with state hydration, saved-key masking, click-to-preview voice chips with sequence-token cancellation, and automatic persistence on ready engines
+ * [OUTPUT]: Windows installed voice picker; exports SettingsVoicePanel (ASR + TTS sub-tabs), SettingsAsrSection (local/cloud tabbed switcher), and SettingsTtsSection with state hydration, saved-key masking, click-to-preview voice chips with sequence-token cancellation, and automatic persistence on ready engines
  * [POS]: Mounted as Settings › 语音与朗读 inside SettingsView
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -16,6 +16,7 @@ import {
 import { COHERE_ID, recognition } from "../store/transcription";
 import { SIP_ACCENT } from "../utils/tokens";
 import {
+  WINDOWS_TTS, loadSystemVoices, systemVoiceOptions, resolveActiveTtsProfile, speechUrl, windowsVoiceId,
   persistTtsProfile,
   TTS_VOICE_CATALOG,
   ttsPreviewTextForVoice,
@@ -358,15 +359,11 @@ export function SettingsTtsSection() {
     const s = sub();
     if (hydrated || !unifiedSettings()) return;
     hydrated = true;
-    const eng = typeof s.ttsEngine === "string" && s.ttsEngine ? s.ttsEngine : "edge";
+    const profile = resolveActiveTtsProfile();
+    const eng = WINDOWS_TTS ? profile.engine : (typeof s.ttsEngine === "string" && s.ttsEngine ? s.ttsEngine : "edge");
     selectedEngine.set(eng);
-    const ttsServices = (s.ttsServices as Record<string, Record<string, unknown>> | undefined) ?? {};
-    const savedVoice =
-      (typeof ttsServices[eng]?.voice === "string" && String(ttsServices[eng].voice)) ||
-      (typeof s.ttsVoice === "string" && s.ttsVoice) ||
-      unifiedSettings()?.ttsPresets?.find((t) => t.id === eng)?.voice ||
-      "zh-CN-YunxiNeural";
-    selectedVoice.set(savedVoice);
+    if (WINDOWS_TTS && eng === "system") loadSystemVoices();
+    selectedVoice.set(profile.voice);
     if (typeof s.ttsRate === "number" && s.ttsRate > 0) {
       ttsRate.set(s.ttsRate);
     }
@@ -411,6 +408,7 @@ export function SettingsTtsSection() {
   const activeCatalog = computed(() => TTS_VOICE_CATALOG[selectedEngine()]);
 
   const voiceSuggestions = computed<TtsVoiceOption[]>(() => {
+    if (WINDOWS_TTS && selectedEngine() === "system") return systemVoiceOptions();
     const cat = activeCatalog();
     if (cat && cat.voices.length > 0) return cat.voices;
     const def = activePreset()?.voice;
@@ -423,7 +421,10 @@ export function SettingsTtsSection() {
     const ttsServices = (sub().ttsServices as Record<string, Record<string, unknown>> | undefined) ?? {};
     const savedVoice = ttsServices[id]?.voice;
     const p = unifiedSettings()?.ttsPresets?.find((t) => t.id === id);
-    if (typeof savedVoice === "string" && savedVoice) {
+    if (WINDOWS_TTS && id === "system") {
+      loadSystemVoices();
+      selectedVoice.set(windowsVoiceId(savedVoice));
+    } else if (typeof savedVoice === "string" && savedVoice) {
       selectedVoice.set(savedVoice);
     } else if (p?.voice) {
       selectedVoice.set(p.voice);
@@ -440,7 +441,7 @@ export function SettingsTtsSection() {
       await persistTtsProfile(
         {
           engine,
-          voice: voice.trim() || p.voice,
+          voice: WINDOWS_TTS && engine === "system" ? voice.trim() : voice.trim() || p.voice,
           protocol: p.protocol,
           model: p.model,
           baseUrl: p.baseUrl,
@@ -503,7 +504,7 @@ export function SettingsTtsSection() {
     const mySeq = previewSeq;
     const engine = selectedEngine();
     const p = activePreset();
-    const targetVoice = voiceId.trim() || p?.voice || "";
+    const targetVoice = WINDOWS_TTS && engine === "system" ? voiceId.trim() : voiceId.trim() || p?.voice || "";
     const rate = rateOverride ?? ttsRate();
     previewTargetVoice.set(targetVoice);
     previewBusy.set(true);
@@ -519,7 +520,7 @@ export function SettingsTtsSection() {
         text: ttsPreviewTextForVoice(engine, targetVoice),
       });
       if (mySeq !== previewSeq) return;
-      const fileUrl = res.path.startsWith("file://") ? res.path : `file://${res.path}`;
+      const fileUrl = speechUrl(res.path);
       const audio = new AudioPlayer(fileUrl, { rate: 1 });
       previewAudio = audio;
       audio.on("end", () => {
@@ -575,7 +576,7 @@ export function SettingsTtsSection() {
     if (engineReady()) {
       void autoSaveTts(selectedEngine(), selectedVoice().trim(), rate);
       if (wasPlaying) {
-        void playVoicePreview(selectedVoice().trim() || activePreset()?.voice || "", rate);
+        void playVoicePreview(selectedVoice().trim(), rate);
       }
     }
   }
@@ -585,7 +586,7 @@ export function SettingsTtsSection() {
       stopPreview();
       return;
     }
-    await playVoicePreview(selectedVoice().trim() || activePreset()?.voice || "");
+    await playVoicePreview(selectedVoice().trim());
   }
 
   return (
@@ -595,7 +596,7 @@ export function SettingsTtsSection() {
           <View class="flex-row items-center gap-2 flex-1">
             <Ico icon={Volume2} size={14} class={SIP_ACCENT.icon} />
             <Text class="text-[14px] font-semibold text-foreground">朗读引擎</Text>
-            <Text class="text-[12px] text-muted-foreground">· 推荐免费的 Edge 在线语音</Text>
+            <Text class="text-[12px] text-muted-foreground">{WINDOWS_TTS ? "· 系统语音免费离线，Edge 需要联网" : "· 推荐免费的 Edge 在线语音"}</Text>
           </View>
           <SipButton
             label={() => (playingPreview() ? "停止试听" : "试听朗读")}

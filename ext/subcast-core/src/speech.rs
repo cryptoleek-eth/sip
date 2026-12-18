@@ -582,18 +582,26 @@ fn system_tts_sync(voice: &str, text: &str, rate: f64) -> Result<Vec<u8>> {
     let tmp = std::env::temp_dir().join(format!("subcast-sapi-{}.wav", uuid::Uuid::new_v4().simple()));
     let txt_file = std::env::temp_dir().join(format!("subcast-sapi-{}.txt", uuid::Uuid::new_v4().simple()));
     std::fs::write(&txt_file, text)?;
+    // Pick an installed language for automatic reading. Explicit installed voices win.
+    let han = text.chars().filter(|c| matches!(c, '\u{3400}'..='\u{9fff}')).count();
+    let english = text.chars().filter(char::is_ascii_alphabetic).count();
+    let lang = if han > 0 && han * 3 >= english { "zh" } else { "en" };
     let sapi_rate = ((rate - 1.0) * 6.0).round().clamp(-10.0, 10.0) as i32;
     let script = format!(
-        "Add-Type -AssemblyName System.Speech; \
+        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Speech; \
          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
          $s.Rate = {sapi_rate}; \
-         if ($env:SC_VOICE) {{ try {{ $s.SelectVoice($env:SC_VOICE) }} catch {{}} }}; \
+         $voices = $s.GetInstalledVoices() | Where-Object Enabled | ForEach-Object VoiceInfo; \
+         $pick = $voices | Where-Object {{ $_.Name -eq $env:SC_VOICE }} | Select-Object -First 1; \
+         if (!$pick) {{ $pick = $voices | Where-Object {{ $_.Culture.TwoLetterISOLanguageName -eq $env:SC_LANG }} | Select-Object -First 1 }}; \
+         if ($pick) {{ $s.SelectVoice($pick.Name) }}; \
          $s.SetOutputToWaveFile($env:SC_OUT); \
          $t = [System.IO.File]::ReadAllText($env:SC_TXT, [System.Text.Encoding]::UTF8); \
          $s.Speak($t); $s.Dispose()"
     );
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("SC_LANG", lang)
         .env("SC_VOICE", voice)
         .env("SC_OUT", &tmp)
         .env("SC_TXT", &txt_file)
@@ -662,8 +670,8 @@ pub fn list_system_voices() -> Vec<SystemVoice> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let script = "Add-Type -AssemblyName System.Speech; \
-            (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | \
+        let script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Speech; \
+            (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | Where-Object Enabled | \
             ForEach-Object { \"$($_.VoiceInfo.Name)`t$($_.VoiceInfo.Culture.Name)\" }";
         let Ok(out) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])

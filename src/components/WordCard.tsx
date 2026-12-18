@@ -1,11 +1,12 @@
 /**
  * [INPUT]: 文章、书籍、字幕和漫步选词。selection 控制可用性。sipApi 共用 SubCast 的词典、生词本与 word-atlas 富媒体缓存。SipDialog 提供统一弹窗壳。
- * [OUTPUT]: 选词时保留原句和可选词范围。LookupSentence 复用原文排版并反馈拖选。PronounceButton 支持词光英美/例句真人音频、macOS TTS 兜底与节目原声回放。fetchWordAtlasCached 提供会话级词光查询缓存。WordCard、openWordCard、closeWordCard 与选词偏好。
+ * [OUTPUT]: 选词时保留原句和可选词范围。LookupSentence 复用原文排版并反馈拖选。PronounceButton 支持词光英美/例句真人音频、系统 TTS 兜底与节目原声回放。fetchWordAtlasCached 提供会话级词光查询缓存。WordCard、openWordCard、closeWordCard 与选词偏好。
  * [POS]: SipShell 挂载一个词卡。按用户请求查询并异步水合词光插画、英美发音、搭配与辨析，确认收藏时才写入。书籍支持直送 Anki。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { type Bounds, type TextStyle, AudioPlayer, cleanup, colorScheme, computed, Image, Scroll, signal, Text, View } from "nsh";
 import { Input, TextView, type TextViewInline } from "nsh/base";
+import { SYSTEM_ENGINE, speechUrl } from "../utils/ttsCatalog";
 import { sipApi } from "../api/client";
 import { notify, vocabBook } from "../store/appStore";
 import type { VocabLookupResult, VocabWord, WordAtlasEntry, WordMemoryTipsResult } from "../types";
@@ -229,8 +230,8 @@ export function PronounceButton(p:{
       stop();
     }
     try{
-      const synth=(voice:string)=>sipApi.synthesizeBookTts({engine:"macos",voice,text,rate:0.9});
-      const fallbackTts=()=>synth("Samantha").catch(err=>{
+      const synth=(voice:string)=>sipApi.synthesizeBookTts({engine:SYSTEM_ENGINE,voice,text,rate:0.9});
+      const fallbackTts=()=>synth(SYSTEM_ENGINE==="system"?"":"Samantha").catch(err=>{
         if(stopCurrent!==request)throw err;
         return synth("");
       });
@@ -252,7 +253,7 @@ export function PronounceButton(p:{
       if(!path)throw new Error("没有音频");
       fetching.set(false);
       playing.set(true);
-      player=new AudioPlayer(path.startsWith("file://")?path:"file://"+path,{rate:1,loop:repeat()});
+      player=new AudioPlayer(speechUrl(path),{rate:1,loop:repeat()});
       player.on("end",()=>finish());
       player.on("error",()=>finish(true));
       await player.play();

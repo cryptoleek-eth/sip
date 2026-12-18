@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on state::SipState, book_db, book_discovery, rusqlite, base64, std::process::Command, assets/book-engine/kindle-converter.cjs
- * [OUTPUT]: exports local book/font/cover importers & font removal, native rusqlite Calibre library search & importer, Kindle wireless (KOReader & Native AZW3) transfer, and macOS native / extended TTS engines
+ * [OUTPUT]: Windows system TTS and legacy macos request compatibility; exports local book/font/cover importers & font removal, native rusqlite Calibre library search & importer, Kindle wireless (KOReader & Native AZW3) transfer, and macOS native / extended TTS engines
  * [POS]: Desktop power-tool backend bringing full Qiaomu Reader Calibre, Kindle, Font, and TTS parity into Sip
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -859,6 +859,16 @@ pub fn kindle_send_book(state: &SipState, book_id: &str) -> Result<Value> {
 }
 
 // ── 4. Enhanced TTS: macOS Native Voices + Unified Segment Synthesis ─────────
+// Keep the original IPC endpoint for clients with saved macOS voice profiles.
+#[cfg(windows)]
+pub fn list_macos_voices() -> Value {
+    let voices: Vec<_> = subcast_core::speech::list_system_voices().into_iter().map(|v|
+        json!({"id": v.id, "name": v.name, "lang": v.lang, "quality": "standard", "sample": ""})
+    ).collect();
+    json!({ "voices": voices })
+}
+
+#[cfg(not(windows))]
 pub fn list_macos_voices() -> Value {
     let mut voices = Vec::new();
     if let Ok(out) = Command::new("say").args(["-v", "?"]).output() {
@@ -911,6 +921,16 @@ pub async fn synthesize_book_tts(state: &SipState, payload: &Value) -> Result<Va
     let voice = payload.get("voice").and_then(Value::as_str).unwrap_or("");
     let rate = payload.get("rate").and_then(Value::as_f64).unwrap_or(1.0);
 
+    #[cfg(windows)]
+    if matches!(engine, "system" | "macos") {
+        // Use the native SAPI path even for stale Mac or cloud voice settings.
+        return crate::media::tts_preview(state, &json!({
+            "engine": "system", "protocol": "system", "text": text,
+            "voice": if engine == "macos" { "" } else { voice }, "rate": rate
+        })).await;
+    }
+
+    #[cfg(target_os = "macos")]
     if engine == "macos" {
         let tmp = state.data_dir.join("tts_cache");
         std::fs::create_dir_all(&tmp)?;
@@ -963,6 +983,33 @@ pub async fn synthesize_book_tts(state: &SipState, payload: &Value) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires installed Windows voices and a separate Sip test profile"]
+    fn windows_reader_speech() -> Result<()> {
+        assert!(std::env::var_os("SIP_DATA_DIR").is_some());
+        assert!(std::env::var_os("SUBCAST_DATA_DIR").is_some());
+        let voices = list_macos_voices();
+        let voices = voices["voices"].as_array().unwrap();
+        assert!(!voices.is_empty());
+        let first = voices[0]["id"].as_str().unwrap();
+        for (engine, voice, text) in [
+            ("macos", "zh_female_vv_uranus_bigtts", "Alice was beginning to get very tired of sitting by her sister on the bank."),
+            ("system", "", "爱丽丝看见一只白兔从她身边跑过。"),
+            ("system", first, "Welcome to the reading room. 欢迎来到书房。"),
+        ] {
+            let payload = json!({"engine": engine, "voice": voice, "text": text});
+            let reply = crate::router::dispatch("/books/tts-synthesize", &payload.to_string())?;
+            let result: Value = serde_json::from_str(&reply)?;
+            let wave = std::fs::read(result["path"].as_str().unwrap())?;
+            assert_eq!(&wave[..4], b"RIFF");
+            assert_eq!(&wave[8..12], b"WAVE");
+            assert!(wave.len() > 1000);
+            println!("{engine} / {voice}: {} bytes, {} seconds", wave.len(), result["seconds"]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn resolve_dropped_path_handles_localhost_and_percent_encoding() {
