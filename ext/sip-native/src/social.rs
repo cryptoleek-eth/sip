@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on state::SipState, rss_db::{PersonalFeed, RssArticle}, rss_api::{parse_feed_xml, sha256_short}, hn, social_filter, weibo, x_client, xiaohongshu, reqwest, regex, serde_json, chrono
- * [OUTPUT]: exports X / Weibo (users + SuperTopics + live search + following import + resilient longtext hydration + truncation metadata + single-post clip) / Bluesky / Jike (users + topics + live search + following import) / Xiaohongshu (delegated WKWebView search, profile notes & lazy note hydration) / RSSHub social target resolver, live person & topic search, platform connector registry, Bluesky 4-embed extractor, tiered direct/Cookie/RSSHub fetchers, credential & circuit-breaker management, connection test, and unified social AI material builder
+ * [OUTPUT]: resolves TikTok / Douyin profiles through RSSHub, exports X / Weibo (users + SuperTopics + live search + following import + resilient longtext hydration + truncation metadata + single-post clip) / Bluesky / Jike (users + topics + live search + following import) / Xiaohongshu (delegated WKWebView search, profile notes & lazy note hydration) / RSSHub social target resolver, live person & topic search, platform connector registry, Bluesky 4-embed extractor, tiered direct/Cookie/RSSHub fetchers, credential & circuit-breaker management, connection test, and unified social AI material builder
  * [POS]: Native social subscription engine in ext/sip-native unifying micro-posts into Sip's local RSS/Knowledge pipeline
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -375,12 +375,39 @@ impl SocialTarget {
     }
 }
 
+fn short_profile() -> &'static regex::Regex {
+    static PROFILE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PROFILE.get_or_init(|| regex::Regex::new(r"(?i)^(?:https?://)?(?:www\.)?(?:tiktok\.com/@([a-z0-9._-]+)|douyin\.com/user/([a-z0-9_-]+))/?(?:[?#].*)?$").unwrap())
+}
+
+#[test]
+fn creator_profiles_only() {
+    for (url, expected) in [
+        ("https://www.tiktok.com/@Example.creator?lang=en", "tiktok/user/@Example.creator"),
+        ("https://www.douyin.com/user/MS4-AbC_9/", "douyin/user/MS4-AbC_9"),
+    ] {
+        assert!(matches!(resolve_social_target(url), Some(SocialTarget::RssHub { route }) if route == expected));
+    }
+    assert!(!short_profile().is_match("https://www.tiktok.com/@abc/video/123"));
+    assert!(!short_profile().is_match("https://fake.douyin.com/user/abc"));
+}
+
 pub fn resolve_social_target(raw: &str) -> Option<SocialTarget> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
+
+    // Only public creator paths. Never forward query strings or tracking tokens.
+    if let Some(c) = short_profile().captures(trimmed) {
+        let route = if let Some(name) = c.get(1) {
+            format!("tiktok/user/@{}", name.as_str())
+        } else {
+            format!("douyin/user/{}", c.get(2)?.as_str())
+        };
+        return Some(SocialTarget::RssHub { route });
+    }
 
     // rsshub://twitter/user/vista8 or rsshub://weibo/user/1749127163
     if let Some(rest) = trimmed

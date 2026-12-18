@@ -101,7 +101,7 @@ fn unwrap_xyz_audio(url: &str) -> String {
     url.to_string()
 }
 
-/// A channel's long-form uploads (the "UULF" playlist), so Shorts do not crowd out real episodes.
+/// Keep the original subscription key so existing libraries retain their history.
 pub fn channel_feed(channel_id: &str) -> String {
     format!("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{}", &channel_id[2..])
 }
@@ -583,8 +583,6 @@ pub fn parse_feed_limit(xml: &str, feed_url: &str, limit: usize) -> Result<(Show
             let cover = group.and_then(|g| child_ns(g, "mrss", "thumbnail")).and_then(|t| t.attribute("url")).map(String::from);
             let notes = group.and_then(|g| text_of(child_ns(g, "mrss", "description"))).or_else(|| text_of(child(e, "summary")));
             let link = e.children().find(|c| c.tag_name().name() == "link").and_then(|l| l.attribute("href")).map(String::from);
-            // Shorts are not what anyone subscribes to a channel for.
-            if link.as_deref().is_some_and(|l| l.contains("/shorts/")) { continue; }
             episodes.push(Episode {
                 id: short_hash(&format!("{show_id}:{guid}"), 20),
                 show_id: show_id.clone(),
@@ -1117,7 +1115,9 @@ pub async fn fetch_show(feed_url: &str, kind: &str) -> Result<(Show, Vec<Episode
     if feed_url.contains("podcasts.apple.com/") && re(r"/id\d+").is_match(feed_url) {
         return apple_podcast_show(feed_url).await;
     }
-    let res = match fetch_feed_text(feed_url).await {
+    // Fetch all uploads, but keep parsing against the stored URL for stable show IDs.
+    let request_url = uploads_url(feed_url);
+    let res = match fetch_feed_text(&request_url).await {
         Ok(xml) => {
             if is_xyzfm_blocked(&xml) {
                 if let Some(aid) = lookup_feed_apple(feed_url) {
@@ -1164,19 +1164,37 @@ pub async fn fetch_show(feed_url: &str, kind: &str) -> Result<(Show, Vec<Episode
             Err(err)
         }
     };
-    if !res.as_ref().is_ok_and(|(_, eps)| !eps.is_empty()) && feed_url.contains("playlist_id=UULF") {
-        if let Some(id) = youtube_channel_id_from_feed(feed_url) {
-            let all = format!("https://www.youtube.com/feeds/videos.xml?channel_id={id}");
-            if let Ok(xml) = net::get_text(&all).await {
-                if let Ok((show, eps)) = parse_feed(&xml, feed_url) {
-                    if !eps.is_empty() {
-                        return Ok((show, eps));
-                    }
+    if !res.as_ref().is_ok_and(|(_, eps)| !eps.is_empty()) && request_url != feed_url {
+        if let Ok(xml) = net::get_text(feed_url).await {
+            if let Ok((show, eps)) = parse_feed(&xml, feed_url) {
+                if !eps.is_empty() {
+                    return Ok((show, eps));
                 }
             }
         }
     }
     res
+}
+
+fn uploads_url(feed_url: &str) -> String {
+    if let Some(suffix) = feed_url.strip_prefix("https://www.youtube.com/feeds/videos.xml?playlist_id=UULF") {
+        let id = format!("UC{suffix}");
+        if is_youtube_channel_id(&id) {
+            return format!("https://www.youtube.com/feeds/videos.xml?channel_id={id}");
+        }
+    }
+    feed_url.to_owned()
+}
+
+#[test]
+fn shorts_in_channel_feed_keep_subscription_identity() {
+    let feed = channel_feed("UCLA_DiR1FfKNvjuUpBHmylQ");
+    assert_eq!(uploads_url(&feed), "https://www.youtube.com/feeds/videos.xml?channel_id=UCLA_DiR1FfKNvjuUpBHmylQ");
+    let xml = r#"<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"><title>Example</title><entry><id>yt:video:M7lc1UVf-VE</id><yt:videoId>M7lc1UVf-VE</yt:videoId><title>Short</title><link href="https://www.youtube.com/shorts/M7lc1UVf-VE"/></entry></feed>"#;
+    let (show, clips) = parse_feed(xml, &feed).unwrap();
+    assert_eq!(show.feed_url, feed);
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].video_id.as_deref(), Some("M7lc1UVf-VE"));
 }
 
 /// Channel id carried by a YouTube uploads feed. The show cover in that feed is a video thumbnail, not the avatar.

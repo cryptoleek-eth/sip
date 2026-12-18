@@ -1712,8 +1712,6 @@ fn parse_flat_channel_entries(entries: &[serde_json::Value]) -> Vec<FlatVideo> {
         if item["live_status"].as_str() == Some("is_upcoming") { continue; }
         let title = item["title"].as_str().unwrap_or("").trim().to_string();
         if title.is_empty() || title == "[Deleted video]" || title == "[Private video]" { continue; }
-        let entry_url = item["url"].as_str().or_else(|| item["webpage_url"].as_str()).unwrap_or("");
-        if entry_url.contains("/shorts/") { continue; }
         let cover = item["thumbnails"]
             .as_array()
             .and_then(|arr| arr.last())

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: none
- * [OUTPUT]: exports relative time, duration, timestamp formatting, isEpisodeWatched (matching subcast-core IS_WATCHED_SQL), YouTube URL helpers, and social/media URL classifiers (incl. Mastodon/Reddit/GitHub/Substack/V2EX)
+ * [OUTPUT]: exports relative time, duration, timestamp formatting, isEpisodeWatched (matching subcast-core IS_WATCHED_SQL), YouTube URL helpers, and social/media URL classifiers (incl. TikTok/Douyin/Mastodon/Reddit/GitHub/Substack/V2EX)
  * [POS]: Pure formatting utility module used by stream rows, media players, and transcript views
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
@@ -153,6 +153,7 @@ export function isLikelySocialUrl(input: string): boolean {
     s.startsWith("threads:") ||
     s.startsWith("bili:") ||
     /^@[^/\s@]+@[^/\s@]+\.[^/\s@]+/.test(s) ||
+    /^(?:https?:\/\/)?(?:www\.)?(?:tiktok\.com\/@[a-z0-9._-]+|douyin\.com\/user\/[a-z0-9_-]+)\/?(?:[?#].*)?$/.test(s) ||
     isMastodonProfileUrl(s) ||
     s.includes("x.com/") ||
     s.includes("twitter.com/") ||
