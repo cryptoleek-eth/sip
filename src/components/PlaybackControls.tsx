@@ -4,6 +4,7 @@
  * [POS]: 节目和精读共用速率菜单。调用方分别保存播放倍速和朗读语速。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import { platform } from "os";
 import { cleanup, PanResponder, signal, Text, View } from "nsh";
 import { SIP_ACCENT } from "../utils/tokens";
 import { Check, Ico, Volume2, VolumeX } from "./Icons";
@@ -11,7 +12,7 @@ import { Popup, popupAnchor } from "./Popup";
 import { SipTooltip } from "./SipTooltip";
 
 export const MEDIA_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-export const READ_RATES = [0.8, 0.9, 1, 1.1, 1.25, 1.5];
+export const READ_RATES = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, ...(platform() === "windows" ? [2.25, 2.5] : [])];
 
 export function RateMenu(p:{
   rate:()=>number; change:(rate:number)=>void; reading?:boolean; cinema?:boolean;

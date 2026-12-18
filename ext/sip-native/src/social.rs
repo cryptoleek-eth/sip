@@ -1060,6 +1060,21 @@ pub fn reset_x_circuit(state: &SipState) -> Value {
 }
 
 pub fn capture_webview_cookie(state: &SipState, platform: &str) -> Result<Value> {
+    #[cfg(all(windows, sip_windows_login))]
+    let cookies = {
+        let connect = nsh_core::SIP_LOGIN.get().ok_or_else(|| anyhow!("请等待登录窗口加载完成"))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        connect(platform.to_owned(), tx);
+        rx.recv_timeout(std::time::Duration::from_secs(6))
+            .map_err(|_| anyhow!("登录确认未完成，请重试"))?
+            .map_err(|e| anyhow!("{e}"))?
+            .into_iter().map(|(name,value,domain)| crate::wk_cookies::WkCookieItem {
+                name, value, domain, path: "/".into(), expires: 0, http_only: true, secure: true,
+            }).collect::<Vec<_>>()
+    };
+    #[cfg(all(windows, not(sip_windows_login)))]
+    let cookies = Err::<Vec<crate::wk_cookies::WkCookieItem>,_>(anyhow!("此版本缺少 Windows 登录组件"))?;
+    #[cfg(not(windows))]
     let cookies = crate::wk_cookies::read_all_wk_cookies();
     let Some(extracted) = crate::wk_cookies::extract_platform_cookie(platform, &cookies) else {
         return Ok(json!({

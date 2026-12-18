@@ -63,9 +63,9 @@ const PREVIEW_OWNER_ID = "__tts_preview__";
 
 function initialRate(): number {
   const fromSip = Number(sipSettings().readRate);
-  if (Number.isFinite(fromSip) && fromSip >= 0.5 && fromSip <= 2) return fromSip;
+  if (Number.isFinite(fromSip) && fromSip >= 0.5 && fromSip <= 2.5) return fromSip;
   const fromSub = Number((unifiedSettings()?.subcast as Record<string, unknown> | undefined)?.ttsRate);
-  if (Number.isFinite(fromSub) && fromSub >= 0.5 && fromSub <= 2) return fromSub;
+  if (Number.isFinite(fromSub) && fromSub >= 0.5 && fromSub <= 2.5) return fromSub;
   return 1.0;
 }
 
@@ -206,9 +206,9 @@ export class SipTtsController {
     const prof = opts.profile ?? resolveActiveTtsProfile();
     const clampedIdx = Math.max(0, Math.min(opts.index ?? 0, Math.max(0, opts.items.length - 1)));
     const nextRate =
-      typeof opts.rate === "number" && opts.rate >= 0.5 && opts.rate <= 2
+      typeof opts.rate === "number" && opts.rate >= 0.5 && opts.rate <= 2.5
         ? opts.rate
-        : this.rate();
+        : initialRate();
 
     this.ownerId.set(opts.ownerId);
     this.items.set(opts.items);
@@ -400,7 +400,7 @@ export class SipTtsController {
   }
 
   setRate(next: number): void {
-    const clamped = Math.max(0.5, Math.min(2.0, Number(next) || 1.0));
+    const clamped = Math.max(0.5, Math.min(2.5, Number(next) || 1.0));
     this.rate.set(clamped);
     if (this.player) {
       this.player.rate = clamped;

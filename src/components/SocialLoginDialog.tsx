@@ -4,6 +4,7 @@
  * [POS]: Shared one-click social login modal invoked by SettingsSocialPanel and PreviewDrawer
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import { platform } from "os";
 import { cleanup, effect, signal, Text, View, WebView, type WebViewRef } from "nsh";
 import { sipApi } from "../api/client";
 import { notify } from "../store/appStore";
@@ -14,6 +15,7 @@ import { SipButton } from "./SipButton";
 import { SipSpinner } from "./SipArt";
 import { SipDialog } from "./SipDialog";
 
+const windowsLogin = platform() === "windows";
 const LOGIN_URL: Record<"x" | "weibo" | "jike" | "zhihu" | "xiaohongshu", string> = {
   x: "https://x.com/i/flow/login",
   weibo:
@@ -38,6 +40,7 @@ export function SocialLoginDialog(props: {
 
   async function tryCapture(manual: boolean) {
     const p = props.platform();
+    if (windowsLogin && !manual) return;
     if (!p || !webviewReady() || capturedOnce || checking()) return;
     checking.set(true);
     if (manual) {
@@ -49,6 +52,7 @@ export function SocialLoginDialog(props: {
           const raw = await webViewRef.evaluate(
             `(() => {
               try {
+                if (location.origin !== "https://web.okjike.com") return null;
                 return {
                   accessToken: (localStorage.getItem("JK_ACCESS_TOKEN") || "").trim(),
                   refreshToken: (localStorage.getItem("JK_REFRESH_TOKEN") || "").trim(),
@@ -184,6 +188,11 @@ export function SocialLoginDialog(props: {
         : "等待登录完成，成功后将自动读取并关闭"
     );
     if (!p) return;
+    if (windowsLogin) {
+      statusText.set("登录后请点击右侧按钮确认连接");
+      webviewReady.set(true);
+      return;
+    }
     void sipApi
       .clearSocialWebview(p)
       .catch(() => {})
@@ -219,6 +228,7 @@ export function SocialLoginDialog(props: {
                     : "登录微博"
           }
           subtitle={() => {
+            if (windowsLogin) return "独立登录窗口。点击确认后，细品将登录凭证保存在本机，用于读取订阅。";
             const custom = props.reason?.();
             if (custom) return custom;
             return plat() === "x"
@@ -291,7 +301,8 @@ export function SocialLoginDialog(props: {
                   webViewRef = el;
                 }}
                 src={LOGIN_URL[plat()]}
-                userAgent={MAC_SAFARI_UA}
+                incognito={windowsLogin}
+                userAgent={windowsLogin ? undefined : MAC_SAFARI_UA}
                 class="flex-1 w-full h-full"
                 onLoad={() => {
                   loadError.set(null);

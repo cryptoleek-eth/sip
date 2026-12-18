@@ -9,10 +9,13 @@ import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
   activeTasks,
+  updateSipTypography,
+  sipSettings,
   notify,
   settingsSubTab,
   unifiedSettings,
 } from "../store/appStore";
+import { sipTts } from "../utils/ttsController";
 import { COHERE_ID, recognition } from "../store/transcription";
 import { SIP_ACCENT } from "../utils/tokens";
 import {
@@ -364,8 +367,9 @@ export function SettingsTtsSection() {
     selectedEngine.set(eng);
     if (WINDOWS_TTS && eng === "system") loadSystemVoices();
     selectedVoice.set(profile.voice);
-    if (typeof s.ttsRate === "number" && s.ttsRate > 0) {
-      ttsRate.set(s.ttsRate);
+    const savedRate = sipSettings().readRate ?? s.ttsRate;
+    if (typeof savedRate === "number" && savedRate >= 0.5 && savedRate <= 2.5) {
+      ttsRate.set(savedRate);
     }
   });
 
@@ -516,12 +520,12 @@ export function SettingsTtsSection() {
         model: p?.model,
         baseUrl: p?.baseUrl,
         resource: p?.resource ?? undefined,
-        rate,
+        rate: 1,
         text: ttsPreviewTextForVoice(engine, targetVoice),
       });
       if (mySeq !== previewSeq) return;
       const fileUrl = speechUrl(res.path);
-      const audio = new AudioPlayer(fileUrl, { rate: 1 });
+      const audio = new AudioPlayer(fileUrl, { rate });
       previewAudio = audio;
       audio.on("end", () => {
         if (mySeq !== previewSeq) return;
@@ -573,6 +577,8 @@ export function SettingsTtsSection() {
   function onPickRate(rate: number) {
     const wasPlaying = playingPreview();
     ttsRate.set(rate);
+    sipTts.setRate(rate);
+    void updateSipTypography({ readRate: rate });
     if (engineReady()) {
       void autoSaveTts(selectedEngine(), selectedVoice().trim(), rate);
       if (wasPlaying) {
@@ -741,8 +747,8 @@ export function SettingsTtsSection() {
             </View>
           </If>
 
-          <View class="flex-row items-center gap-3">
-            <View class="flex-1 gap-1">
+          <View class="gap-3">
+            <View class="gap-1">
               <Text class="text-[11px] text-muted-foreground">自定义音色 ID</Text>
               <View class="rounded-lg border border-border bg-card px-3 py-1.5">
                 <Input
@@ -755,8 +761,8 @@ export function SettingsTtsSection() {
             </View>
             <View class="gap-1">
               <Text class="text-[11px] text-muted-foreground">默认语速</Text>
-              <View class="flex-row items-center gap-1">
-                <Each of={[0.85, 1.0, 1.15, 1.3, 1.5]}>
+              <View class="flex-row flex-wrap items-center gap-1">
+                <Each of={[0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2, ...(WINDOWS_TTS ? [2.25, 2.5] : [])]}>
                   {(r) => (
                     <View
                       onPress={() => onPickRate(r())}

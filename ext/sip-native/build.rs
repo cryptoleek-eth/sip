@@ -9,6 +9,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(sip_windows_login)");
+    println!("cargo:rerun-if-env-changed=SIP_WINDOWS_LOGIN");
+    if env::var("SIP_WINDOWS_LOGIN").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=sip_windows_login");
+    }
     println!("cargo:rerun-if-changed=src/macos_cookies.m");
     println!("cargo:rerun-if-changed=src/macos_pdf.m");
     println!("cargo:rerun-if-changed=src/macos_video_render.m");
