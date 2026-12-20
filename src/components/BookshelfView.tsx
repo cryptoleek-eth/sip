@@ -557,7 +557,7 @@ function ShelfContent(props: { onDiscover: () => void }) {
               class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-black/[0.045] dark:hover:bg-white/[0.07] active:opacity-75"
             >
               <Ico icon={FolderSync} size={13.5} class="text-muted-foreground" />
-              <Text class="text-[12px] text-foreground">检查自动导入文件夹</Text>
+              <Text class="text-[12px] text-foreground">扫描文件夹导入新书</Text>
             </View>
             <View
               onPress={() => {

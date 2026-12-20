@@ -218,7 +218,7 @@ export function buildCommandCatalog(): CommandAction[] {
     },
     {
       id: "act-watch-scan",
-      label: "检查自动导入文件夹",
+      label: "扫描文件夹导入新书",
       group: "快捷操作",
       icon: FolderSync,
       run: () => {
