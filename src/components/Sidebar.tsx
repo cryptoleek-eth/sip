@@ -39,6 +39,7 @@ import {
   restoreStarterLibrary,
 } from "../store/bookStore";
 import { xBookmarkCount } from "../store/xBookmarks";
+import { restartToApplyUpdate, updaterState } from "../store/updater";
 import {
   failedActivityCount,
   openActivityCenter,
@@ -65,6 +66,7 @@ import {
   Tv,
 } from "./Icons";
 import { resolveFontFamily } from "../utils/fonts";
+import { resolvedUiLocale, t } from "../utils/i18n";
 import type { KubaiIconName } from "../utils/kubaiIconsData";
 import { KubaiIcon } from "./KubaiIcon";
 import { SidebarSubscriptions } from "./SidebarSubscriptions";
@@ -178,6 +180,7 @@ export function Sidebar() {
     shortcut?: string;
     active: () => boolean;
     onPress: () => void;
+    onContextMenu?: (e: { pagePosition: { x: number; y: number } }) => void;
     testID?: string;
   }) {
     const hovered = signal(false);
@@ -185,6 +188,7 @@ export function Sidebar() {
       <View
         testID={props.testID}
         onPress={props.onPress}
+        onContextMenu={props.onContextMenu}
         onMouseEnter={() => hovered.set(true)}
         onMouseLeave={() => hovered.set(false)}
         role="button"
@@ -233,7 +237,7 @@ export function Sidebar() {
               <View
                 onPress={() => sidebarCollapsed.set(false)}
                 role="button"
-                tooltip={<SipTooltip label="展开侧栏" placement="right" />}
+                tooltip={<SipTooltip label={() => t("common.expandSidebar")} placement="right" />}
                 style={{ cursor: "pointer" }}
                 class="active:opacity-75"
               >
@@ -242,13 +246,13 @@ export function Sidebar() {
               <RailIconBtn
                 testID="sidebar-expand-btn"
                 icon={PanelLeftOpen}
-                label="展开侧栏"
+                label={t("common.expandSidebar")}
                 active={() => false}
                 onPress={() => sidebarCollapsed.set(false)}
               />
               <RailIconBtn
                 icon={CommandIcon}
-                label="全局搜索"
+                label={t("nav.globalSearch")}
                 shortcut="⌘K"
                 active={() => commandOpen()}
                 onPress={() => commandOpen.set(true)}
@@ -260,38 +264,38 @@ export function Sidebar() {
             <RailIconBtn
               icon={Compass}
               kubai="compass"
-              label="探索发现"
+              label={t("nav.discover")}
               active={() => activeChannel().mode === "discover"}
               onPress={() => openDiscoverPage()}
             />
             <RailIconBtn
               icon={Sun}
               kubai="sun"
-              label="今日细品"
+              label={t("nav.forYou")}
               active={() => activeChannel().mode === "recommend"}
-              onPress={() => void selectChannel({ mode: "recommend", label: "今日细品" })}
+              onPress={() => void selectChannel({ mode: "recommend", label: t("nav.forYou") })}
             />
             <RailIconBtn
               icon={Shuffle}
               kubai="shuffle"
-              label="随机漫步"
+              label={t("nav.walk")}
               active={() => activeChannel().mode === "walk"}
-              onPress={() => void selectChannel({ mode: "walk", label: "随机漫步" })}
+              onPress={() => void selectChannel({ mode: "walk", label: t("nav.walk") })}
             />
             <RailIconBtn
               icon={Inbox}
               kubai="inbox"
-              label="精选栏目"
+              label={t("nav.featured")}
               active={() => {
                 const ch = activeChannel();
                 return ch.mode === "qiaomu" && !ch.divider && !ch.sourceId;
               }}
-              onPress={() => void selectChannel({ mode: "qiaomu", label: "精选栏目" })}
+              onPress={() => void selectChannel({ mode: "qiaomu", label: t("nav.featured") })}
             />
             <RailIconBtn
               icon={BookOpen}
               kubai="book-open"
-              label="我的书架"
+              label={t("nav.myBookshelf")}
               active={() =>
                 activeChannel().mode === "books" || activeChannel().mode === "book-reader"
               }
@@ -300,7 +304,7 @@ export function Sidebar() {
             <RailIconBtn
               icon={Bookmark}
               kubai="bookmark"
-              label="收藏"
+              label={t("nav.saved")}
               active={() =>
                 activeChannel().mode === "bookmarks" || activeChannel().mode === "x_bookmarks"
               }
@@ -310,7 +314,7 @@ export function Sidebar() {
               <RailIconBtn
                 icon={BookMarked}
                 kubai="book-text"
-                label="知识本"
+                label={t("nav.knowledgeHub")}
                 active={() => {
                   const m = activeChannel().mode;
                   return m === "highlights" || m === "vocab" || m === "stats";
@@ -322,28 +326,28 @@ export function Sidebar() {
             <RailIconBtn
               icon={Folder}
               kubai="folder"
-              label="全部订阅"
+              label={t("nav.allSubscriptions")}
               active={() => activeChannel().mode === "all" || activeChannel().mode === "personal"}
               onPress={() => {
                 sidebarCollapsed.set(false);
-                void selectChannel({ mode: "all", label: "全部订阅" });
+                void selectChannel({ mode: "all", label: t("nav.allSubscriptions") });
               }}
             />
             <If when={sipSettings().showSocial !== false}>
               <RailIconBtn
                 icon={MessageCircle}
                 kubai="message-circle"
-                label="全部动态"
+                label={t("nav.allSocial")}
                 active={() => activeChannel().mode === "social"}
-                onPress={() => void selectChannel({ mode: "social", label: "全部动态" })}
+                onPress={() => void selectChannel({ mode: "social", label: t("nav.allSocial") })}
               />
             </If>
             <RailIconBtn
               icon={Tv}
               kubai="tv"
-              label="全部音视频"
+              label={t("nav.allMedia")}
               active={() => activeChannel().mode === "media"}
-              onPress={() => void selectChannel({ mode: "media", label: "全部音视频" })}
+              onPress={() => void selectChannel({ mode: "media", label: t("nav.allMedia") })}
             />
           </Scroll>
 
@@ -352,14 +356,40 @@ export function Sidebar() {
               testID="sidebar-collapsed-color-mode-btn"
               icon={colorScheme() === "dark" ? Sun : Moon}
               kubai={() => (colorScheme() === "dark" ? "sun" : "moon")}
-              label="切换深浅外观"
+              label={t("nav.toggleColorMode")}
               active={() => false}
               onPress={() => void toggleAppColorMode()}
+              onContextMenu={(e) => {
+                const items: MenuItem[] = [
+                  {
+                    label: t("appearance.lightMode"),
+                    checked: activeColorMode() === "light",
+                    onSelect: () => void setAppColorMode("light"),
+                  },
+                  {
+                    label: t("appearance.darkMode"),
+                    checked: activeColorMode() === "dark",
+                    onSelect: () => void setAppColorMode("dark"),
+                  },
+                  {
+                    label: t("appearance.followSystem"),
+                    checked: activeColorMode() === "system",
+                    onSelect: () => void setAppColorMode("system"),
+                  },
+                  { type: "separator" },
+                  ...SIP_THEMES.map((theme) => ({
+                    label: `${theme.name}${theme.isDefault ? t("common.defaultParen") : ""}`,
+                    checked: activeThemeId() === theme.id,
+                    onSelect: () => void setAppTheme(theme.id),
+                  })),
+                ];
+                void Menu.popup(items, e.pagePosition);
+              }}
             />
             <RailIconBtn
               icon={Settings}
               kubai="settings"
-              label="设置"
+              label={t("nav.settings")}
               shortcut="⌘,"
               active={() => activeChannel().mode === "settings"}
               onPress={() => openSettingsPage(availableUpdate() ? "about" : settingsSection())}
@@ -381,9 +411,9 @@ export function Sidebar() {
           <View class="flex-row items-center justify-between" style={{ height: 30 }}>
             <View class="flex-row items-center gap-2">
               <SipBrewLogo size={22} />
-              <If when={/^en(?:[-_]|$)/i.test(locale())} else={
+              <If when={!resolvedUiLocale().startsWith("zh")} else={
                 <Text testID="brand-zh" style={{fontFamily:resolveFontFamily("Zhuque Fangsong"),fontSize:18.5,fontWeight:"600",position:"relative",top:-1.5}}
-                  class="text-foreground">细品</Text>
+                  class="text-foreground">{t("brand.name")}</Text>
               }>
                 <Text testID="brand-en" style={{fontFamily:'"Arial Rounded MT Bold", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", sans-serif',fontSize:19,fontWeight:"700"}}
                   class="text-foreground">Sip</Text>
@@ -394,7 +424,7 @@ export function Sidebar() {
                 testID="sidebar-cmd-btn"
                 onPress={() => commandOpen.set(true)}
                 role="button"
-                tooltip={<SipTooltip label="全局搜索" shortcut="⌘K" />}
+                tooltip={<SipTooltip label={() => t("nav.globalSearch")} shortcut="⌘K" />}
                 style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
                 class="items-center justify-center rounded-md hover:bg-black/[0.055] dark:hover:bg-white/[0.08] active:opacity-75"
               >
@@ -406,7 +436,7 @@ export function Sidebar() {
                   sidebarCollapsed.set(true);
                 }}
                 role="button"
-                tooltip={<SipTooltip label="收起侧栏" />}
+                tooltip={<SipTooltip label={() => t("common.collapseSidebar")} />}
                 style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
                 class="items-center justify-center rounded-md hover:bg-black/[0.055] dark:hover:bg-white/[0.08] active:opacity-75"
               >
@@ -421,42 +451,42 @@ export function Sidebar() {
           {/* Group 1: 每日阅读与随机漫步 */}
           <View class="gap-0.5">
             <NavRow
-              label="探索发现"
+              label={() => t("nav.discover")}
               icon={Compass}
               kubai="compass"
               active={() => activeChannel().mode === "discover"}
               onPress={() => openDiscoverPage()}
             />
             <NavRow
-              label="今日细品"
+              label={() => t("nav.forYou")}
               icon={Sun}
               kubai="sun"
               active={() => activeChannel().mode === "recommend"}
-              onPress={() => void selectChannel({ mode: "recommend", label: "今日细品" })}
+              onPress={() => void selectChannel({ mode: "recommend", label: t("nav.forYou") })}
             />
             <NavRow
-              label="随机漫步"
+              label={() => t("nav.walk")}
               icon={Shuffle}
               kubai="shuffle"
               active={() => activeChannel().mode === "walk"}
-              onPress={() => void selectChannel({ mode: "walk", label: "随机漫步" })}
+              onPress={() => void selectChannel({ mode: "walk", label: t("nav.walk") })}
             />
             <NavRow
-              label="精选栏目"
+              label={() => t("nav.featured")}
               icon={Inbox}
               kubai="inbox"
               active={() => {
                 const ch = activeChannel();
                 return ch.mode === "qiaomu" && !ch.divider && !ch.sourceId;
               }}
-              onPress={() => void selectChannel({ mode: "qiaomu", label: "精选栏目" })}
+              onPress={() => void selectChannel({ mode: "qiaomu", label: t("nav.featured") })}
             />
           </View>
 
           {/* 书房 */}
           <View class="gap-0.5">
             <Text class="px-2.5 pb-1 text-[10.5px] font-medium tracking-wider text-muted-foreground">
-              书房
+              {t("nav.study")}
             </Text>
             <View
               onFileDragEnter={() => bookFileDragOver.set(true)}
@@ -479,7 +509,7 @@ export function Sidebar() {
               }
             >
               <NavRow
-                label={bookFileDragOver() ? "松开导入电子书架" : "电子书架"}
+                label={() => (bookFileDragOver() ? t("nav.dropToImportBooks") : t("nav.bookshelf"))}
                 icon={BookOpen}
                 kubai="book-open"
                 active={() => {
@@ -491,15 +521,15 @@ export function Sidebar() {
                 }}
                 onContextMenu={(e) => {
                   const items: MenuItem[] = [
-                    { label: "导入本地书籍…", onSelect: () => void importBooksViaPicker() },
-                    { label: "从 Calibre 书库添加…", onSelect: () => calibreModalOpen.set(true) },
-                    { label: "发现图书（Hacker Books / Gutenberg）", onSelect: () => openDiscoverPage("books") },
+                    { label: t("nav.importLocalBooks"), onSelect: () => void importBooksViaPicker() },
+                    { label: t("nav.addFromCalibre"), onSelect: () => calibreModalOpen.set(true) },
+                    { label: t("nav.discoverBooks"), onSelect: () => openDiscoverPage("books") },
                     { type: "separator" },
                     {
-                      label: booksTreeOpen() ? "收起「在读」快捷列表" : "展开「在读」快捷列表",
+                      label: booksTreeOpen() ? t("nav.collapseReadingList") : t("nav.expandReadingList"),
                       onSelect: () => booksTreeOpen.update((v) => !v),
                     },
-                    { label: "恢复 6 本公版示例书", onSelect: () => void restoreStarterLibrary() },
+                    { label: t("nav.restoreStarterBooks"), onSelect: () => void restoreStarterLibrary() },
                   ];
                   void Menu.popup(items, e.pagePosition);
                 }}
@@ -528,7 +558,7 @@ export function Sidebar() {
             </If>
             <NavRow
               testID="sidebar-saved-btn"
-              label="收藏"
+              label={() => t("nav.saved")}
               icon={Bookmark}
               kubai="bookmark"
               badge={() =>
@@ -542,16 +572,16 @@ export function Sidebar() {
               onContextMenu={(e) => {
                 const items: (MenuItem | false)[] = [
                   {
-                    label: "站内收藏",
-                    onSelect: () => void selectChannel({ mode: "bookmarks", label: "收藏" }),
+                    label: t("nav.siteSaved"),
+                    onSelect: () => void selectChannel({ mode: "bookmarks", label: t("nav.saved") }),
                   },
                   sipSettings().showXBookmarks !== false && {
-                    label: "X 书签",
-                    onSelect: () => void selectChannel({ mode: "x_bookmarks", label: "X 书签" }),
+                    label: t("nav.xBookmarks"),
+                    onSelect: () => void selectChannel({ mode: "x_bookmarks", label: t("nav.xBookmarks") }),
                   },
                   { type: "separator" },
                   {
-                    label: "X 书签同步设置…",
+                    label: t("nav.xBookmarksSyncSettings"),
                     onSelect: () => openSettingsPage("x_bookmarks"),
                   },
                 ];
@@ -562,7 +592,7 @@ export function Sidebar() {
             <If when={sipSettings().showHighlights || sipSettings().showVocab || sipSettings().showStats !== false}>
               <NavRow
                 testID="sidebar-knowledge-btn"
-                label="知识本"
+                label={() => t("nav.knowledgeHub")}
                 icon={BookMarked}
                 kubai="book-text"
                 badge={() => {
@@ -581,20 +611,20 @@ export function Sidebar() {
                 onContextMenu={(e) => {
                   const items: (MenuItem | false)[] = [
                     sipSettings().showHighlights && {
-                      label: "金句",
+                      label: t("nav.highlights"),
                       onSelect: () => void openKnowledgeHub("highlights"),
                     },
                     sipSettings().showVocab && {
-                      label: "生词本",
+                      label: t("nav.vocab"),
                       onSelect: () => void openKnowledgeHub("vocab"),
                     },
                     sipSettings().showStats !== false && {
-                      label: "学习统计",
+                      label: t("nav.stats"),
                       onSelect: () => void openKnowledgeHub("stats"),
                     },
                     { type: "separator" },
                     {
-                      label: "自定义书房栏目…",
+                      label: t("nav.customizeStudy"),
                       onSelect: () => openSettingsPage("appearance"),
                     },
                   ];
@@ -636,14 +666,77 @@ export function Sidebar() {
           )}
         </If>
 
+        {/* Live Background Auto-Update Progress Strip or One-Click Ready Pill */}
+        <If when={updaterState().phase === "downloading" && Boolean(updaterState().update)}>
+          <View
+            testID="sidebar-update-progress"
+            role="button"
+            onPress={() => openSettingsPage("about")}
+            style={{ cursor: "pointer" }}
+            class="mx-2.5 mb-1.5 px-2.5 py-1.5 rounded-lg bg-muted hover:bg-accent active:opacity-75 gap-1"
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="line-clamp-1 text-[11px] text-muted-foreground flex-1">
+                {() => `更新 v${updaterState().update?.version ?? ""}`}
+              </Text>
+              <Text class="text-[11px] tabular-nums text-sip-accent">
+                {() => (updaterState().pct > 0 ? `${updaterState().pct}%` : "连接中")}
+              </Text>
+            </View>
+            <View class="h-1 rounded-full bg-border overflow-hidden">
+              <View
+                class="h-full rounded-full bg-sip-dot"
+                style={{ width: `${Math.max(4, updaterState().pct)}%` }}
+              />
+            </View>
+          </View>
+        </If>
+
+        <If
+          when={
+            (updaterState().phase === "ready" || updaterState().phase === "scheduled") &&
+            Boolean(updaterState().update)
+          }
+        >
+          <View
+            testID="sidebar-update-ready"
+            class="mx-2.5 mb-1.5 px-2.5 py-2 rounded-xl border border-[#E5D6C0] dark:border-[#3D3124] bg-sip-dot/10 flex-row items-center justify-between gap-2"
+          >
+            <View
+              role="button"
+              onPress={() => openSettingsPage("about")}
+              style={{ cursor: "pointer" }}
+              class="flex-1 min-w-0 hover:opacity-85 active:opacity-75"
+            >
+              <Text class="text-[11.5px] font-semibold text-foreground line-clamp-1">
+                {() => `v${updaterState().update?.version ?? ""} 已就绪`}
+              </Text>
+              <Text class="text-[10px] text-muted-foreground line-clamp-1">
+                {() => (updaterState().phase === "scheduled" ? "退出时自动安装" : "点击查看更新说明")}
+              </Text>
+            </View>
+            <View
+              testID="sidebar-update-restart-btn"
+              role="button"
+              onPress={() => void restartToApplyUpdate()}
+              style={{ cursor: "pointer", flexShrink: 0 }}
+              class="rounded-lg bg-sip-accent px-2 py-1 hover:opacity-90 active:opacity-75"
+            >
+              <Text class="text-[10.5px] font-medium text-white">重启更新</Text>
+            </View>
+          </View>
+        </If>
+
         <View class="border-t border-border px-2.5 py-2 flex-row items-center gap-1">
           <View class="flex-1 min-w-0">
             <NavRow
-              label="设置"
+              label={() => t("nav.settings")}
               icon={Settings}
               kubai="settings"
               active={() => activeChannel().mode === "settings"}
-              badge={() => (availableUpdate() ? "有更新" : "")}
+              badge={() =>
+                updaterState().phase === "available" ? t("common.updateAvailable") : ""
+              }
               accentBadge
               onPress={() => openSettingsPage(availableUpdate() ? "about" : settingsSection())}
             />
@@ -656,9 +749,9 @@ export function Sidebar() {
                 label={() => {
                   const r = runningActivityCount();
                   const f = failedActivityCount();
-                  if (r > 0) return `后台任务（${r} 项进行中）`;
-                  if (f > 0) return `后台任务（${f} 项需要处理）`;
-                  return "后台任务与待处理";
+                  if (r > 0) return t("nav.activityRunning", { count: r });
+                  if (f > 0) return t("nav.activityFailed", { count: f });
+                  return t("nav.activity");
                 }}
                 shortcut="Mod+Shift+A"
                 placement="top"
@@ -666,7 +759,7 @@ export function Sidebar() {
               />
             }
             role="button"
-            accessibilityLabel="后台任务与待处理"
+            accessibilityLabel={t("nav.activity")}
             style={{ width: 28, height: 28, cursor: "pointer", flexShrink: 0 }}
             class="rounded-lg border border-transparent hover:bg-accent active:opacity-75 items-center justify-center relative"
           >
@@ -680,7 +773,7 @@ export function Sidebar() {
                 />
               }
             >
-              <SipSpinner size={13} color={SIP_ACCENT.mark} trackColor="rgba(233, 111, 26, 0.22)" />
+              <SipSpinner size={13} color={SIP_ACCENT.mark} trackColor="rgba(128, 128, 128, 0.22)" />
             </If>
             <If when={failedActivityCount() > 0 && runningActivityCount() === 0}>
               <View class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-red-500" />
@@ -691,29 +784,29 @@ export function Sidebar() {
             onPress={() => void toggleAppColorMode()}
             onMouseEnter={() => themeBtnHovered.set(true)}
             onMouseLeave={() => themeBtnHovered.set(false)}
-            tooltip={<SipTooltip label="切换深浅外观（右键选主题）" placement="top" align="end" />}
+            tooltip={<SipTooltip label={() => t("nav.toggleColorModeHint")} placement="top" align="end" />}
             onContextMenu={(e) => {
               const items: MenuItem[] = [
                 {
-                  label: "浅色外观",
+                  label: t("appearance.lightMode"),
                   checked: activeColorMode() === "light",
                   onSelect: () => void setAppColorMode("light"),
                 },
                 {
-                  label: "深色外观",
+                  label: t("appearance.darkMode"),
                   checked: activeColorMode() === "dark",
                   onSelect: () => void setAppColorMode("dark"),
                 },
                 {
-                  label: "跟随系统",
+                  label: t("appearance.followSystem"),
                   checked: activeColorMode() === "system",
                   onSelect: () => void setAppColorMode("system"),
                 },
                 { type: "separator" },
-                ...SIP_THEMES.map((t) => ({
-                  label: `${t.name}${t.isDefault ? "（默认）" : ""}`,
-                  checked: activeThemeId() === t.id,
-                  onSelect: () => void setAppTheme(t.id),
+                ...SIP_THEMES.map((theme) => ({
+                  label: `${theme.name}${theme.isDefault ? t("common.defaultParen") : ""}`,
+                  checked: activeThemeId() === theme.id,
+                  onSelect: () => void setAppTheme(theme.id),
                 })),
               ];
               void Menu.popup(items, e.pagePosition);

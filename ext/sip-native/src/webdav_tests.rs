@@ -1,12 +1,12 @@
 /**
- * [INPUT]: depends on tokio::net::TcpListener, tempfile, book_db, rss_db, book_webdav, webdav_client
+ * [INPUT]: test_state 提供隔离数据库。tokio 提供本机 WebDAV 服务。
  * [OUTPUT]: End-to-end offline integration tests covering RFC 4918 WebDAV, Nutstore 429 retry, two-device semantic merge (books/covers/progress/bookmarks/highlights/chats/drafts), on-demand download, manual remote book discovery, deletion tombstones, and 1-request ETag fast path
  * [POS]: Test module included under #[cfg(test)] in book_webdav.rs
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use super::*;
 use crate::book_db::{BookBookmark, BookChatSession, BookChatTurn};
-use crate::book_server::BookAssetServer;
+use crate::test_state::make_test_state;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -270,40 +270,6 @@ async fn spawn_mock_webdav(
     (format!("http://127.0.0.1:{}/dav", addr.port()), store)
 }
 
-fn make_test_state(dir: &Path) -> SipState {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    std::fs::create_dir_all(dir).unwrap();
-    let rss_db = RssDb::open(&dir.join("sip-rss.db")).unwrap();
-    let book_db = Arc::new(Mutex::new(
-        BookDb::open(&dir.join("sip-books.db"), dir).unwrap(),
-    ));
-    let book_server =
-        BookAssetServer::start(&rt, Arc::clone(&book_db), dir.to_path_buf())
-            .unwrap();
-    let subcast = Arc::new(subcast_core::ctx::CoreCtx::open(Some(dir.join("subcast.db"))).unwrap());
-    SipState {
-        rt,
-        rss_db: Mutex::new(rss_db),
-        rss_readers: Vec::new(),
-        rss_read_cursor: AtomicUsize::new(0),
-        book_db,
-        book_server,
-        subcast,
-        tasks: Arc::new(Mutex::new(HashMap::new())),
-        streams: Arc::new(Mutex::new(HashMap::new())),
-        stream_statuses: Arc::new(Mutex::new(HashMap::new())),
-        translate_handles: Arc::new(Mutex::new(HashMap::new())),
-        local_keys: Mutex::new(HashMap::new()),
-        preview_articles: Arc::new(Mutex::new(HashMap::new())),
-        preview_order: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-        data_dir: dir.to_path_buf(),
-    }
-}
-
 static COUNTER: AtomicUsize = AtomicUsize::new(1);
 
 fn add_sample_book(state: &SipState, name: &str, bytes: &[u8]) -> BookItem {
@@ -448,6 +414,7 @@ fn webdav_end_to_end_two_devices_merge_on_demand_and_discovery() {
                 source_label: None,
                 source_cfi: None,
                 source_page: None,
+                sources: Vec::new(),
                 interrupted: false,
                 created_at: 1000,
             }],

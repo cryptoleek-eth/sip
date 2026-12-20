@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh (computed, effect, signal), sipApi, appStore (unifiedSettings, notify), activity store (upsertClientActivity), videoArtifacts (VideoGenOptions, readVideoDefaultsFromSettings, serializeVideoArtifactBlock)
- * [OUTPUT]: exports ChatVideoJobState, StartChatVideoInput, videoJobsByTarget, activeBackgroundVideoCount, useChatVideoGen hook scoped by targetKey with non-blocking background execution, Activity Center sync, and inline retry
+ * [OUTPUT]: 按任务隔离联网选择与重试快照，支持防抖与即时偏好持久化。返回首镜预览路径与当前任务状态。exports ChatVideoJobState, StartChatVideoInput, videoJobsByTarget, activeBackgroundVideoCount, useChatVideoGen hook scoped by targetKey with non-blocking background execution, Activity Center sync, and inline retry
  * [POS]: Shared per-target asynchronous background video-generation controller for Article, Media, and Book AI chat panels (never leaks progress across unrelated articles or blocks chat input)
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -11,22 +11,23 @@ import { notify, unifiedSettings } from "../store/appStore";
 import {
   readVideoDefaultsFromSettings,
   serializeVideoArtifactBlock,
+  videoOptionsToSubcastPatch,
+  videoRunOptions,
+  type VideoAction,
   type VideoGenOptions,
 } from "./videoArtifacts";
+import type { VideoSource } from "./videoSource";
 
 export interface StartChatVideoInput {
   /** Stable per-item scope key, e.g. "article:<id>", "media:<id>", "book:<id>". */
   targetKey?: string;
   prompt: string;
   title?: string;
-  sourceText?: string;
-  sourceHtml?: string;
+  source: VideoSource | (() => Promise<VideoSource>);
   contentKind: "article" | "media" | "book";
   images?: Array<{ url: string; caption?: string }>;
-  mode?: "create" | "restyle" | "refine";
-  sourceJobId?: string;
-  refineInstruction?: string;
-  creativeHintOverride?: string;
+  action?: VideoAction;
+  options?: VideoGenOptions;
   onOpen?: () => void;
   onSuccess: (markdown: string, modelLabel: string, targetKey: string) => void;
   onError: (errorMarkdown: string, targetKey: string) => void;
@@ -39,6 +40,7 @@ export interface ChatVideoJobState {
   title: string;
   prompt: string;
   stageMessage: string;
+  previewPath?: string;
   progress: number;
   status: "running" | "error";
   error?: string;
@@ -77,18 +79,30 @@ export function useChatVideoGen(getTargetKey?: () => string) {
   };
 
   const popoverOpen = signal(false);
+  let activeSubmit: (() => void) | undefined;
+  function registerSubmit(submit: () => void) {
+    activeSubmit = submit;
+    return () => { if (activeSubmit === submit) activeSubmit = undefined; };
+  }
+  function submitComposer(fallback: () => void) {
+    if (popoverOpen()) activeSubmit?.();
+    else fallback();
+  }
   const options = signal<VideoGenOptions>(
     readVideoDefaultsFromSettings(
       (unifiedSettings()?.subcast ?? null) as Record<string, unknown> | null
     )
   );
 
-  let hydratedFromSettings = false;
+  let lastSettings = "";
   effect(() => {
     const sub = unifiedSettings()?.subcast as Record<string, unknown> | undefined;
-    if (!sub || hydratedFromSettings) return;
-    hydratedFromSettings = true;
-    options.set(readVideoDefaultsFromSettings(sub));
+    if (!sub) return;
+    const defaults = readVideoDefaultsFromSettings(sub);
+    const key = JSON.stringify(defaults);
+    if (key === lastSettings) return;
+    lastSettings = key;
+    options.set(defaults);
   });
 
   const currentJob = computed<ChatVideoJobState | null>(
@@ -96,6 +110,7 @@ export function useChatVideoGen(getTargetKey?: () => string) {
   );
   const busy = computed(() => currentJob()?.status === "running");
   const jobId = computed(() => currentJob()?.jobId ?? null);
+  const previewPath = computed(() => currentJob()?.previewPath ?? "");
   const stageMessage = computed(() => currentJob()?.stageMessage ?? "");
   const progress = computed(() => currentJob()?.progress ?? 0);
   const failedJob = computed(() => {
@@ -103,8 +118,57 @@ export function useChatVideoGen(getTargetKey?: () => string) {
     return j?.status === "error" ? j : null;
   });
 
-  function updateOptions(patch: Partial<VideoGenOptions>) {
+  // 切换文章、节目或书籍后销毁弹层中的单次授权。
+  let previousTarget = resolveTargetKey();
+  effect(() => {
+    const key = resolveTargetKey();
+    if (previousTarget !== key) popoverOpen.set(false);
+    previousTarget = key;
+  });
+
+  let persistSeq = 0;
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function flushPersistOptions() {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    const u = unifiedSettings();
+    if (!u) return;
+    const seq = ++persistSeq;
+    const snapshot = options();
+    try {
+      const saved = await sipApi.saveSettings({
+        subcast: { ...u.subcast, ...videoOptionsToSubcastPatch(snapshot) },
+      });
+      if (seq === persistSeq) {
+        lastSettings = JSON.stringify(
+          readVideoDefaultsFromSettings(saved.subcast as Record<string, unknown>)
+        );
+        unifiedSettings.set(saved);
+      }
+    } catch {
+      // Keep local selection active even if background persistence fails.
+    }
+  }
+
+  function updateOptions(
+    patch: Partial<VideoGenOptions>,
+    opts?: { persist?: boolean; immediate?: boolean }
+  ) {
     options.update((prev) => ({ ...prev, ...patch }));
+    if (opts?.persist) {
+      if (opts.immediate) {
+        void flushPersistOptions();
+      } else {
+        if (persistTimer) clearTimeout(persistTimer);
+        persistTimer = setTimeout(() => {
+          persistTimer = null;
+          void flushPersistOptions();
+        }, 250);
+      }
+    }
   }
 
   function dismissError(explicitKey?: string) {
@@ -120,9 +184,9 @@ export function useChatVideoGen(getTargetKey?: () => string) {
     const cur = videoJobsByTarget()[key];
     stopPollerFor(key);
     setJobForTarget(key, null);
-    if (cur?.jobId) {
+    if (cur) {
       try {
-        await sipApi.cancelChatVideo(cur.jobId);
+        if (cur.jobId) await sipApi.cancelChatVideo(cur.jobId);
       } catch {
         // best-effort cancel
       }
@@ -141,24 +205,29 @@ export function useChatVideoGen(getTargetKey?: () => string) {
     }
   }
 
-  async function start(input: StartChatVideoInput) {
+  async function start(request: StartChatVideoInput) {
+    if (persistTimer) void flushPersistOptions();
+    const input = { ...request, options: request.options ?? options() };
     const key = input.targetKey?.trim() || resolveTargetKey();
     if (videoJobsByTarget()[key]?.status === "running") {
       notify("当前内容正在后台制片中，无需重复发起");
       return;
     }
 
-    popoverOpen.set(false);
+    if (key === resolveTargetKey()) popoverOpen.set(false);
     const displayTitle = input.title?.trim() || "当前内容";
     const activityId = `video:${key}:${Date.now().toString(36)}`;
-    const opts = options();
+    const isCurrent = () => videoJobsByTarget()[key]?.activityId === activityId;
+    const mode = input.action?.mode ?? "create";
 
-    const initialStageMsg =
-      input.mode === "refine"
-        ? "正在载入原舞台与音轨，准备按精修指令微调…"
-        : input.mode === "restyle"
-          ? "正在复用原脚本与配音轨，准备换风格重绘…"
-          : "正在后台启动创意导演与素材打包…";
+    const initialStageMsg = {
+      refine: "正在载入原画面与配音…",
+      restyle: "正在复用脚本与配音，准备重绘…",
+      reframe: "正在复用配音，为新画幅重新排版…",
+      manuscript: "正在读取分镜稿，核对改动的镜头…",
+      reshoot: "正在保留其他镜头，准备局部重做…",
+      create: "正在整理原文和素材…",
+    }[mode];
 
     setJobForTarget(key, {
       targetKey: key,
@@ -186,48 +255,44 @@ export function useChatVideoGen(getTargetKey?: () => string) {
     });
 
     try {
+      const optionsForRun = videoRunOptions(input.options, input.action);
+      if (mode === "create" && typeof input.source === "function") {
+        input.source = await input.source();
+        if (!isCurrent()) return;
+      }
       const started = await sipApi.startChatVideo({
+        ...optionsForRun,
         prompt: input.prompt,
         title: input.title,
-        sourceText: input.sourceText,
-        sourceHtml: input.sourceHtml,
         contentKind: input.contentKind,
-        images: input.images,
-        aspectRatio: opts.aspectRatio,
-        quality: opts.quality,
-        fps: opts.fps,
-        durationSec: opts.durationSec,
-        enableTts: opts.enableTts,
-        showSubtitles: opts.showSubtitles,
-        bilingualSubtitles: opts.bilingualSubtitles,
-        secondaryLang: opts.secondaryLang,
-        creativeHint: input.creativeHintOverride ?? opts.creativeHint,
-        enableKeyArt: opts.enableKeyArt ?? true,
-        enableVlmCritique: opts.enableVlmCritique ?? true,
-        mode: input.mode ?? "create",
-        sourceJobId: input.sourceJobId,
-        refineInstruction: input.refineInstruction,
-        providerId: opts.providerId,
-        model: opts.model,
+        ...(mode === "create" ? input.source : {}),
+        images: optionsForRun.useSourceImages ? input.images : undefined,
       });
-
       const id = started.jobId;
+      if (!isCurrent()) {
+        await sipApi.cancelChatVideo(id).catch(() => {});
+        return;
+      }
       setJobForTarget(key, {
         targetKey: key,
         activityId,
         jobId: id,
         title: displayTitle,
         prompt: input.prompt,
-        stageMessage: "正在构思视频分镜与解说脚本…",
+        stageMessage: initialStageMsg,
         progress: 0.08,
         status: "running",
         retryInput: input,
       });
 
       stopPollerFor(key);
+      let pending = false;
       const timer = setInterval(async () => {
+        if (pending || !isCurrent()) return;
+        pending = true;
         try {
           const st = await sipApi.getChatVideoStatus(id);
+          if (!isCurrent()) return;
           const msg = st.message || "正在后台生成讲解视频…";
           const prog = typeof st.progress === "number" ? st.progress : 0.2;
 
@@ -239,6 +304,7 @@ export function useChatVideoGen(getTargetKey?: () => string) {
               title: displayTitle,
               prompt: input.prompt,
               stageMessage: msg,
+              previewPath: st.previewPath || undefined,
               progress: prog,
               status: "running",
               retryInput: input,
@@ -265,8 +331,8 @@ export function useChatVideoGen(getTargetKey?: () => string) {
               ...st.result,
               prompt: input.prompt,
             });
-            const sec = (st.result.elapsedMs / 1000).toFixed(1);
-            const label = `${st.result.provider} · ${st.result.model} (${sec}s)`;
+            const sec = ((st.result.elapsedMs ?? 0) / 1000).toFixed(1);
+            const label = [st.result.provider, st.result.model, sec + " 秒"].filter(Boolean).join(" · ");
             input.onSuccess(md, label, key);
             const mp4Path = st.result.mp4Path;
             upsertClientActivity({
@@ -278,6 +344,11 @@ export function useChatVideoGen(getTargetKey?: () => string) {
               progress: 1,
               targetKey: key,
               artifactPath: mp4Path || undefined,
+              previewUrl: st.result.posterUrl || undefined,
+              durationSec: st.result.durationSec || undefined,
+              aspectRatio: st.result.aspectRatio || undefined,
+              hasKit: Boolean(st.result.kitPath),
+              fileExists: true,
               openLabel: "查看文章与对话",
               revealLabel: "打开文件夹",
               onOpen: input.onOpen,
@@ -328,6 +399,7 @@ export function useChatVideoGen(getTargetKey?: () => string) {
             notify(`《${displayTitle}》视频生成失败：${errMsg}`, "error");
           }
         } catch (e) {
+          if (!isCurrent()) return;
           stopPollerFor(key);
           const msg = String(e).replace(/^Error:\s*/, "");
           setJobForTarget(key, {
@@ -355,10 +427,13 @@ export function useChatVideoGen(getTargetKey?: () => string) {
           });
           input.onError(`查询视频进度失败：${msg}`, key);
           notify(`视频生成中断：${msg}`, "error");
+        } finally {
+          pending = false;
         }
       }, 650);
       activePollers.set(key, timer);
     } catch (e) {
+      if (!isCurrent()) return;
       const msg = String(e).replace(/^Error:\s*/, "");
       setJobForTarget(key, {
         targetKey: key,
@@ -400,14 +475,19 @@ export function useChatVideoGen(getTargetKey?: () => string) {
   }
 
   return {
+    currentJob,
     busy,
     jobId,
     stageMessage,
+    previewPath,
     progress,
     failedJob,
     popoverOpen,
+    registerSubmit,
+    submitComposer,
     options,
     updateOptions,
+    flushPersistOptions,
     start,
     cancel,
     retry,

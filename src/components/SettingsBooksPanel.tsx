@@ -18,10 +18,12 @@ import {
   updateBookAppearance,
 } from "../store/bookStore";
 import { SIP_ACCENT } from "../utils/tokens";
+import { t } from "../utils/i18n";
 import {
   ArrowLeftRight,
   BookMarked,
   BookOpen,
+  FolderOpen,
   Ico,
   RefreshCw,
   Upload,
@@ -50,8 +52,8 @@ export function SettingsBooksSection() {
     <View class="gap-4">
       <SettingsSegmentedTabs
         tabs={[
-          { id: "library", label: "本地书库与云同步" },
-          { id: "weread", label: "微信读书" },
+          { id: "library", label: t("settings.tabs.booksLibrary") },
+          { id: "weread", label: t("settings.tabs.booksWeRead") },
         ]}
         value={activeTab}
         onChange={(id) => settingsSubTab.set(id)}
@@ -111,6 +113,7 @@ export function SettingsBooksSection() {
                   </View>
                   <SipButton
                     label="浏览…"
+                    icon={FolderOpen}
                     onPress={async () => {
                       try {
                         const { path } = await sipApi.pickLocalFolder("选择书库位置");
@@ -129,8 +132,12 @@ export function SettingsBooksSection() {
                     size="sm"
                     variant="primary"
                     onPress={async () => {
-                      await updateBookAppearance({ customLibraryDir: customDir().trim() });
-                      notify("已更新书库目录");
+                      try {
+                        await updateBookAppearance({ customLibraryDir: customDir().trim() });
+                        notify("已更新书库目录");
+                      } catch (e) {
+                        notify(`保存失败：${String(e)}`, "error");
+                      }
                     }}
                   />
                 </View>

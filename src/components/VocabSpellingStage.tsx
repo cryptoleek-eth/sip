@@ -1,15 +1,15 @@
 /**
- * [INPUT]: depends on nsh primitives (AudioPlayer, cleanup, computed, effect, Image, signal, Text, View), Input from "nsh/base", sipApi, Icons, SipButton, SipEmptyState, WordCard (PronounceButton, fetchWordAtlasCached, vocabSource), and VocabWord / WordAtlasEntry / WordAtlasSfxName types
- * [OUTPUT]: exports VocabSpellingStage and blankTargetWord() providing interactive letter-by-letter spelling practice with illustrations, UK/US/example audio, blanked context sentences, hint/reveal controls, optional Word Atlas sfx cues, streak counter, and FSRS grading loop
+ * [INPUT]: depends on nsh primitives (AudioPlayer, cleanup, computed, effect, Image, signal, Text, View, InputRef), Input from "nsh/base", sipApi, Icons, SipButton, SipEmptyState, WordCard (PronounceButton, fetchWordAtlasCached, vocabSource), and VocabWord / WordAtlasEntry / WordAtlasSfxName types
+ * [OUTPUT]: exports VocabSpellingStage and blankTargetWord() providing unified direct-on-slot letter-by-letter spelling input (transparent native Input over slots, honest focus highlight, auto-refocus after audio/hint controls), illustrations, UK/US/example audio, blanked context sentences, hint/reveal controls, optional Word Atlas sfx cues, streak counter, and FSRS grading loop
  * [POS]: Spelling trainer stage inside VocabView's third mode ("spell"), inspired by SubCast's spelling review and enhanced with Word Atlas media
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { AudioPlayer, cleanup, computed, effect, Image, signal, Text, View } from "nsh";
+import { AudioPlayer, cleanup, computed, effect, Image, signal, Text, View, type InputRef } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import type { VocabWord, WordAtlasEntry, WordAtlasSfxName } from "../types";
 import { SIP_ACCENT } from "../utils/tokens";
-import { CheckCircle2, Eye, Ico, Keyboard, RotateCcw, Volume2, VolumeX } from "./Icons";
+import { CheckCircle2, Eye, Ico, RotateCcw, Volume2, VolumeX } from "./Icons";
 import { SipButton } from "./SipButton";
 import { SipEmptyState } from "./SipEmptyState";
 import { fetchWordAtlasCached, PronounceButton, vocabSource } from "./WordCard";
@@ -89,8 +89,22 @@ export function VocabSpellingStage(props: {
   const hintsUsed = signal(0);
   const outcome = signal<"idle" | "correct" | "revealed">("idle");
   const ratingBusy = signal(false);
+  const inputFocused = signal(false);
   const atlas = signal<WordAtlasEntry | null>(null);
+  let inputRef: InputRef | null = null;
   let atlasTicket = 0;
+
+  function focusSpellInput() {
+    if (outcome() !== "idle") return;
+    queueMicrotask(() => {
+      if (outcome() !== "idle" || !inputRef) return;
+      inputRef.focus();
+      const end = typed().length;
+      try {
+        inputRef.setSelection(end, end);
+      } catch {}
+    });
+  }
 
   const sessionWords = computed(() => {
     const base = props.queue();
@@ -128,6 +142,7 @@ export function VocabSpellingStage(props: {
     outcome.set("idle");
     atlas.set(null);
     if (!w) return;
+    focusSpellInput();
     void fetchWordAtlasCached(w.word).then((meta) => {
       if (ticket === atlasTicket && meta.found) {
         atlas.set(meta);
@@ -233,6 +248,8 @@ export function VocabSpellingStage(props: {
     if (checkMatches(nextVal, answer)) {
       outcome.set("correct");
       playVocabSfx("correct", sfxEnabled());
+    } else {
+      focusSpellInput();
     }
   }
 
@@ -281,6 +298,7 @@ export function VocabSpellingStage(props: {
     const list = remainingWords();
     if (list.length <= 1) return;
     cursorIndex.update((n) => (n + 1) % list.length);
+    focusSpellInput();
   }
 
   function handleRestart() {
@@ -310,7 +328,10 @@ export function VocabSpellingStage(props: {
               </If>
             </View>
             <View
-              onPress={() => sfxEnabled.update((v) => !v)}
+              onPress={() => {
+                sfxEnabled.update((v) => !v);
+                focusSpellInput();
+              }}
               role="button"
               style={{ cursor: "pointer" }}
               class="flex-row items-center gap-1 rounded-md px-2 py-0.5 hover:bg-muted/70 active:opacity-75"
@@ -398,19 +419,19 @@ export function VocabSpellingStage(props: {
               <View class="flex-row items-center justify-center flex-wrap gap-1.5">
                 <If
                   when={atlas()?.found && atlas()?.id && (atlas()?.hasUs || atlas()?.hasUk)}
-                  else={<PronounceButton word={w().word} label="听发音" />}
+                  else={<PronounceButton word={w().word} label="听发音" onAfterPress={focusSpellInput} />}
                 >
                   <If when={!!atlas()?.hasUs}>
-                    <PronounceButton word={w().word} atlasId={atlas()!.id} audioKind="us" label="美音" />
+                    <PronounceButton word={w().word} atlasId={atlas()!.id} audioKind="us" label="美音" onAfterPress={focusSpellInput} />
                   </If>
                   <If when={!!atlas()?.hasUk}>
-                    <PronounceButton word={w().word} atlasId={atlas()!.id} audioKind="uk" label="英音" />
+                    <PronounceButton word={w().word} atlasId={atlas()!.id} audioKind="uk" label="英音" onAfterPress={focusSpellInput} />
                   </If>
                 </If>
                 <If when={!!atlas()?.hasEx && !!atlas()?.id}>
-                  <PronounceButton word={w().word} atlasId={atlas()!.id} audioKind="ex" label="例句" />
+                  <PronounceButton word={w().word} atlasId={atlas()!.id} audioKind="ex" label="例句" onAfterPress={focusSpellInput} />
                 </If>
-                <PronounceButton word={w().word} clip={w()} />
+                <PronounceButton word={w().word} clip={w()} onAfterPress={focusSpellInput} />
               </View>
             </View>
 
@@ -428,76 +449,124 @@ export function VocabSpellingStage(props: {
               </View>
             </If>
 
-            {/* Letter-by-Letter Interactive Slots */}
+            {/* Unified Direct-on-Slot Interactive Letter Input */}
             <View class="w-full items-center gap-3">
-              <View class="flex-row flex-wrap items-center justify-center gap-1.5 px-2">
-                <Each of={targetChars()}>
-                  {(ch, idx) => {
-                    const entered = () => typed()[idx()] ?? "";
-                    const isSep = () => isAutoSeparator(ch());
-                    const isMatch = () => entered() !== "" && normChar(entered()) === normChar(ch());
-                    const isWrong = () => entered() !== "" && !isMatch();
-                    const isCursor = () => outcome() === "idle" && idx() === typed().length;
+              <View
+                testID="vocab-spell-slots"
+                onPress={focusSpellInput}
+                style={{
+                  position: "relative",
+                  cursor: outcome() === "idle" ? "text" : "default",
+                }}
+                class="w-full items-center rounded-xl py-2 px-2"
+              >
+                <View class="flex-row flex-wrap items-center justify-center gap-1.5">
+                  <Each of={targetChars()}>
+                    {(ch, idx) => {
+                      const entered = () => typed()[idx()] ?? "";
+                      const isSep = () => isAutoSeparator(ch());
+                      const isMatch = () => entered() !== "" && normChar(entered()) === normChar(ch());
+                      const isWrong = () => entered() !== "" && !isMatch();
+                      const isActiveCursor = () =>
+                        outcome() === "idle" && inputFocused() && idx() === typed().length;
+                      const isIdleCursor = () =>
+                        outcome() === "idle" && !inputFocused() && idx() === typed().length;
 
-                    return (
-                      <If
-                        when={!isSep()}
-                        else={
-                          <View class="items-center justify-center px-1" style={{ height: 40 }}>
-                            <Text class="text-[18px] font-mono text-muted-foreground">
-                              {ch() === " " ? "·" : ch()}
-                            </Text>
-                          </View>
-                        }
-                      >
-                        <View
-                          class={
-                            outcome() === "revealed"
-                              ? "rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/75 dark:bg-amber-950/35 items-center justify-center"
-                              : isMatch()
-                                ? "rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/35 items-center justify-center"
-                                : isWrong()
-                                  ? "rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/35 items-center justify-center"
-                                  : isCursor()
-                                    ? "rounded-lg border-2 border-sip-accent bg-background items-center justify-center"
-                                    : "rounded-lg border border-border/75 bg-muted/35 items-center justify-center"
+                      return (
+                        <If
+                          when={!isSep()}
+                          else={
+                            <View class="items-center justify-center px-1" style={{ height: 42 }}>
+                              <Text class="text-[18px] font-mono text-muted-foreground">
+                                {ch() === " " ? "·" : ch()}
+                              </Text>
+                            </View>
                           }
-                          style={{ minWidth: 30, height: 40, paddingHorizontal: 6 }}
                         >
-                          <Text
+                          <View
                             class={
                               outcome() === "revealed"
-                                ? "text-[18px] font-mono font-semibold text-amber-800 dark:text-amber-300"
+                                ? "rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/75 dark:bg-amber-950/35 items-center justify-center"
                                 : isMatch()
-                                  ? "text-[18px] font-mono font-semibold text-emerald-700 dark:text-emerald-300"
+                                  ? "rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/35 items-center justify-center"
                                   : isWrong()
-                                    ? "text-[18px] font-mono font-semibold text-rose-700 dark:text-rose-300"
-                                    : "text-[18px] font-mono text-muted-foreground/45"
+                                    ? "rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50/80 dark:bg-rose-950/35 items-center justify-center"
+                                    : isActiveCursor()
+                                      ? "rounded-lg border-2 border-sip-accent bg-background items-center justify-center"
+                                      : isIdleCursor()
+                                        ? "rounded-lg border border-sip-accent/45 bg-background items-center justify-center"
+                                        : "rounded-lg border border-border/75 bg-muted/35 items-center justify-center"
                             }
+                            style={{ minWidth: 34, height: 42, paddingHorizontal: 6 }}
                           >
-                            {entered() !== "" ? entered() : outcome() === "idle" ? "" : ch()}
-                          </Text>
-                        </View>
-                      </If>
-                    );
-                  }}
-                </Each>
+                            <Text
+                              class={
+                                outcome() === "revealed"
+                                  ? "text-[18px] font-mono font-semibold text-amber-800 dark:text-amber-300"
+                                  : isMatch()
+                                    ? "text-[18px] font-mono font-semibold text-emerald-700 dark:text-emerald-300"
+                                    : isWrong()
+                                      ? "text-[18px] font-mono font-semibold text-rose-700 dark:text-rose-300"
+                                      : "text-[18px] font-mono text-muted-foreground/45"
+                              }
+                            >
+                              {entered() !== "" ? entered() : outcome() === "idle" ? "" : ch()}
+                            </Text>
+                          </View>
+                        </If>
+                      );
+                    }}
+                  </Each>
+                </View>
+
+                <If when={outcome() === "idle"}>
+                  <Input
+                    ref={(r: InputRef) => {
+                      inputRef = r;
+                    }}
+                    testID="vocab-spell-input"
+                    autoFocus
+                    caret={false}
+                    autoCorrect={false}
+                    autoCapitalize="none"
+                    submitBehavior="submit"
+                    value={typed()}
+                    onFocus={() => inputFocused.set(true)}
+                    onBlur={() => inputFocused.set(false)}
+                    onChange={(e) => handleTypedChange(e.value)}
+                    onSubmit={handleSubmit}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      opacity: 0.01,
+                      color: "transparent",
+                    }}
+                  />
+                </If>
               </View>
 
-              {/* Active Input & Controls while Typing */}
+              {/* Inline Focus Hint & Action Controls while Typing */}
               <If when={outcome() === "idle"}>
                 <View class="w-full items-center gap-2.5" style={{ maxWidth: 360 }}>
-                  <View class="w-full flex-row items-center gap-2 rounded-xl border border-border bg-background px-3.5 py-2">
-                    <Ico icon={Keyboard} size={14} class="text-muted-foreground" />
-                    <Input
-                      testID="vocab-spell-input"
-                      autoFocus
-                      value={typed()}
-                      placeholder={`输入 ${w().word.trim().length} 个字母的英文拼写…`}
-                      onChange={(e) => handleTypedChange(e.value)}
-                      onSubmit={handleSubmit}
-                      class="flex-1 text-[15px] font-mono text-foreground"
-                    />
+                  <View
+                    onPress={focusSpellInput}
+                    style={{ cursor: inputFocused() ? "default" : "pointer" }}
+                    class="px-2 py-0.5 rounded-md"
+                  >
+                    <Text
+                      class={
+                        inputFocused()
+                          ? "text-[11.5px] text-muted-foreground text-center"
+                          : "text-[11.5px] font-medium text-sip-accent text-center"
+                      }
+                    >
+                      {inputFocused()
+                        ? `${typed().length} / ${targetChars().length} 字母 · 直接键盘输入，回车确认`
+                        : `点击上方方框开始拼写（${targetChars().length} 个字母）`}
+                    </Text>
                   </View>
 
                   <View class="flex-row items-center justify-center flex-wrap gap-2">

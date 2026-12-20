@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (signal, Text, View), nsh/base (Input), sipApi, appStore (notify, sipSettings, updateSipTypography), SocialConfigStatus, PlatformIcon, SipButton, SocialPlatformSubsCard, and Icons
- * [OUTPUT]: exports SocialMorePlatformsTab covering zero-config open platforms (Bluesky/GitHub/HN/Substack/Mastodon/V2EX), inline subscription management across open & extension platforms, and collapsed Hacker News dual-track & RSSHub drawer
+ * [OUTPUT]: exports SocialMorePlatformsTab covering zero-config open platforms (Bluesky/GitHub/HN), inline subscription management across open platforms, and collapsed Hacker News dual-track drawer
  * [POS]: [ 更多平台 ] tab mounted inside SettingsSocialPanel
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -18,9 +18,6 @@ const OPEN_PLATFORMS = [
   { id: "bluesky", label: "Bluesky" },
   { id: "github", label: "GitHub" },
   { id: "hn", label: "Hacker News" },
-  { id: "substack", label: "Substack" },
-  { id: "mastodon", label: "Mastodon" },
-  { id: "v2ex", label: "V2EX" },
 ] as const;
 
 const MORE_SUB_PLATFORMS = [
@@ -30,10 +27,8 @@ const MORE_SUB_PLATFORMS = [
   "substack",
   "mastodon",
   "v2ex",
-  "reddit",
   "threads",
   "bilibili",
-  "rsshub",
 ];
 
 const field =
@@ -45,26 +40,16 @@ export function SocialMorePlatformsTab(props: {
   testingPlatform: () => string;
   testResults: () => Record<string, { ok: boolean; text: string }>;
   onSavePatch: (patch: Parameters<typeof sipApi.saveSocialConfig>[0], label: string) => Promise<void>;
-  onRunTest: (platform: "bluesky" | "rsshub" | "hn") => Promise<void>;
+  onRunTest: (platform: "bluesky" | "hn") => Promise<void>;
 }) {
   const advancedOpen = signal(false);
-  const rsshubUrl = signal(props.cfg()?.rsshubBaseUrl || sipSettings().rsshubBaseUrl || "https://rsshub.app");
-  const rsshubKey = signal("");
   const hnOriginInput = signal(sipSettings().hnOrigin || "https://hn.qiaomu.ai");
   const hnModeInput = signal<"hybrid" | "local">(sipSettings().hnSourceMode || "hybrid");
   const hnSaving = signal(false);
   const hnSaved = signal(false);
-  let hydratedCfg = Boolean(props.cfg());
 
   effect(() => {
-    const c = props.cfg();
     const s = sipSettings();
-    if (c && !hydratedCfg) {
-      hydratedCfg = true;
-      if (c.rsshubBaseUrl && rsshubUrl() === "https://rsshub.app") {
-        rsshubUrl.set(c.rsshubBaseUrl);
-      }
-    }
     if (s.hnOrigin && hnOriginInput() === "https://hn.qiaomu.ai") {
       hnOriginInput.set(s.hnOrigin);
     }
@@ -128,12 +113,12 @@ export function SocialMorePlatformsTab(props: {
         platforms={MORE_SUB_PLATFORMS}
         showPlatformBadge={true}
         title="已订阅的开放与扩展平台"
-        addPlaceholder="粘贴 Bluesky / GitHub / Substack / Mastodon / V2EX / RSSHub 链接"
+        addPlaceholder="粘贴 Bluesky / GitHub / Hacker News 链接"
         emptyTitle="还没有订阅开放平台内容"
-        emptyHint="支持 Bluesky、GitHub、Hacker News、Substack、Mastodon、V2EX 等，直接粘贴链接即可添加。"
+        emptyHint="支持 Bluesky、GitHub、Hacker News，粘贴链接即可订阅。"
       />
 
-      {/* 3. Collapsed Hacker News Dual-Track & RSSHub Drawer */}
+      {/* 3. Collapsed Hacker News Dual-Track Drawer */}
       <View class="rounded-2xl border border-border bg-card p-5 gap-3">
         <View
           onPress={() => advancedOpen.update((v) => !v)}
@@ -148,7 +133,7 @@ export function SocialMorePlatformsTab(props: {
               class="text-muted-foreground"
             />
             <Text class="text-[13px] font-medium text-foreground">
-              高级选项（Hacker News 加速 · RSSHub 扩展实例）
+              高级选项（Hacker News 加速模式）
             </Text>
           </View>
           <Text class="text-[11px] text-muted-foreground">
@@ -263,111 +248,6 @@ export function SocialMorePlatformsTab(props: {
                   }
                 >
                   {props.testResults().hn?.text}
-                </Text>
-              </If>
-            </View>
-
-            {/* RSSHub Base URL & Presets */}
-            <View class="gap-2 rounded-xl border border-border bg-sidebar p-3.5">
-              <View class="flex-row items-center justify-between gap-2">
-                <View class="gap-0.5">
-                  <Text class="text-[12px] font-medium text-foreground">
-                    RSSHub 扩展实例（用于 Reddit / B 站 / Threads 等主页订阅）
-                  </Text>
-                </View>
-                <If when={Boolean(props.cfg()?.rsshubKeyConfigured)}>
-                  <Text class="text-[11px] text-emerald-700 dark:text-emerald-400">
-                    已配置访问密钥
-                  </Text>
-                </If>
-              </View>
-              <View class="flex-row flex-wrap gap-1.5">
-                <Each
-                  of={
-                    props.cfg()?.presets ?? [
-                      { label: "RSSHub 官方", url: "https://rsshub.app" },
-                      { label: "RSSForever 镜像", url: "https://rsshub.rssforever.com" },
-                      { label: "Zeabur 镜像", url: "https://rsshub-instance.zeabur.app" },
-                      { label: "本地 Docker", url: "http://127.0.0.1:1200" },
-                    ]
-                  }
-                >
-                  {(p) => (
-                    <View
-                      onPress={() => {
-                        rsshubUrl.set(p().url);
-                        void props.onSavePatch({ rsshubBaseUrl: p().url }, `RSSHub（${p().label}）`);
-                      }}
-                      role="button"
-                      style={{ cursor: "pointer" }}
-                      class={
-                        rsshubUrl().replace(/\/$/, "") === p().url
-                          ? "rounded-md border border-transparent bg-sip-dot/10 px-2 py-1"
-                          : "rounded-md border border-border bg-card hover:bg-accent px-2 py-1"
-                      }
-                    >
-                      <Text
-                        class={
-                          rsshubUrl().replace(/\/$/, "") === p().url
-                            ? "text-[11px] font-medium text-sip-accent"
-                            : "text-[11px] text-muted-foreground"
-                        }
-                      >
-                        {p().label}
-                      </Text>
-                    </View>
-                  )}
-                </Each>
-              </View>
-              <View class="flex-row items-center gap-2">
-                <Input
-                  class={field}
-                  value={rsshubUrl()}
-                  placeholder="https://rsshub.app 或自建域名"
-                  onChange={(e) => rsshubUrl.set(e.value)}
-                  onSubmit={() => void props.onSavePatch({ rsshubBaseUrl: rsshubUrl() }, "RSSHub 地址")}
-                />
-                <Input
-                  class="w-32 h-8 px-2.5 rounded-lg border border-border bg-card text-[12px] text-foreground"
-                  masked
-                  value={rsshubKey()}
-                  placeholder="Access Key"
-                  onChange={(e) => rsshubKey.set(e.value)}
-                />
-                <SipButton
-                  size="xs"
-                  label="保存"
-                  loading={props.saving}
-                  onPress={() =>
-                    void props
-                      .onSavePatch(
-                        {
-                          rsshubBaseUrl: rsshubUrl(),
-                          ...(rsshubKey().trim() ? { rsshubKey: rsshubKey() } : {}),
-                        },
-                        "RSSHub 配置"
-                      )
-                      .then(() => rsshubKey.set(""))
-                  }
-                />
-                <SipButton
-                  size="xs"
-                  variant="secondary"
-                  label="测试"
-                  loadingLabel="测试中…"
-                  loading={() => props.testingPlatform() === "rsshub"}
-                  onPress={() => void props.onRunTest("rsshub")}
-                />
-              </View>
-              <If when={Boolean(props.testResults().rsshub)}>
-                <Text
-                  class={
-                    props.testResults().rsshub?.ok
-                      ? "text-[11.5px] text-emerald-700 dark:text-emerald-400"
-                      : "text-[11.5px] text-rose-600 dark:text-rose-400"
-                  }
-                >
-                  {props.testResults().rsshub?.text}
                 </Text>
               </If>
             </View>

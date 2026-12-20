@@ -1,7 +1,7 @@
 /**
- * [INPUT]: OS platform, installed system voices, sipApi from ../api/client, unifiedSettings from ../store/appStore, and MacOsVoiceItem from ../types
- * [OUTPUT]: exports TTS_VOICE_CATALOG, OPENAI_VOICES, TtsProfile, TtsRecentChoice, ttsPreviewTextForVoice, voice label resolution, recent-choice LRU management (max 8, credential-free), and unified TTS settings persistence
- * [POS]: Single source of truth for TTS voice catalogs, active profile resolution, preview sample copy, and recent voice history across SettingsVoicePanel, TtsVoicePopover, and SipTtsController
+ * [INPUT]: depends on sipApi from ../api/client, unifiedSettings from ../store/appStore, and MacOsVoiceItem from ../types
+ * [OUTPUT]: exports TTS_VOICE_CATALOG (voices + selectable models), OPENAI_VOICES, TtsProfile, TtsModelOption, TtsRecentChoice, ttsPreviewTextForVoice, engine readiness & model-option helpers, voice label resolution, recent-choice LRU management (max 8, credential-free), and unified TTS settings persistence
+ * [POS]: Single source of truth for TTS voice/model catalogs, active profile resolution, preview sample copy, and recent voice history across SettingsVoicePanel, TtsVoicePopover, and SipTtsController
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { signal } from "nsh";
@@ -15,8 +15,14 @@ export interface TtsVoiceOption {
   label: string;
 }
 
+export interface TtsModelOption {
+  id: string;
+  label: string;
+}
+
 export interface TtsVoiceCatalog {
   voices: TtsVoiceOption[];
+  models?: TtsModelOption[];
   docsUrl?: string;
   docsLabel?: string;
 }
@@ -115,6 +121,10 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
   doubao: {
     docsUrl: "https://www.volcengine.com/docs/6561/1257544",
     docsLabel: "豆包 2.0 官方音色列表",
+    models: [
+      { id: "seed-tts-2.0", label: "Seed TTS 2.0" },
+      { id: "seed-tts-1.0", label: "Seed TTS 1.0" },
+    ],
     voices: [
       { id: "zh_female_vv_uranus_bigtts", label: "Vivi 2.0（自然女声）" },
       { id: "zh_female_xiaohe_uranus_bigtts", label: "小何 2.0（温柔女声）" },
@@ -137,6 +147,7 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
   mimo: {
     docsUrl: "https://platform.xiaomimimo.com/#/docs/api/text-to-speech/openai-api",
     docsLabel: "小米 MiMo 音色文档",
+    models: [{ id: "mimo-v2.5-tts", label: "mimo-v2.5-tts" }],
     voices: [
       { id: "mimo_default", label: "默认音色（标准播报）" },
       { id: "冰糖", label: "冰糖（清甜女声）" },
@@ -152,6 +163,10 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
   qwen: {
     docsUrl: "https://help.aliyun.com/zh/model-studio/qwen-tts",
     docsLabel: "通义 Qwen-TTS 音色列表",
+    models: [
+      { id: "qwen3-tts-flash", label: "qwen3-tts-flash" },
+      { id: "qwen-tts-latest", label: "qwen-tts-latest" },
+    ],
     voices: [
       { id: "Cherry", label: "芊悦 Cherry（亲切女声）" },
       { id: "Ethan", label: "晨煦 Ethan（阳光男声）" },
@@ -167,11 +182,20 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
   openai: {
     docsUrl: "https://platform.openai.com/docs/guides/text-to-speech#voice-options",
     docsLabel: "OpenAI 音色文档",
+    models: [
+      { id: "gpt-4o-mini-tts", label: "gpt-4o-mini-tts" },
+      { id: "tts-1", label: "tts-1" },
+      { id: "tts-1-hd", label: "tts-1-hd" },
+    ],
     voices: OPENAI_VOICES,
   },
   siliconflow: {
     docsUrl: "https://docs.siliconflow.cn/cn/userguide/capabilities/text-to-speech",
     docsLabel: "硅基流动音色文档",
+    models: [
+      { id: "FunAudioLLM/CosyVoice2-0.5B", label: "CosyVoice2-0.5B" },
+      { id: "fnlp/MOSS-TTSD-v0.5", label: "MOSS-TTSD-v0.5" },
+    ],
     voices: [
       { id: "anna", label: "Anna（沉稳女声）" },
       { id: "alex", label: "Alex（沉稳男声）" },
@@ -186,6 +210,11 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
   minimax: {
     docsUrl: "https://platform.minimaxi.com/document/T2A%20V2",
     docsLabel: "MiniMax 官方音色文档",
+    models: [
+      { id: "speech-02-hd", label: "speech-02-hd" },
+      { id: "speech-02-turbo", label: "speech-02-turbo" },
+      { id: "speech-01-hd", label: "speech-01-hd" },
+    ],
     voices: [
       { id: "male-qn-qingse", label: "青涩青年（男声）" },
       { id: "male-qn-jingying", label: "精英青年（沉稳男声）" },
@@ -202,6 +231,11 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
   elevenlabs: {
     docsUrl: "https://elevenlabs.io/app/voice-library",
     docsLabel: "ElevenLabs 音色库",
+    models: [
+      { id: "eleven_multilingual_v2", label: "Multilingual v2" },
+      { id: "eleven_flash_v2_5", label: "Flash v2.5" },
+      { id: "eleven_turbo_v2_5", label: "Turbo v2.5" },
+    ],
     voices: [
       { id: "JBFqnCBsd6RMkjVDRZzb", label: "George（沉稳英式男声）" },
       { id: "EXAVITQu4vr4xnSDxMaL", label: "Sarah（柔和自然女声）" },
@@ -210,6 +244,10 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
     ],
   },
   local: {
+    models: [
+      { id: "melo", label: "MeloTTS" },
+      { id: "kokoro", label: "Kokoro" },
+    ],
     voices: [
       { id: "zf_001", label: "默认女声（zf_001）" },
       { id: "zm_001", label: "默认男声（zm_001）" },
@@ -218,6 +256,11 @@ export const TTS_VOICE_CATALOG: Record<string, TtsVoiceCatalog> = {
   custom: {
     docsUrl: "https://platform.openai.com/docs/api-reference/audio/createSpeech",
     docsLabel: "OpenAI 兼容 TTS 文档",
+    models: [
+      { id: "tts-1", label: "tts-1" },
+      { id: "tts-1-hd", label: "tts-1-hd" },
+      { id: "gpt-4o-mini-tts", label: "gpt-4o-mini-tts" },
+    ],
     voices: OPENAI_VOICES,
   },
 };
@@ -320,6 +363,11 @@ export function prependRecentChoice(existing: unknown, profile: TtsProfile): { l
 export function resolveActiveTtsProfile(): TtsProfile {
   const u = unifiedSettings();
   const sub = (u?.subcast ?? {}) as Record<string, unknown>;
+  const savedEngine = typeof sub.ttsEngine === "string" ? sub.ttsEngine.trim() : "";
+  const savedVoice = typeof sub.ttsVoice === "string" ? sub.ttsVoice.trim() : "";
+  // Upgrade legacy mismatched default (system + doubao voice) seamlessly to free Edge Neural TTS
+  const isLegacyUnconfiguredDefault =
+    savedEngine === "system" && (!savedVoice || savedVoice === "zh_female_vv_uranus_bigtts");
   const rawEngine = typeof sub.ttsEngine === "string" && sub.ttsEngine.trim() ? sub.ttsEngine.trim() : WINDOWS_TTS ? "system" : "edge";
   const engine = rawEngine === "system" || rawEngine === "macos" ? SYSTEM_ENGINE : rawEngine;
   const preset = u?.ttsPresets?.find((p) => p.id === engine);
@@ -332,7 +380,7 @@ export function resolveActiveTtsProfile(): TtsProfile {
   }
   const voice =
     (typeof svc.voice === "string" && svc.voice.trim()) ||
-    (typeof sub.ttsVoice === "string" && sub.ttsVoice.trim()) ||
+    (!isLegacyUnconfiguredDefault && savedVoice) ||
     preset?.voice ||
     (engine === "macos" ? "Tingting" : "zh-CN-YunxiNeural");
   return {
@@ -350,9 +398,36 @@ export function getRecentTtsChoices(): TtsRecentChoice[] {
   return normalizeRecentChoices(sub.ttsRecent);
 }
 
+export function findTtsPreset(engine: string) {
+  const id = engine === "macos" ? "system" : engine;
+  return unifiedSettings()?.ttsPresets?.find((p) => p.id === id || p.id === engine);
+}
+
+export function isTtsEngineReady(engine: string): boolean {
+  if (engine === "edge" || engine === "macos" || engine === "system" || engine === "local") {
+    return true;
+  }
+  const preset = findTtsPreset(engine);
+  if (!preset) return true;
+  return !preset.needsKey || Boolean(preset.hasKey);
+}
+
+export function getTtsModelOptions(engine: string, currentModel?: string): TtsModelOption[] {
+  const base = TTS_VOICE_CATALOG[engine]?.models ? [...(TTS_VOICE_CATALOG[engine]?.models ?? [])] : [];
+  const presetModel = findTtsPreset(engine)?.model?.trim();
+  if (presetModel && !base.some((m) => m.id === presetModel)) {
+    base.unshift({ id: presetModel, label: presetModel });
+  }
+  const cur = currentModel?.trim();
+  if (cur && !base.some((m) => m.id === cur)) {
+    base.unshift({ id: cur, label: cur });
+  }
+  return base;
+}
+
 export function engineDisplayName(engine: string): string {
   if (WINDOWS_TTS && (engine === "system" || engine === "macos")) return "Windows 本机";
-  const preset = unifiedSettings()?.ttsPresets?.find((p) => p.id === engine);
+  const preset = findTtsPreset(engine);
   if (preset?.name) return preset.name.split("（")[0].split("(")[0].trim();
   return TTS_ENGINE_LABELS[engine] || engine;
 }

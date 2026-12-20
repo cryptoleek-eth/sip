@@ -82,10 +82,8 @@ export function Splitter(props: SplitterProps) {
           width: 1,
           backgroundColor: dragging()
             ? SIP_ACCENT.mark
-            : hovered()
-              ? SIP_ACCENT.mark
-              : activeThemePalette(colorScheme()).border,
-          opacity: dragging() ? 1 : hovered() ? 0.55 : 0.75,
+            : activeThemePalette(colorScheme()).border,
+          opacity: dragging() ? 0.9 : hovered() ? 1 : 0.72,
         }}
         class="h-full"
       />

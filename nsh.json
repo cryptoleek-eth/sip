@@ -2,8 +2,8 @@
   "name": "Sip",
   "id": "ai.qiaomu.sip",
   "icon": "assets/app-icon.png",
-  "version": "0.3.8",
-  "build": 18,
+  "version": "0.4.3",
+  "build": 23,
   "window": {
     "title": "Sip · 细品",
     "defaultSize": {
@@ -84,6 +84,9 @@
   "updater": {
     "github": "joeseesun/sip",
     "publicKey": "fYkd6jSYWSSATKf9swnoylGkVEO5biDGcZ4E6SjXcR0=",
+    "channels": {
+      "beta": "https://github.com/joeseesun/sip/releases/download/beta/latest.json"
+    },
     "packages": {
       "roots": [
         "1RGc1XfL+tH1GG5Wqf03uKZMzCtGL5Z7Dh23WtpbfRo="

@@ -425,7 +425,7 @@ export function TtsTransportBar(props: TtsTransportBarProps) {
 
       {/* Searchable Voice Picker Popup */}
       <If when={voiceOpen()}>
-        <Popup anchor={voiceAnchor} close={() => voiceOpen.set(false)}>
+        <Popup anchor={voiceAnchor} align="start" close={() => voiceOpen.set(false)}>
           <TtsVoicePopover
             close={() => voiceOpen.set(false)}
             onSelectProfile={props.onProfileChange}

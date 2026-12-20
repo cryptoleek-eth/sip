@@ -159,6 +159,21 @@ html, body {
   outline-offset: 1px;
 }
 
+.sip-pdf-hl-region {
+  border: 1.5px dashed var(--sip-accent);
+  border-radius: 4px;
+  opacity: 0.55;
+}
+
+.sip-pdf-region-marquee {
+  position: absolute;
+  border: 1.5px dashed var(--sip-accent);
+  background: rgba(233, 111, 26, 0.14);
+  border-radius: 4px;
+  pointer-events: none;
+  z-index: 15;
+}
+
 .sip-pdf-tts-layer {
   position: absolute;
   inset: 0;
@@ -187,7 +202,302 @@ html, body {
 }
 
 .sip-pdf-link:hover {
-  background: rgba(233, 111, 26, 0.08);
+  background: rgba(233, 111, 26, 0.10);
+  border-radius: 2px;
+}
+
+/* PDF Citation Hover Preview Card */
+.sip-pdf-ref-preview {
+  position: fixed;
+  z-index: 40;
+  width: 348px;
+  max-height: 256px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--sip-bg);
+  border: 1px solid var(--sip-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.sip-pdf-ref-preview-head {
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sip-muted);
+  background: var(--sip-ui);
+  border-bottom: 1px solid var(--sip-border);
+}
+
+.sip-pdf-ref-preview-body {
+  overflow: hidden;
+  max-height: 222px;
+  padding: 4px;
+}
+
+.sip-pdf-ref-preview-body img {
+  display: block;
+  border-radius: 4px;
+}
+
+/* PDF Return-to-Origin Floating Pill */
+.sip-pdf-return-pill {
+  position: fixed;
+  right: 22px;
+  bottom: 24px;
+  z-index: 35;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--sip-border);
+  background: var(--sip-ui);
+  color: var(--sip-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+
+.sip-pdf-return-pill:hover {
+  background: var(--sip-bg);
+}
+
+/* AI Citation Jump Pulse Highlight */
+.sip-pdf-citation-flash-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.sip-pdf-citation-flash {
+  position: absolute;
+  border-radius: 3px;
+  background: rgba(233, 111, 26, 0.28);
+  box-shadow: 0 0 0 1.5px rgba(233, 111, 26, 0.65);
+  animation: sip-cite-pulse 2.4s ease-out forwards;
+}
+
+@keyframes sip-cite-pulse {
+  0% { opacity: 1; }
+  70% { opacity: 0.9; }
+  100% { opacity: 0; }
+}
+
+/* PDF 4-View Bilingual & Reflow Layout */
+.sip-pdf-host.sip-pdf-mode-split {
+  right: 50%;
+  width: 50%;
+  border-right: 1px solid var(--sip-border);
+}
+
+.sip-pdf-host.sip-pdf-mode-hidden {
+  display: none !important;
+}
+
+.sip-pdf-bilingual-pane {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  background: var(--sip-bg);
+  color: var(--sip-text);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  z-index: 6;
+}
+
+.sip-pdf-bilingual-pane.sip-pdf-pane-split {
+  left: 50%;
+  width: 50%;
+}
+
+.sip-pdf-bilingual-pane.sip-pdf-pane-full {
+  left: 0;
+  width: 100%;
+  align-items: center;
+}
+
+.sip-pdf-bi-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  width: 100%;
+  max-width: 780px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 20px;
+  background: var(--sip-bg);
+  border-bottom: 1px solid var(--sip-border);
+}
+
+.sip-pdf-bi-info {
+  font-size: 12px;
+  color: var(--sip-muted);
+  font-weight: 500;
+}
+
+.sip-pdf-bi-btn {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--sip-border);
+  background: var(--sip-ui);
+  color: var(--sip-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sip-pdf-bi-btn:hover:not(:disabled) {
+  border-color: var(--sip-accent);
+  color: var(--sip-accent);
+}
+
+.sip-pdf-bi-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.sip-pdf-bi-body {
+  width: 100%;
+  max-width: 780px;
+  padding: 16px 24px 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.sip-pdf-bi-page {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sip-pdf-bi-page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--sip-muted);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--sip-border);
+}
+
+.sip-pdf-bi-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--sip-accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.sip-pdf-bi-link-btn:hover:not(:disabled) {
+  background: rgba(233, 111, 26, 0.1);
+}
+
+.sip-pdf-bi-block {
+  position: relative;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.sip-pdf-bi-block:hover {
+  background: var(--sip-ui);
+  border-color: var(--sip-border);
+}
+
+.sip-pdf-bi-kind-title .sip-pdf-bi-zh,
+.sip-pdf-bi-kind-title .sip-pdf-bi-orig {
+  font-weight: 700;
+  font-size: 16px;
+}
+
+.sip-pdf-bi-kind-caption {
+  font-size: 12.5px;
+  color: var(--sip-muted);
+}
+
+.sip-pdf-bi-orig {
+  font-size: 13.5px;
+  line-height: 1.68;
+  color: var(--sip-muted);
+  margin-bottom: 6px;
+}
+
+.sip-pdf-bi-zh {
+  font-size: 15px;
+  line-height: 1.78;
+  color: var(--sip-text);
+}
+
+.sip-pdf-bi-zh.sip-pdf-bi-pending {
+  color: var(--sip-muted);
+  font-size: 13.5px;
+}
+
+.sip-pdf-bi-formula {
+  margin: 6px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--sip-ui);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.sip-pdf-bi-actions {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.sip-pdf-bi-block:hover .sip-pdf-bi-actions {
+  opacity: 1;
+}
+
+.sip-pdf-bi-mini-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--sip-border);
+  background: var(--sip-bg);
+  color: var(--sip-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.sip-pdf-bi-mini-btn:hover:not(:disabled) {
+  color: var(--sip-accent);
+  border-color: var(--sip-accent);
+}
+
+.sip-pdf-bi-empty {
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--sip-ui);
+  color: var(--sip-muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.sip-pdf-block-hover-box {
+  position: absolute;
+  border-radius: 4px;
+  background: rgba(233, 111, 26, 0.14);
+  outline: 1.5px solid rgba(233, 111, 26, 0.45);
+  pointer-events: none;
+  z-index: 4;
 }
 
 .sip-pdf-page-badge {

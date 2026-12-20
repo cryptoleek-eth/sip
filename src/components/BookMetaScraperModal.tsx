@@ -129,7 +129,7 @@ export function BookMetaScraperModal() {
                     query.set(v);
                   }}
                   onSubmit={() => void runSearch()}
-                  placeholder="输入书名、作者或 ISBN（中文书优先豆瓣，外文书优先 Google / Open Library）"
+                  placeholder="输入书名、作者或 ISBN"
                   class="h-9 rounded-lg border border-border bg-card px-3 text-[12.5px] text-foreground"
                 />
               </View>

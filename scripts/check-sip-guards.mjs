@@ -91,10 +91,40 @@ for (const file of walkTsx(COMPONENTS_DIR)) {
   });
 }
 
+// 3. Rust SipSettings <-> TypeScript SipSettings field drift guard
+{
+  const rustPath = path.join(ROOT, "ext", "sip-native", "src", "rss_db.rs");
+  const tsPath = path.join(ROOT, "src", "types.ts");
+  const rustSrc = fs.readFileSync(rustPath, "utf8");
+  const tsSrc = fs.readFileSync(tsPath, "utf8");
+
+  const rustBlock = rustSrc.match(/pub struct SipSettings\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const tsBlock = tsSrc.match(/export interface SipSettings\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+
+  const snakeToCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+  const rustFields = new Set(
+    [...rustBlock.matchAll(/^\s*pub\s+([a-z0-9_]+)\s*:/gm)].map((m) => snakeToCamel(m[1])),
+  );
+  const tsFields = new Set(
+    [...tsBlock.matchAll(/^\s*([a-zA-Z0-9_]+)\??\s*:/gm)].map((m) => m[1]),
+  );
+
+  for (const field of tsFields) {
+    if (!rustFields.has(field)) {
+      errors.push(`[settings-drift] ${rel(tsPath)}: SipSettings.${field} is missing in Rust rss_db::SipSettings`);
+    }
+  }
+  for (const field of rustFields) {
+    if (!tsFields.has(field)) {
+      errors.push(`[settings-drift] ${rel(rustPath)}: SipSettings.${field} is missing in TS src/types.ts SipSettings`);
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error(`Sip engineering guard failed with ${errors.length} violation(s):`);
   for (const err of errors) console.error(`  - ${err}`);
   process.exit(1);
 }
 
-console.log(`✓ Sip engineering guards passed (${walkTsx(COMPONENTS_DIR).length} component files + SettingsView search index verified)`);
+console.log(`✓ Sip engineering guards passed (${walkTsx(COMPONENTS_DIR).length} component files + SettingsView search index + SipSettings Rust/TS parity verified)`);

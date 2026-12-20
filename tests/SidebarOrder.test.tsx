@@ -151,10 +151,12 @@ test("侧栏统一分组与平铺视图、四维排序切换生效且支持通�
   await app.setViewport(1180, 820);
 
   await app.waitFor("id:sidebar-all-subs");
+  await app.waitFor("id:sidebar-pinned-feed-u");
   await app.waitFor("id:sidebar-folder-0");
   await app.waitFor("id:sidebar-folder-1");
   await app.waitFor("id:sidebar-more-btn");
   expect(app.shows("text:来源")).toBe(false);
+  expect(app.shows("text:初始化失败")).toBe(false);
 
   // 1. 自定义分组默认折叠，避免侧栏杂乱占地方
   expect(app.shows("text:阮一峰的网络日志")).toBe(false);

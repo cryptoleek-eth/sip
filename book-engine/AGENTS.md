@@ -5,10 +5,15 @@ build-joka.mjs: 执行 `node book-engine/build-joka.mjs`。读取相邻 joka-mob
 build-defuddle.mjs: 执行 `node book-engine/build-defuddle.mjs`。将 `defuddle/full`（Obsidian Web Clipper 核心）与 `src/sip-defuddle.js` 编译并 Gzip 预压缩输出 `ext/sip-native/assets/sip-defuddle.js.gz`，供离屏 WKWebView 零依赖调用。
 src/sip-defuddle.js: 浏览器端 Defuddle 提取入口（含懒加载图片还原与 SPA 就绪检测），挂载 `window.__sipDefuddleExtract`。
 src/sip-joka.js: 对接 Joka 主题、灵感画廊与组合生成器。加载本机字体与标志（可选字体离线或拉取失败时自动清理失败 Promise 缓存并回退内嵌霞鹜文楷出图）。用同一画布生成预览和导出图。
-build.mjs: 复用相邻 qiaomu-reader 的依赖。校验阅读脚本语法。将离线资源输出至 ext/sip-native/assets/book-engine。
+build.mjs: 复用相邻 qiaomu-reader 的依赖，并通过 `pdfjs-patch-plugin.mjs` 在构建期为 PDF.js 注入对象级配色与透明组渲染加速补丁。校验阅读脚本语法。将离线资源输出至 ext/sip-native/assets/book-engine。
+pdfjs-patch-plugin.mjs: esbuild 构建期插件，对 `pdfjs-dist/legacy/build/pdf.mjs` 精确应用对象级 `pageColors.mapColor`（保留 RGB 位图/渐变原色）、Knockout 透明组直绘与常量 Alpha 透明组原地绘制补丁。
+src/pdf-theme.js: PDF 对象级配色映射器（深色/浅色纸张自适应 + 4096 项缓存）。
+src/pdf-annot-export.js: 基于 PDF.js `annotationStorage` + `saveDocument()` 的无损增量批注写回引擎（含 macOS 预览 1.5pt 下划线细条与图表区域批注）。
+src/pdf-layout.js: 零等待本地 PDF 几何版面解析器（单/双栏检测、页眉页脚过滤、标题/正文/图注/公式块切分与稳定 `blockId`）。
+src/pdf-bilingual-view.js: PDF 四视图控制器（原文/对照/重排/译文、停稳对齐、双向 hover 联动与按页/单段翻译）。
 生成的 book-engine.js 含内嵌数据。保留原始字节。提交前执行 node --check ext/sip-native/assets/book-engine/book-engine.js。
 src/index.html: 载入阅读画布与本地脚本。
-src/book-engine.css: 宿主页面样式。区分品牌橙和错误红。
-src/sip-book-engine.js: 桥接原生阅读器、Foliate 与 PDF.js。同步清理已删除 EPUB CFI 高亮批注，分片让步式提取 PDF AI 上下文并按页释放未渲染 PDF 页缓存。标记空白段落。按纸色渲染链接，并支持 `unicode-range` 中英文字体分离与 `size-adjust`/字号偏移排版。
+src/book-engine.css: 宿主页面样式。区分品牌橙和错误红，含引用悬停预览、返回原处胶囊、图表框选与四视图双语布局样式。
+src/sip-book-engine.js: 视频请求单独提取当前章。普通上下文保持 24,000 字上限。桥接原生阅读器、Foliate 与 PDF.js。同步清理已删除 EPUB CFI 高亮批注，分片让步式提取 PDF AI 上下文；PDF 引擎支持对象级配色、24 页 LRU 密度缓存、零白屏缩放/切主题复用、固定缩放文字层、文内引用悬停预览与返回原处、`Option+拖拽` 图表区域批注、`Cmd+Z` 批注撤销、AI 溯源脉冲高亮（`flashPdfQuote`）及四视图双语联动。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

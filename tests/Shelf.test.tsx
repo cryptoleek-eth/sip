@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Shelf.tsx 的本地样本、原生书架和 NSH 无界面测试引擎。
- * [OUTPUT]: 验证详情中的个人与全书划线数。覆盖单书暂停、隐藏和恢复。检查浮层拦截与关闭、书目复用、发现返回、导入方向、虚拟滚动和书摘交互，避免访问真实账户。
+ * [OUTPUT]: 验证无评分书检索、找书换词、空清单和失败重试。验证详情中的个人与全书划线数。覆盖单书暂停、隐藏和恢复。检查浮层拦截与关闭、书目复用、发现返回、导入方向、虚拟滚动和书摘交互，避免访问真实账户。
  * [POS]: nsh test 自动执行的书架回归用例。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -201,4 +201,48 @@ test("WebDAV 未配置时不打扰顶栏，配置同步后显示状态图标与�
   await app.press("id:webdav-browser-batch-add");
   await app.waitFor("text:打开阅读");
   await app.press("id:webdav-browser-close");
+});
+
+test("发现好书换词后只接受当前请求，空结果、断网和清空各有反馈", async () => {
+  using app = await open("./Shelf.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1080, 680);
+  await app.waitFor("id:bookshelf-import-more-btn");
+  await app.press("id:bookshelf-import-more-btn");
+  await app.press("id:shelf-discover-menu");
+  await app.waitFor("text:静态书目 1");
+  await app.press("text:我的清单 (0)");
+  await app.waitFor("id:book-search-empty");
+  await app.press("id:book-search-reset");
+  await app.waitFor("text:静态书目 1");
+
+  const field = "id:discover-book-query";
+  expect(app.shows("text:未评分新书")).toBe(false);
+  await app.type(field, "new author");
+  await app.waitFor("text:未评分新书");
+  await app.clear(field);
+  await app.waitFor("text:静态书目 1");
+  for (const tab of ["公开书源 · Gutenberg", "乔木书库"]) {
+    await app.press("text:" + tab);
+    await app.waitFor(tab === "乔木书库" ? "text:搜乔木书库" : "text:搜索公版书");
+    await app.type(field, "slow");
+    await app.submit(field);
+    await app.clear(field);
+    await app.type(field, "new");
+    await app.submit(field);
+    await app.waitFor("text:书目 new");
+    await app.wait(1850);
+    expect(app.shows("text:书目 slow")).toBe(false);
+    expect(app.shows("text:书目 new")).toBe(true);
+    await app.clear(field);
+    expect(app.shows("text:书目 new")).toBe(false);
+    await app.type(field, "none");
+    await app.submit(field);
+    await app.waitFor("id:book-search-empty");
+    await app.clear(field);
+    await app.type(field, "offline");
+    await app.submit(field);
+    await app.waitFor("id:book-search-retry");
+    await app.clear(field);
+    expect(app.shows("id:book-search-retry")).toBe(false);
+  }
 });

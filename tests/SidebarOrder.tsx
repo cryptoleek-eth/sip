@@ -49,6 +49,7 @@ let sipState: SipSettings = {
   inspectorWidth: 330,
   sidebarSortMode: "manual",
   sidebarExpandedFolders: [],
+  sidebarPinnedKeys: ["rss:feed-u"],
 };
 
 const feeds: PersonalFeed[] = [

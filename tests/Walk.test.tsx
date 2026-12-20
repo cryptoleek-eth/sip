@@ -54,7 +54,7 @@ test("四类漫步、回看、键盘和阅读返回", async () => {
   await app.press("id:walk-prev");
   await app.waitFor("id:quote-copy-0");
   await app.press("id:walk-article");
-  await app.waitFor("text:阅读文章");
+  await app.waitFor("text:Read Article");
   await app.waitFor("text:一座老房子。");
   await app.press("id:walk-original");
   expect(app.shows("id:brand-en")).toBe(true);
@@ -65,13 +65,13 @@ test("四类漫步、回看、键盘和阅读返回", async () => {
   await app.press("id:tool-lookup-off");
   await app.press("id:tool-poster-off");
   await app.press("id:tool-translate-off");
-  await app.press("text:随机漫步");
+  await app.press("text:Random Walk");
   await app.waitFor("id:walk-open");
   expect(app.shows("id:walk-lookup")).toBe(false);
   await app.keyboard.press("mod+,");
   await app.press("id:settings-nav-reading");
   await app.press("id:tool-lookup-more");
-  await app.press("text:随机漫步");
+  await app.press("text:Random Walk");
   await app.waitFor("id:walk-lookup");
   await app.press("id:walk-lookup");
   await app.press("id:term-house");
@@ -85,17 +85,17 @@ test("四类漫步、回看、键盘和阅读返回", async () => {
   await app.press("id:walk-open");
   await app.waitFor("id:walk-return");
   await app.press("id:walk-return");
-  await app.waitFor("text:阅读文章");
+  await app.waitFor("text:Read Article");
   await app.press("id:walk-podcast");
-  await app.waitFor("text:打开单集");
+  await app.waitFor("text:Open Episode");
   await app.waitFor("text:城市里的鸟");
   await app.waitFor("text:Birds in the city");
-  await app.waitFor("text:重试翻译");
+  await app.waitFor("text:Retry Translation");
   await app.press("id:walk-translate");
   await app.waitFor("text:沿着同一段河道，跟录音师听听天亮前的半小时。");
   await app.press("id:walk-open");
   await app.waitFor("id:walk-return");
-  await app.press("text:字幕");
+  await app.press("text:Transcript");
   await app.waitFor("id:subtitle-line-0");
   await app.waitFor("id:subtitle-words-0");
   await app.press("id:subtitle-line-0");
@@ -107,9 +107,9 @@ test("四类漫步、回看、键盘和阅读返回", async () => {
   await app.press("id:settings-nav-reading");
   await app.press("id:tool-poster-more");
   await app.press("id:tool-translate-bar");
-  await app.press("text:随机漫步");
+  await app.press("text:Random Walk");
   await app.press("id:walk-open");
-  await app.press("text:字幕");
+  await app.press("text:Transcript");
   await app.waitFor("id:subtitle-line-0");
   await app.press("id:subtitle-line-0");
   await app.press("id:subtitle-0-more");
@@ -129,7 +129,7 @@ test("四类漫步、回看、键盘和阅读返回", async () => {
   await app.press("id:word-close");
   await app.waitUntil(()=>app.audio().filter(c=>c.src.includes("episode.mp3")).pop()?.command==="resume");
   await app.keyboard.press("escape");
-  await app.waitFor("text:打开单集");
+  await app.waitFor("text:Open Episode");
   await app.press("id:walk-zh");
   expect(app.shows("id:brand-en")).toBe(true);
   expect(app.shows("id:brand-zh")).toBe(false);
@@ -144,16 +144,16 @@ test("四类漫步、回看、键盘和阅读返回", async () => {
   const second = read();
   expect(!!second && first !== second).toBe(true);
   await app.keyboard.press("left");
-  await app.waitFor("text:下一条");
+  await app.waitFor("text:Next");
   expect(read()).toBe(first);
   await app.keyboard.press("right");
-  await app.waitFor("text:换一条");
+  await app.waitFor("text:Shuffle");
   expect(read()).toBe(second);
   await app.keyboard.press("k");
-  await app.waitFor("text:下一条");
+  await app.waitFor("text:Next");
   expect(read()).toBe(first);
   await app.keyboard.press("j");
-  await app.waitFor("text:换一条");
+  await app.waitFor("text:Shuffle");
   expect(read()).toBe(second);
   await app.keyboard.press("j");
   await app.wait(400);
@@ -178,7 +178,7 @@ test("四类漫步、回看、键盘和阅读返回", async () => {
 });
 
 test("播客暂停稳定生效：按钮、空格、K 键与跳句后立即暂停不回弹", async () => {
-  using app = await open("./Walk.tsx", { platform: "macos" });
+  using app = await open("./Walk.tsx", { platform: "macos", locale: "zh-CN" });
   await app.setViewport(1380, 860);
   await app.waitFor("id:walk-podcast");
   await app.press("id:walk-podcast");

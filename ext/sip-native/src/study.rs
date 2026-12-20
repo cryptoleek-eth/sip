@@ -120,6 +120,10 @@ pub async fn action(state: &SipState, p: &Value) -> Result<Value> {
             return Ok(json!({"chapters":chapters}));
         }
         "download" => {
+            if let Some(vid) = ep.video_id.as_deref().filter(|v| crate::ted::strip_ted_video_id(v).is_some()) {
+                let path = crate::ted::ensure_local_audio(state, id, vid).await?;
+                return Ok(json!({"path": path.to_string_lossy()}));
+            }
             return Ok(json!({"path":ops::download_episode(ctx,id,&NoopSink).await?.path}));
         }
         "clip" => {
@@ -138,6 +142,12 @@ pub async fn action(state: &SipState, p: &Value) -> Result<Value> {
                 offline::find(&ctx.data, id).or_else(|| offline::cached(&ctx.data, id))
             {
                 clip::make(&ctx.data, clip::Source::File(saved.path.into()), id, a, b)
+                    .await?
+                    .to_string_lossy()
+                    .into_owned()
+            } else if let Some(vid) = ep.video_id.as_deref().filter(|v| crate::ted::strip_ted_video_id(v).is_some()) {
+                let local = crate::ted::ensure_local_audio(state, id, vid).await?;
+                clip::make(&ctx.data, clip::Source::File(local), id, a, b)
                     .await?
                     .to_string_lossy()
                     .into_owned()
@@ -179,7 +189,16 @@ pub async fn action(state: &SipState, p: &Value) -> Result<Value> {
             db::set_blob(&ctx.db.lock(), id, "sip-offset", &offset.to_string())?;
         }
         "align" => {
-            let r = if ep.video_id.is_some() {
+            let is_ted = ep
+                .video_id
+                .as_deref()
+                .is_some_and(|v| crate::ted::strip_ted_video_id(v).is_some());
+            let r = if is_ted {
+                if let Some(vid) = ep.video_id.as_deref() {
+                    let _ = crate::ted::ensure_local_audio(state, id, vid).await?;
+                }
+                ops::align_audio(ctx, id, true, None, p["at"].as_f64(), &NoopSink).await?
+            } else if ep.video_id.is_some() {
                 ops::align_video(ctx, id, true).await?
             } else {
                 ops::align_audio(ctx, id, true, None, p["at"].as_f64(), &NoopSink).await?
@@ -189,7 +208,7 @@ pub async fn action(state: &SipState, p: &Value) -> Result<Value> {
                 "无法自动校准，请选择正在听的那句话"
             );
             let conn = ctx.db.lock();
-            let k = if ep.video_id.is_some() {
+            let k = if ep.video_id.is_some() && !is_ted {
                 "tmap-video"
             } else {
                 "tmap"

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: depends on readability::{fetch_and_extract_article, build_obsidian_clipper_markdown, ExtractedArticle}, obsidian_source, obsidian_db::ObsidianSource, state::SipState, reqwest, regex, sha2, dirs, serde_json
- * [OUTPUT]: exports resolve_clip_folder, set_clip_folder, and clip_url_to_local_folder (saves Obsidian Web Clipper-style Markdown with localized images and auto-mounts the folder as an Obsidian local source)
- * [POS]: Local-first web clipper engine in ext/sip-native powering right-click "抓取" on external links across all articles and configurable clip folder storage in Settings
+ * [OUTPUT]: exports resolve_clip_folder, set_clip_folder, clip_url_to_local_folder, ingest_clipped_document, and take_pending_clip_arrival (saves Obsidian Web Clipper-style Markdown with localized images, imports highlights, and auto-mounts the folder as an Obsidian local source)
+ * [POS]: Local-first web clipper engine in ext/sip-native powering right-click "抓取" on external links, Qiaomu Clipper Chrome extension direct ingestion, and configurable clip folder storage in Settings
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::obsidian_db::ObsidianSource;
@@ -10,6 +10,7 @@ use crate::readability::{build_obsidian_clipper_markdown, fetch_and_extract_arti
 use crate::state::SipState;
 use anyhow::{anyhow, Result};
 use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,61 @@ use std::sync::Arc;
 const DESKTOP_SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
 const MAX_CLIP_IMAGES: usize = 30;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+static PENDING_CLIP_ARRIVAL: Lazy<Mutex<Option<Value>>> = Lazy::new(|| Mutex::new(None));
+
+pub fn take_pending_clip_arrival() -> Option<Value> {
+    PENDING_CLIP_ARRIVAL.lock().take()
+}
+
+pub fn clip_folder_display_name(state: &SipState) -> (PathBuf, String) {
+    let (dir, is_default) = resolve_clip_folder(state);
+    let name = if is_default {
+        "网页剪藏".to_string()
+    } else {
+        dir.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("网页剪藏")
+            .to_string()
+    };
+    (dir, name)
+}
+
+fn strip_leading_yaml_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed.strip_prefix("---\r\n").or_else(|| trimmed.strip_prefix("---\n")) {
+        if let Some(end_idx) = rest.find("\n---\n").or_else(|| rest.find("\n---\r\n")) {
+            let after = &rest[end_idx..];
+            if let Some(s) = after.strip_prefix("\n---\r\n") {
+                return s.trim_start();
+            }
+            if let Some(s) = after.strip_prefix("\n---\n") {
+                return s.trim_start();
+            }
+        } else if let Some(after) = rest.strip_prefix("---\n").or_else(|| rest.strip_prefix("---\r\n")) {
+            return after.trim_start();
+        }
+    }
+    raw
+}
+
+fn choose_clip_md_path(clip_dir: &Path, clean_title: &str, url: &str) -> PathBuf {
+    let url_hash = short_hash(url);
+    let candidate = clip_dir.join(format!("{clean_title}.md"));
+    if candidate.exists() {
+        let same_source = std::fs::read_to_string(&candidate)
+            .map(|c| c.contains(url))
+            .unwrap_or(false);
+        if same_source {
+            candidate
+        } else {
+            clip_dir.join(format!("{clean_title} ({url_hash}).md"))
+        }
+    } else {
+        candidate
+    }
+}
 
 pub fn default_clip_folder() -> PathBuf {
     dirs::document_dir()
@@ -309,21 +365,7 @@ pub async fn clip_url_to_local_folder(state: &Arc<SipState>, url: &str) -> Resul
 
     let clean_title = sanitize_filename(&extracted.title);
     let url_hash = short_hash(&extracted.url);
-
-    // Avoid overwriting a different article that happens to share the same title
-    let candidate = clip_dir.join(format!("{clean_title}.md"));
-    let md_path = if candidate.exists() {
-        let same_source = std::fs::read_to_string(&candidate)
-            .map(|c| c.contains(&extracted.url))
-            .unwrap_or(false);
-        if same_source {
-            candidate
-        } else {
-            clip_dir.join(format!("{clean_title} ({url_hash}).md"))
-        }
-    } else {
-        candidate
-    };
+    let md_path = choose_clip_md_path(&clip_dir, &clean_title, &extracted.url);
 
     // Prepend lead image if body markdown has no images at all
     let mut body_md = extracted.content_markdown.clone();
@@ -380,4 +422,372 @@ pub async fn clip_url_to_local_folder(state: &Arc<SipState>, url: &str) -> Resul
         "sources": sources,
         "article": clipped_article,
     }))
+}
+
+/// Lightweight URL clipper for MCP (`sip_save_url`) taking `&SipState`.
+/// Fetches & extracts via the unified readability pipeline (including Google Docs, X short-post expansion, and Wayback fallback),
+/// writes Markdown to the clip folder, mounts/scans it if already registered, and returns compact metadata.
+pub async fn clip_url_for_mcp(state: &SipState, url: &str, extra_tags: &[&str]) -> Result<Value> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(anyhow!("Only http:// or https:// URLs can be saved."));
+    }
+    let extracted = fetch_and_extract_article(state, trimmed, true).await?;
+    let (clip_dir, is_default) = resolve_clip_folder(state);
+    std::fs::create_dir_all(&clip_dir)?;
+    let clean_title = sanitize_filename(&extracted.title);
+    let url_hash = short_hash(&extracted.url);
+    let md_path = choose_clip_md_path(&clip_dir, &clean_title, &extracted.url);
+    let mut body_md = extracted.content_markdown.clone();
+    if let Some(ref lead) = extracted.lead_image {
+        if !body_md.contains("![") {
+            body_md = format!("![cover]({lead})\n\n{body_md}");
+        }
+    }
+    let asset_slug = format!("clip-{url_hash}");
+    let (localized_md, image_count) =
+        localize_markdown_images(state, &body_md, &extracted.url, &clip_dir, &asset_slug).await;
+    let mut tag_list: Vec<&str> = vec!["clippings"];
+    for t in extra_tags {
+        let ct = t.trim().trim_start_matches('#');
+        if !ct.is_empty() && !tag_list.contains(&ct) {
+            tag_list.push(ct);
+        }
+    }
+    let final_md = build_obsidian_clipper_markdown(&extracted, &localized_md, &tag_list);
+    std::fs::write(&md_path, final_md.as_bytes())?;
+
+    let canon_raw = std::fs::canonicalize(&clip_dir).unwrap_or_else(|_| clip_dir.clone());
+    let canon_str = obsidian_source::normalize_folder_path(&canon_raw);
+    let canon = PathBuf::from(&canon_str);
+    let existing = state.rss_db.lock().list_obsidian_sources().unwrap_or_default();
+    let source = if let Some(found) = existing
+        .into_iter()
+        .find(|s| canon == Path::new(&s.folder_path) || (s.recursive && canon.starts_with(&s.folder_path)))
+    {
+        found
+    } else {
+        let vault_root = obsidian_source::detect_vault_root(&canon);
+        let name = if is_default {
+            "网页剪藏".to_string()
+        } else {
+            canon.file_name().and_then(|s| s.to_str()).unwrap_or("网页剪藏").to_string()
+        };
+        state.rss_db.lock().upsert_obsidian_source(&name, &canon_str, &vault_root, true, "managed_block")?
+    };
+    let _ = obsidian_source::scan_obsidian_source(state, &source.id);
+    let canon_md = std::fs::canonicalize(&md_path).unwrap_or(md_path).to_string_lossy().to_string();
+    Ok(json!({
+        "ok": true,
+        "title": extracted.title,
+        "url": extracted.url,
+        "engine": extracted.engine,
+        "filePath": canon_md,
+        "imageCount": image_count,
+        "chars": extracted.text_content.chars().count(),
+    }))
+}
+
+fn non_empty_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Ingests a pre-extracted web clip directly from Qiaomu Clipper Chrome extension (or local scripts).
+/// Builds clean Obsidian Web Clipper YAML frontmatter, localizes remote images, writes Markdown to the
+/// configured clip folder, scans it into the mounted local source, imports deduplicated highlights,
+/// queues a live arrival event for Sip's UI, and optionally brings Sip to the foreground on macOS.
+pub async fn ingest_clipped_document(state: &Arc<SipState>, payload: &Value) -> Result<Value> {
+    let url = non_empty_str(payload, "url")
+        .ok_or_else(|| anyhow!("缺少链接 url"))?
+        .to_string();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(anyhow!("仅支持剪藏 http:// 或 https:// 网页链接"));
+    }
+
+    let kind = non_empty_str(payload, "kind").unwrap_or("auto");
+    let raw_md = payload
+        .get("markdown")
+        .and_then(Value::as_str)
+        .map(strip_leading_yaml_frontmatter)
+        .map(str::trim)
+        .unwrap_or("");
+    let open_in_sip = payload
+        .get("openInSip")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if kind == "media" && raw_md.is_empty() {
+        let media_res = crate::media::subscribe_media(state, &url).await?;
+        return Ok(json!({
+            "ok": true,
+            "kind": "media",
+            "url": url,
+            "media": media_res,
+            "openedInSip": open_in_sip,
+        }));
+    }
+
+    // If extension sent no Markdown body, fall back to server-side extraction
+    if raw_md.is_empty() {
+        let clipped = clip_url_to_local_folder(state, &url).await?;
+        let source_id = clipped["source"]["id"].as_str().unwrap_or("").to_string();
+        let source_name = clipped["source"]["name"].as_str().unwrap_or("网页剪藏").to_string();
+        let title = clipped["title"].as_str().unwrap_or(&url).to_string();
+        let article_id = clipped["article"]["id"].as_str().map(ToString::to_string);
+        let image_count = clipped["imageCount"].as_u64().unwrap_or(0) as usize;
+
+        if !source_id.is_empty() {
+            *PENDING_CLIP_ARRIVAL.lock() = Some(json!({
+                "sourceId": source_id,
+                "sourceName": source_name,
+                "title": title,
+                "articleId": article_id,
+                "imageCount": image_count,
+                "highlightsImported": 0,
+                "openInSip": open_in_sip,
+                "ts": chrono::Utc::now().timestamp_millis(),
+            }));
+        }
+        #[cfg(target_os = "macos")]
+        if open_in_sip {
+            let _ = std::process::Command::new("open")
+                .args(["-b", "ai.qiaomu.sip"])
+                .spawn();
+        }
+        return Ok(json!({
+            "ok": true,
+            "kind": "article",
+            "title": title,
+            "url": clipped["url"],
+            "filePath": clipped["filePath"],
+            "folderPath": clipped["folderPath"],
+            "folderName": source_name,
+            "sourceId": source_id,
+            "articleId": article_id,
+            "imageCount": image_count,
+            "highlightsImported": 0,
+            "openedInSip": open_in_sip,
+        }));
+    }
+
+    let title = non_empty_str(payload, "title")
+        .unwrap_or(&url)
+        .to_string();
+    let author = non_empty_str(payload, "author").map(ToString::to_string);
+    let site_name = non_empty_str(payload, "site").map(ToString::to_string);
+    let published_time = non_empty_str(payload, "published").map(ToString::to_string);
+    let excerpt = non_empty_str(payload, "description").map(ToString::to_string);
+    let lead_image = non_empty_str(payload, "image")
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(ToString::to_string);
+
+    let mut extra_tags: Vec<String> = Vec::new();
+    if let Some(arr) = payload.get("tags").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                let clean = s.trim().trim_start_matches('#').to_string();
+                if !clean.is_empty() && !extra_tags.iter().any(|t| t == &clean) {
+                    extra_tags.push(clean);
+                }
+            }
+        }
+    }
+    for required in ["clippings", "qiaomu-clipper"] {
+        if !extra_tags.iter().any(|t| t == required) {
+            extra_tags.push(required.to_string());
+        }
+    }
+
+    let extracted = crate::readability::ExtractedArticle {
+        url: url.clone(),
+        title: title.clone(),
+        byline: author.clone(),
+        site_name,
+        published_time,
+        excerpt,
+        lead_image: lead_image.clone(),
+        content_html: String::new(),
+        content_markdown: raw_md.to_string(),
+        text_content: String::new(),
+        engine: "qiaomu-clipper".to_string(),
+    };
+
+    let (clip_dir, is_default) = resolve_clip_folder(state);
+    std::fs::create_dir_all(&clip_dir)?;
+
+    let clean_title = sanitize_filename(&title);
+    let url_hash = short_hash(&url);
+    let md_path = choose_clip_md_path(&clip_dir, &clean_title, &url);
+
+    let mut body_md = raw_md.to_string();
+    if !body_md.contains("![") {
+        if let Some(ref cover) = lead_image {
+            body_md = format!("![]({cover})\n\n{body_md}");
+        }
+    }
+
+    let asset_slug = format!("clip-{url_hash}");
+    let (localized_md, image_count) =
+        localize_markdown_images(state, &body_md, &url, &clip_dir, &asset_slug).await;
+
+    let tag_refs: Vec<&str> = extra_tags.iter().map(String::as_str).collect();
+    let final_md = build_obsidian_clipper_markdown(&extracted, &localized_md, &tag_refs);
+    std::fs::write(&md_path, final_md.as_bytes())?;
+
+    let source = ensure_clip_folder_mounted(state, &clip_dir, is_default)?;
+    let _ = obsidian_source::scan_obsidian_source(state, &source.id)?;
+
+    let canon_md = std::fs::canonicalize(&md_path)
+        .unwrap_or_else(|_| md_path.clone())
+        .to_string_lossy()
+        .to_string();
+
+    let clipped_article = {
+        let db = state.rss_db.lock();
+        let articles = db.list_articles(
+            Some("obsidian"),
+            Some(&source.id),
+            None,
+            None,
+            false,
+            false,
+            None,
+            500,
+        )?;
+        articles
+            .into_iter()
+            .find(|a| a.local_path.as_deref() == Some(canon_md.as_str()) || a.link == url)
+    };
+    let article_id = clipped_article.as_ref().map(|a| a.id.clone());
+
+    let mut highlights_imported = 0usize;
+    if let Some(hls) = payload.get("highlights").and_then(Value::as_array) {
+        if !hls.is_empty() {
+            let existing_quotes: std::collections::HashSet<String> = if let Some(ref aid) = article_id {
+                state
+                    .rss_db
+                    .lock()
+                    .list_highlights_for_source(aid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| h.quote_orig.trim().to_string())
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            let mut seen = existing_quotes;
+            for hl in hls {
+                let text = hl
+                    .get("text")
+                    .or_else(|| hl.get("quote"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty() || !seen.insert(text.to_string()) {
+                    continue;
+                }
+                let note = hl.get("note").and_then(Value::as_str).unwrap_or("");
+                let color = hl.get("color").and_then(Value::as_str).unwrap_or("amber");
+                let hl_payload = json!({
+                    "sourceKind": "obsidian",
+                    "sourceId": article_id.as_deref().unwrap_or(""),
+                    "sourceTitle": title,
+                    "sourceAuthor": author.as_deref().unwrap_or(""),
+                    "sourceUrl": url,
+                    "quoteOrig": text,
+                    "note": note,
+                    "color": color,
+                    "tags": ["qiaomu-clipper"],
+                });
+                if crate::knowledge::add_highlight(state, &hl_payload).is_ok() {
+                    highlights_imported += 1;
+                }
+            }
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    *PENDING_CLIP_ARRIVAL.lock() = Some(json!({
+        "sourceId": source.id,
+        "sourceName": source.name,
+        "title": title,
+        "articleId": article_id,
+        "imageCount": image_count,
+        "highlightsImported": highlights_imported,
+        "openInSip": open_in_sip,
+        "ts": now_ms,
+    }));
+
+    #[cfg(target_os = "macos")]
+    if open_in_sip {
+        let _ = std::process::Command::new("open")
+            .args(["-b", "ai.qiaomu.sip"])
+            .spawn();
+    }
+
+    Ok(json!({
+        "ok": true,
+        "kind": "article",
+        "title": title,
+        "url": url,
+        "filePath": canon_md,
+        "folderPath": clip_dir.to_string_lossy(),
+        "folderName": source.name,
+        "sourceId": source.id,
+        "articleId": article_id,
+        "imageCount": image_count,
+        "highlightsImported": highlights_imported,
+        "openedInSip": open_in_sip,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_leading_yaml_frontmatter_cleanly() {
+        let raw = "---\ntitle: \"Hello\"\ntags:\n  - a\n---\n\n# Body\n\nParagraph.";
+        assert_eq!(strip_leading_yaml_frontmatter(raw), "# Body\n\nParagraph.");
+        let plain = "# Just Heading\n\nNo frontmatter.";
+        assert_eq!(strip_leading_yaml_frontmatter(plain), plain);
+    }
+
+    #[test]
+    fn chooses_unique_md_path_for_different_urls_with_same_title() {
+        let dir = std::env::temp_dir().join(format!("sip-clip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let url_a = "https://example.com/post-a";
+        let url_b = "https://example.com/post-b";
+        let p1 = choose_clip_md_path(&dir, "Same Title", url_a);
+        assert_eq!(p1.file_name().unwrap(), "Same Title.md");
+        std::fs::write(&p1, format!("---\nsource: \"{url_a}\"\n---\nHello")).unwrap();
+
+        // Same URL reuses existing path
+        let p1_again = choose_clip_md_path(&dir, "Same Title", url_a);
+        assert_eq!(p1_again, p1);
+
+        // Different URL gets hashed suffix
+        let p2 = choose_clip_md_path(&dir, "Same Title", url_b);
+        assert_ne!(p2, p1);
+        let name2 = p2.file_name().unwrap().to_string_lossy();
+        assert!(name2.starts_with("Same Title ("));
+        assert!(name2.ends_with(").md"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_clip_arrival_drains_once() {
+        *PENDING_CLIP_ARRIVAL.lock() = Some(json!({ "title": "Test Arrival" }));
+        let first = take_pending_clip_arrival();
+        assert_eq!(first.unwrap()["title"], "Test Arrival");
+        assert!(take_pending_clip_arrival().is_none());
+    }
 }

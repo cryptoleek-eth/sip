@@ -110,6 +110,17 @@ pub struct BookBookmark {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BookGroundedSource {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub quote: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BookChatTurn {
     pub role: String,
     pub content: String,
@@ -122,6 +133,8 @@ pub struct BookChatTurn {
     pub source_cfi: Option<String>,
     #[serde(default)]
     pub source_page: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<BookGroundedSource>,
     #[serde(default)]
     pub interrupted: bool,
     #[serde(default)]
@@ -191,6 +204,8 @@ pub struct BookAppearance {
     pub watch_folders: Vec<String>,
     #[serde(default = "default_true")]
     pub watch_auto_scrape: bool,
+    #[serde(default)]
+    pub show_reading_timer: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -245,6 +260,7 @@ impl Default for BookAppearance {
             watch_folder: String::new(),
             watch_folders: Vec::new(),
             watch_auto_scrape: true,
+            show_reading_timer: false,
         }
     }
 }

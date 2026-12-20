@@ -30,6 +30,7 @@ import type {
   RssArticle,
 } from "../types";
 import { openBilibiliLogin } from "./BilibiliLoginDialog";
+import { openTedLogin } from "./TedLoginDialog";
 import { openYouTubeLogin } from "./YouTubeLoginDialog";
 import { formatDuration, formatRelativeTime } from "../utils/format";
 import {
@@ -96,7 +97,7 @@ export function PreviewDrawer(props: {
   const socialPlatform = signal<string>("");
   const socialFetchMode = signal<string>("");
   const socialNotice = signal<string | null>(null);
-  const loginPlatform = signal<"x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | null>(null);
+  const loginPlatform = signal<"x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | "wechat" | "reddit" | null>(null);
   const openingArtId = signal<string | null>(null);
 
   const attempt = signal(0);
@@ -335,7 +336,8 @@ export function PreviewDrawer(props: {
       return t.bio || socialHandle() || rssSiteUrl() || t.input;
     }
     if (t.kind === "qiaomu") {
-      return t.siteUrl || `乔木精选 · ${t.divider}`;
+      const liveDesc = qiaomuSources().find((s) => s.id === t.sourceId)?.description?.trim();
+      return liveDesc || t.description?.trim() || t.siteUrl || `乔木精选 · ${t.divider}`;
     }
     return t.description || rssSiteUrl() || t.url;
   };
@@ -469,6 +471,17 @@ export function PreviewDrawer(props: {
                         ? `乔木精选 · ${(target() as Extract<DiscoverPreviewTarget, { kind: "qiaomu" }>).divider}`
                       : target().kind === "social"
                         ? platformBadgeMeta(socialPlatform()).label
+                        : previewShow()?.kind === "ted" ||
+                            (target().kind === "media" &&
+                              /ted\.com\/(?:talks|topics)|^ted:/i.test(
+                                (target() as Extract<DiscoverPreviewTarget, { kind: "media" }>).input.trim()
+                              ))
+                          ? target().kind === "media" &&
+                            /ted\.com\/topics\//i.test(
+                              (target() as Extract<DiscoverPreviewTarget, { kind: "media" }>).input.trim()
+                            )
+                            ? "TED 主题合集"
+                            : "TED 演讲"
                         : previewShow()?.kind === "bilibili" ||
                             (target().kind === "media" &&
                               /bilibili\.com|b23\.tv|^bv[0-9a-z]{10}$/i.test(
@@ -511,7 +524,7 @@ export function PreviewDrawer(props: {
                     (target() as Extract<DiscoverPreviewTarget, { kind: "media" }>).hasDeep
                   }
                 >
-                  <View class="rounded-md bg-[#EDE9E0] dark:bg-[#25231F] px-2 py-0.5">
+                  <View class="rounded-md bg-muted px-2 py-0.5">
                     <Text class="text-[11px] text-muted-foreground">含乔木精读</Text>
                   </View>
                 </If>
@@ -522,7 +535,7 @@ export function PreviewDrawer(props: {
                 </If>
               </View>
 
-              <Text class="text-[20px] font-semibold text-[#1F1B17] dark:text-[#F5F2EB] leading-snug">
+              <Text class="text-[20px] font-semibold text-foreground leading-snug">
                 {displayTitle()}
               </Text>
 
@@ -547,6 +560,7 @@ export function PreviewDrawer(props: {
                           testID="preview-subscribe-btn"
                           onPress={() => void handleSubscribe()}
                           role="button"
+                          style={{ cursor: "pointer" }}
                           class="flex-row items-center gap-1.5 rounded-xl bg-primary px-4 py-2 hover:opacity-90 active:opacity-80"
                         >
                           <Ico icon={Plus} size={14} class="text-primary-foreground" />
@@ -680,17 +694,23 @@ export function PreviewDrawer(props: {
                       ? t.input
                       : t.siteUrl || "";
               const canOpenWeb = targetUrl.startsWith("http://") || targetUrl.startsWith("https://");
-              const needsRsshub = cleanErr.includes("RSSHub") || cleanErr.includes("rsshub.app");
               const isBiliMedia =
                 t.kind === "media" &&
                 /bilibili\.com|b23\.tv|^bv[0-9a-z]{10}$/i.test(t.input.trim());
+              const isTedMedia =
+                t.kind === "media" &&
+                /ted\.com\/(?:talks|topics)\/|^ted:/i.test(t.input.trim());
               const isYtMedia =
                 t.kind === "media" &&
                 !isBiliMedia &&
+                !isTedMedia &&
                 (t.isVideo || /youtube\.com|youtu\.be/i.test(t.input));
               const needsBiliLogin =
                 isBiliMedia &&
                 (cleanErr.includes("412") || cleanErr.includes("风控") || cleanErr.includes("登录"));
+              const needsTedLogin =
+                isTedMedia &&
+                (cleanErr.includes("登录") || cleanErr.includes("401") || cleanErr.includes("403"));
               const needsYtLogin =
                 isYtMedia &&
                 (cleanErr.includes("登录") || cleanErr.includes("机器人") || cleanErr.includes("Sign in"));
@@ -709,7 +729,9 @@ export function PreviewDrawer(props: {
                         ? "扫码登录微博"
                         : authPlat === "xiaohongshu"
                           ? "扫码登录小红书"
-                          : "";
+                          : authPlat === "reddit"
+                            ? "一键登录 Reddit"
+                            : "";
               return (
                 <View class="rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/25 p-5 flex-col gap-3">
                   <Text class="text-[13px] text-rose-700 dark:text-rose-300 leading-relaxed">
@@ -740,6 +762,18 @@ export function PreviewDrawer(props: {
                         </Text>
                       </View>
                     </If>
+                    <If when={needsTedLogin}>
+                      <View
+                        onPress={() => openTedLogin(() => void loadPreview(t))}
+                        role="button"
+                        style={{ cursor: "pointer" }}
+                        class="rounded-lg bg-primary px-3 py-1.5 hover:opacity-90 active:opacity-75"
+                      >
+                        <Text class="text-[12px] font-medium text-primary-foreground">
+                          登录 TED
+                        </Text>
+                      </View>
+                    </If>
                     <If when={Boolean(authPlat)}>
                       <View
                         onPress={() => loginPlatform.set(authPlat)}
@@ -749,21 +783,6 @@ export function PreviewDrawer(props: {
                       >
                         <Text class="text-[12px] font-medium text-primary-foreground">
                           {authLabel}
-                        </Text>
-                      </View>
-                    </If>
-                    <If when={needsRsshub}>
-                      <View
-                        onPress={() => {
-                          props.onOpenContent?.();
-                          openSettingsPage("feeds");
-                        }}
-                        role="button"
-                        style={{ cursor: "pointer" }}
-                        class="rounded-lg bg-primary px-3 py-1.5 hover:opacity-90 active:opacity-75"
-                      >
-                        <Text class="text-[12px] font-medium text-primary-foreground">
-                          配置自建 RSSHub
                         </Text>
                       </View>
                     </If>

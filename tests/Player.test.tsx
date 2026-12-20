@@ -1,5 +1,5 @@
 /**
- * [INPUT]: Player.tsx 的视频窗口及转写模型清单。
+ * [INPUT]: 中文界面断言指定 zh-CN。Player.tsx 的视频窗口及转写模型清单。
  * [OUTPUT]: 验证万行双语轨换源、滚动、搜索、引用、校订和导出。验证恢复和切回字幕。验证引擎重选、暂停、继续、停止、全屏往返、独立倍速、精读跳句与模型选择。
  * [POS]: 覆盖原生播放器入口，不访问视频站点。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -38,7 +38,7 @@ test("本机选择不影响云端，缺少密钥时回到已安装模型",()=>{
   expect(recognition(s).engine).toBe("local");
 });
 test("视频双击与 F 全屏，精读逐句跳转，语速和节目倍速分开",async()=>{
-  using app=await open("./Player.tsx",{platform:"macos"});
+  using app=await open("./Player.tsx",{platform:"macos",locale:"zh-CN"});
   await app.setViewport(1380,860);
   await app.waitFor("id:video-surface");
   await app.press("id:media-rate");
@@ -75,6 +75,8 @@ test("视频双击与 F 全屏，精读逐句跳转，语速和节目倍速分�
 test("字幕保留旧文，重转指定语言，可切本机或云端",async()=>{
   using app=await open("./Player.tsx",{platform:"macos"});
   await app.setViewport(1380,860);
+  await app.waitFor("id:sub-more");
+  await app.press("id:sub-more");
   await app.waitFor("id:asr-redo");
   await app.press("id:asr-redo");
   await app.waitFor("id:engine-dialog");
@@ -87,8 +89,10 @@ test("字幕保留旧文，重转指定语言，可切本机或云端",async()=>
   await app.press("id:asr-pause");
   await app.waitFor("text:暂停");
   await app.press("id:asr-stop");
-  await app.waitFor("id:asr-redo");
+  await app.waitFor("id:sub-more");
   expect(app.shows("text:树梢上的鸟儿醒了。")).toBe(true);
+  await app.press("id:sub-more");
+  await app.waitFor("id:asr-redo");
   await app.press("id:asr-redo");
   await app.press("id:engine-cloud");
   await app.press("id:engine-demo");
@@ -102,9 +106,13 @@ test("字幕保留旧文，重转指定语言，可切本机或云端",async()=>
 test("字幕可恢复上一版并再次切回",async()=>{
   using app=await open("./Player.tsx",{platform:"macos"});
   await app.setViewport(1380,860);
+  await app.waitFor("id:sub-more");
+  await app.press("id:sub-more");
   await app.waitFor("id:asr-restore");
   await app.press("id:asr-restore");
   await app.waitFor("text:上一版的鸟鸣。");
+  await app.press("id:sub-more");
+  await app.waitFor("id:asr-restore");
   await app.press("id:asr-restore");
   await app.waitFor("text:树梢上的鸟儿醒了。");
 });
@@ -173,6 +181,8 @@ test("切换到一万句双语字幕，搜索译文能定位最后一句",async(
   await app.setViewport(1380,860);
   await app.waitFor("id:sub-more");
   await app.press("id:sub-more");
+  await app.waitFor("id:sub-source");
+  await app.press("id:sub-source");
   await app.press("id:study-tracks");
   await app.waitFor("text:en · 官方字幕");
   await app.press("text:en · 官方字幕");

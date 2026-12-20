@@ -341,7 +341,7 @@ export function BookReadAlongBar(props: BookReadAlongBarProps) {
                       attachInput.set(v);
                     }}
                     onSubmit={() => void handleAttachAudio()}
-                    placeholder="粘贴本地音频路径（支持 mp3 / m4b / m4a / flac，同目录 .srt/.vtt/.lrc 自动对齐）"
+                    placeholder="粘贴本地音频路径（自动对齐同目录字幕）"
                     class="h-8 rounded-lg border border-border bg-card px-2.5 text-[12px]"
                   />
                 </View>

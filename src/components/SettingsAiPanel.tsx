@@ -5,6 +5,7 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { SIP_ACCENT } from "../utils/tokens";
+import { t } from "../utils/i18n";
 import { computed, effect, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
@@ -207,6 +208,7 @@ export function SettingsAiPanel() {
     apiKeyInput.set("");
     editingApiKey.set(false);
     cloudTestResult.set(null);
+    oauthResult.set(null);
     const p = unifiedSettings()?.providers?.find((x) => x.id === id);
     const savedProvs = (sub().providers as Record<string, Record<string, unknown>> | undefined) ?? {};
     const saved = savedProvs[id] ?? {};
@@ -437,10 +439,10 @@ export function SettingsAiPanel() {
 
       <SettingsSegmentedTabs
         tabs={[
-          { id: "engines", label: "模型与 Agent" },
-          { id: "scenarios", label: "按场景分配" },
-          { id: "prompts", label: "快捷指令" },
-          { id: "automation", label: "自动生成" },
+          { id: "engines", label: t("settings.tabs.aiEngines") },
+          { id: "scenarios", label: t("settings.tabs.aiScenarios") },
+          { id: "prompts", label: t("settings.tabs.aiPrompts") },
+          { id: "automation", label: t("settings.tabs.aiAutomation") },
         ]}
         value={activeTab}
         onChange={(id) => settingsSubTab.set(id)}
@@ -540,18 +542,18 @@ export function SettingsAiPanel() {
 
               {/* OAuth One-Click Login Banner (ChatGPT SIWC / TokenDance / OpenRouter) */}
               <If when={Boolean(activeProv()?.oauthSupported)}>
-                <View class="rounded-xl border border-border bg-card p-3 gap-2">
+                <View class="border-t border-border/60 pt-3 gap-2">
                   <View class="flex-row items-center justify-between gap-2">
                     <View class="flex-1 min-w-0 gap-0.5">
                       <Text class="text-[12px] font-semibold text-foreground">
                         {selectedProvider() === "chatgpt"
-                          ? "使用 ChatGPT 账号一键登录（SIWC）"
-                          : `浏览器一键授权登录 ${activeProv()?.name ?? ""}`}
+                          ? "ChatGPT 账号一键登录"
+                          : `一键授权 ${activeProv()?.name ?? ""}`}
                       </Text>
                       <Text class="text-[11px] text-muted-foreground">
                         {selectedProvider() === "chatgpt"
-                          ? "直连你的 ChatGPT Plus/Pro 套餐进行问答，无需单独购买 API Key（生图请使用 Codex CLI 或其他生图模型）"
-                          : "通过 OAuth PKCE 在浏览器授权并自动安全写入 API Key，也可在下方手动粘贴密钥"}
+                          ? "直连 ChatGPT Plus/Pro 套餐进行问答，无需 API Key"
+                          : "浏览器授权后自动填充密钥，也可手动粘贴"}
                       </Text>
                     </View>
                     <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
@@ -753,9 +755,6 @@ export function SettingsAiPanel() {
               </If>
             </View>
           </View>
-
-          <SettingsImageGenCard />
-          <SettingsVideoGenCard />
         </View>
       </If>
 

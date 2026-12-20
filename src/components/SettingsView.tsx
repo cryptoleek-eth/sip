@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SIP_ACCENT 提供品牌橙。SipTooltip 提供侧栏按钮自定义悬停提示。depends on nsh primitives (computed, Scroll, signal, Text, View), Input from "nsh/base", appStore (navigateSettings, settingsSection, sidebarVisible), SettingsAppearanceSection, SettingsReadingSection, SettingsFeedsSection, SettingsObsidianSection, SettingsSocialPanel, SettingsBooksSection, SettingsAiPanel, SettingsVoicePanel, SettingsIntegrationsPanel, SettingsGeneralSection, SettingsAboutSection, Icons
- * [OUTPUT]: exports SettingsView full-page settings center with 4-group 10-item navigation rail, instant settings search index, and unified sub-tab routing
+ * [OUTPUT]: 搜索回车直达首项。exports SettingsView full-page settings center with 4-group 10-item navigation rail, instant settings search index, and unified sub-tab routing
  * [POS]: Full-width Studio View inside SipShell when activeChannel().mode === "settings"
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,6 +15,7 @@ import {
 } from "../store/appStore";
 import type { SettingsPrimarySectionId } from "../types";
 import { SHOW_XHS_UI_ENTRY } from "../utils/socialMeta";
+import { t } from "../utils/i18n";
 import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
 import {
   ArrowLeft,
@@ -49,23 +50,23 @@ import { SipTooltip } from "./SipTooltip";
 
 interface NavItem {
   id: SettingsPrimarySectionId;
-  label: string;
+  label: () => string;
   icon: string;
-  groupTitle?: string;
+  groupTitle?: () => string;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: "appearance", label: "外观与界面", icon: Palette, groupTitle: "外观与阅读" },
-  { id: "reading", label: "阅读、双语与输出", icon: SlidersHorizontal },
-  { id: "feeds", label: "订阅管理", icon: Rss, groupTitle: "内容与书库" },
-  { id: "folders", label: "本地文件夹", icon: Folder },
-  { id: "social", label: "社交平台", icon: MessageCircle },
-  { id: "books", label: "书库与同步", icon: BookOpen },
-  { id: "ai", label: "AI 模型与路由", icon: Cpu, groupTitle: "AI 与连接" },
-  { id: "voice", label: "语音与朗读", icon: Mic },
-  { id: "integrations", label: "外部连接", icon: Link2 },
-  { id: "general", label: "网络与通用", icon: Globe, groupTitle: "系统" },
-  { id: "about", label: "关于与更新", icon: Info },
+  { id: "appearance", label: () => t("settings.nav.appearance"), icon: Palette, groupTitle: () => t("settings.group.appearanceReading") },
+  { id: "reading", label: () => t("settings.nav.reading"), icon: SlidersHorizontal },
+  { id: "feeds", label: () => t("settings.nav.feeds"), icon: Rss, groupTitle: () => t("settings.group.contentLibrary") },
+  { id: "folders", label: () => t("settings.nav.folders"), icon: Folder },
+  { id: "social", label: () => t("settings.nav.social"), icon: MessageCircle },
+  { id: "books", label: () => t("settings.nav.books"), icon: BookOpen },
+  { id: "ai", label: () => t("settings.nav.ai"), icon: Cpu, groupTitle: () => t("settings.group.aiConnections") },
+  { id: "voice", label: () => t("settings.nav.voice"), icon: Mic },
+  { id: "integrations", label: () => t("settings.nav.integrations"), icon: Link2 },
+  { id: "general", label: () => t("settings.nav.general"), icon: Globe, groupTitle: () => t("settings.group.system") },
+  { id: "about", label: () => t("settings.nav.about"), icon: Info },
 ];
 
 interface SearchEntry {
@@ -80,8 +81,14 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
   {
     section: "appearance",
     title: "外观与界面主题",
-    desc: "5 套四字主题（霜银琥珀/素纸纯墨等）、浅色/深色/跟随系统",
+    desc: "5 套主题与浅色 / 深色 / 跟随系统",
     keywords: "theme dark light appearance 主题 浅色 深色 皮肤 霜银 素纸",
+  },
+  {
+    section: "appearance",
+    title: "界面语言 / Interface Language",
+    desc: "切换应用界面语言，即时生效",
+    keywords: "language locale i18n english chinese japanese 语言 界面语言 英文 英语 中文 简体 繁體 日语 日本語 跟随系统",
   },
   {
     section: "appearance",
@@ -92,13 +99,13 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
   {
     section: "reading",
     title: "正文与字幕排版",
-    desc: "中英文字体搭配（霞鹜文楷/思源/Charter/Georgia/本机字体等）、字号与英文偏移、字幕与视频布局",
+    desc: "中英文字体、字号、字幕与视频布局",
     keywords: "font size typography subtitle layout english 字体 英文字体 字号 偏移 排版 字幕 布局 霞鹜 本机字体 系统字体",
   },
   {
     section: "reading",
     title: "双语对照与划词翻译",
-    desc: "外文默认显示模式、译文排印样式、Google/AI 划词翻译与目标语言",
+    desc: "外文默认模式、译文样式与划词翻译",
     keywords: "bilingual translate lookup google ai 双语 翻译 译文 划词 英文 字幕顺序",
   },
   {
@@ -110,7 +117,7 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
   {
     section: "reading",
     title: "金句海报与卡片导出",
-    desc: "海报默认比例、Sip 标志、自动保存、海报与知识卡片导出目录",
+    desc: "海报比例、品牌标志与导出目录",
     keywords: "poster card export ratio 海报 卡片 导出 目录 比例 logo",
   },
   {
@@ -120,10 +127,22 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
     keywords: "obsidian markdown folder local clip 本地文件夹 笔记 导出 网页剪藏 抓取",
   },
   {
+    section: "integrations",
+    title: "乔木剪藏 Chrome 扩展（一键连接与安装）",
+    desc: "自动发现本机 Sip，一键剪藏网页正文、划线与 X 书签",
+    keywords: "clipper chrome 扩展 插件 乔木剪藏 网页剪藏 一键连接 商店 下载 安装",
+  },
+  {
     section: "feeds",
     title: "订阅分组与全类型清单",
-    desc: "管理分组、批量移动/静默/标已读/退订、OPML 导入导出与添加 RSS",
+    desc: "分组、批量整理、OPML 导入导出",
     keywords: "feeds rss opml group subscription batch bulk clean mute 订阅 分组 退订 导入 批量 清理 整理 静默 误导入",
+  },
+  {
+    section: "feeds",
+    title: "稍后阅读迁移与全库主权导出",
+    desc: "自动识别 Pocket / Instapaper / Readwise / Omnivore / Matter / Raindrop / GoodLinks / Wallabag / Texthyper 导入，以及全库 ZIP 备份",
+    keywords: "pocket instapaper readwise omnivore matter raindrop goodlinks wallabag texthyper kindle zip epub import export backup 迁移 备份 导入 导出 书签",
   },
   {
     section: "social",
@@ -180,16 +199,23 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
     : []),
   {
     section: "social",
+    subTab: "reddit",
+    title: "Reddit 社区订阅与一键登录",
+    desc: "一键登录 Reddit 后直连订阅任意 r/LocalLLaMA 等社区与用户主页",
+    keywords: "reddit subreddit localllama claudeai 社区 一键登录 cookie",
+  },
+  {
+    section: "social",
     subTab: "more",
     title: "更多开放平台与扩展",
-    desc: "Bluesky、GitHub、Hacker News 加速模式、Substack、Mastodon、V2EX 与 RSSHub",
-    keywords: "bluesky github hn hacker news substack mastodon v2ex reddit rsshub bilibili threads 开放平台",
+    desc: "Bluesky、GitHub 与 Hacker News 加速模式",
+    keywords: "bluesky github hn hacker news bilibili 开放平台",
   },
   {
     section: "books",
     subTab: "library",
     title: "本地书库与全站多端云同步",
-    desc: "Mac / Windows 零服务器同步书籍、订阅、视听节目、已读收藏、金句、生词本与阅读记忆",
+    desc: "跨端同步书库、订阅、笔记与阅读记忆",
     keywords:
       "webdav icloud nutstore onedrive dropbox watch calibre kindle koreader 书库 云同步 全站同步 多端同步 windows mac 坚果云 书籍 订阅 节目 已读 收藏 金句 划线 生词 阅读记忆 字体",
   },
@@ -211,7 +237,7 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
     section: "ai",
     subTab: "scenarios",
     title: "按场景分配模型",
-    desc: "全局默认、AI 问答、深度精读、AI 导读与速读、知识卡片生成、双语对照翻译、字幕翻译与章节切分路由",
+    desc: "为问答、精读、导读、翻译等场景分别选模型",
     keywords: "scenario routing chat deep guide translate cards bilingual chapters 场景 路由 问答 精读 导读 卡片生成 双语对照翻译 字幕翻译 章节切分 讨论速读",
   },
   {
@@ -225,7 +251,7 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
     section: "voice",
     subTab: "asr",
     title: "语音识别（转写）",
-    desc: "本机离线模型（Cohere/Whisper）下载与云端加速识别（豆包/Groq 等）",
+    desc: "离线模型（Cohere / Whisper）与云端识别",
     keywords: "asr whisper cohere transcribe 转写 语音识别 离线 模型",
   },
   {
@@ -307,8 +333,8 @@ export function SettingsView() {
           <View
             onPress={() => sidebarVisible.update((v) => !v)}
             role="button"
-            accessibilityLabel={sidebarVisible() ? "收起侧栏" : "展开侧栏"}
-            tooltip={<SipTooltip label={() => (sidebarVisible() ? "收起侧栏" : "展开侧栏")} />}
+            accessibilityLabel={sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar")}
+            tooltip={<SipTooltip label={() => (sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar"))} />}
             style={{ cursor: "pointer" }}
             class="p-1.5 rounded-md hover:bg-accent active:opacity-75"
           >
@@ -318,8 +344,8 @@ export function SettingsView() {
               class="text-muted-foreground"
             />
           </View>
-          <Text class="text-[15px] font-semibold text-foreground">设置</Text>
-          <Text class="text-[12px] text-muted-foreground">· {currentMeta().label}</Text>
+          <Text class="text-[15px] font-semibold text-foreground">{t("settings.title")}</Text>
+          <Text class="text-[12px] text-muted-foreground">· {currentMeta().label()}</Text>
         </View>
         <If when={() => Boolean(settingsReturnTarget())}>
           <View
@@ -329,9 +355,9 @@ export function SettingsView() {
             tooltip={
               <SipTooltip
                 label={() => {
-                  const t = settingsReturnTarget();
-                  const label = t?.preview?.title || t?.article?.title || t?.channel.label || "原页面";
-                  return `返回「${label}」`;
+                  const target = settingsReturnTarget();
+                  const label = target?.preview?.title || target?.article?.title || target?.channel.label || t("common.originalPage");
+                  return t("common.returnTo", { label });
                 }}
               />
             }
@@ -339,7 +365,7 @@ export function SettingsView() {
             class="flex-row items-center gap-1.5 rounded-lg border border-border bg-card hover:bg-accent active:opacity-75 px-2.5"
           >
             <Ico icon={ArrowLeft} size={13.5} class="text-foreground" />
-            <Text class="text-[12px] font-medium text-foreground">返回浏览</Text>
+            <Text class="text-[12px] font-medium text-foreground">{t("common.backToBrowse")}</Text>
           </View>
         </If>
       </View>
@@ -359,8 +385,12 @@ export function SettingsView() {
                 <Input
                   testID="settings-search-input"
                   value={searchQuery()}
-                  placeholder="搜索设置项…"
+                  placeholder={t("settings.searchPlaceholder")}
                   onChange={(e) => searchQuery.set(e.value)}
+                  onSubmit={() => {
+                    const first = searchHits()[0];
+                    if (first) jumpTo(first);
+                  }}
                   class="text-[12px] text-foreground"
                 />
               </View>
@@ -368,7 +398,7 @@ export function SettingsView() {
                 <View
                   onPress={() => searchQuery.set("")}
                   role="button"
-                  accessibilityLabel="清空搜索"
+                  accessibilityLabel={t("common.clearSearch")}
                   style={{ cursor: "pointer" }}
                   class="rounded p-0.5 hover:bg-accent active:opacity-75"
                 >
@@ -388,7 +418,7 @@ export function SettingsView() {
                     else={
                       <View class="px-2 py-6 items-center">
                         <Text class="text-[11.5px] text-muted-foreground text-center">
-                          未找到匹配「{searchQuery()}」的设置项
+                          {t("settings.searchEmpty", { query: searchQuery() })}
                         </Text>
                       </View>
                     }
@@ -425,7 +455,7 @@ export function SettingsView() {
                           class="px-3 pb-1 text-[10.5px] font-semibold tracking-wider text-muted-foreground"
                           style={{ paddingTop: item().id === "appearance" ? 2 : 12 }}
                         >
-                          {item().groupTitle}
+                          {item().groupTitle?.()}
                         </Text>
                       </If>
                       <View
@@ -451,7 +481,7 @@ export function SettingsView() {
                               : "text-[13px] font-medium text-muted-foreground"
                           }
                         >
-                          {item().label}
+                          {item().label()}
                         </Text>
                       </View>
                     </View>

@@ -1,3 +1,8 @@
+//! [INPUT]: 字幕、节目笔记、模型配置和任务进度通道。
+//! [OUTPUT]: 分批翻译字幕，生成导读、问答与收听画像。
+//! [POS]: 播客与视频共用。按提供方限制请求规模，保持字幕编号。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
 //! Subtitle translation, episode context/glossary extraction, Chinese guide generation,
 //! timestamped Q&A, and listening portrait generation — mirrored from `src/lib/ai.ts`,
 //! `src/lib/jobs.ts`, and `src/components/StatsView.tsx`.
@@ -157,6 +162,13 @@ pub fn batch_shape(provider: Option<&ResolvedProvider>) -> BatchShape {
     let Some(p) = provider else {
         return BatchShape { lines: 24, chars: 2600, before: 3, after: 2 };
     };
+    if llm::is_hosted_index_translate(&p.provider) {
+        return BatchShape {
+            lines: crate::translate::INDEX_TRANSLATE_BATCH_ITEMS,
+            chars: crate::translate::INDEX_TRANSLATE_BATCH_CHARS,
+            before: 2, after: 1,
+        };
+    }
     if p.group == "local" {
         return BatchShape { lines: 10, chars: 1000, before: 2, after: 1 };
     }
@@ -301,8 +313,17 @@ pub async fn translate_batch(
     let payload = json!({ "contextBefore": ctx_before, "lines": lines, "contextAfter": ctx_after });
     let system = translation_system(title, show, ep_ctx, target);
 
-    let raw = ask_json(ctx, &resolved.provider, &system, &payload, sink).await?;
-    let mut out = salvage(&raw, &batch.ids);
+    let use_numbered = llm::needs_numbered_translation(&resolved.provider)
+        || (llm::is_hosted_index_translate(&resolved.provider)
+            && batch.ids.iter().any(|&id| segments[id].text.chars().count() > shape.chars));
+    let mut out = if use_numbered {
+        let texts: Vec<_> = batch.ids.iter().map(|&id| segments[id].text.clone()).collect();
+        let translated = crate::translate::translate_numbered(ctx, &resolved.provider, &texts, target, sink).await?;
+        batch.ids.iter().copied().zip(translated).collect::<HashMap<_, _>>()
+    } else {
+        let raw = ask_json(ctx, &resolved.provider, &system, &payload, sink).await?;
+        salvage(&raw, &batch.ids)
+    };
     let missing: Vec<usize> = batch.ids.iter().copied().filter(|id| !out.contains_key(id)).collect();
     if !missing.is_empty() && missing.len() < batch.ids.len() {
         let retry_lines: Vec<Value> = missing.iter().map(|&id| json!({ "id": id, "text": segments[id].text })).collect();
@@ -973,6 +994,26 @@ pub fn episode_needs_translation(t: &Transcript) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_translation_batches_bound_the_input_without_changing_other_hosts() {
+        let mut p = ResolvedProvider {
+            provider: llm::Provider {
+                id: "bilibili".into(), protocol: "openai".into(),
+                base_url: "https://index-translate.bilibili.com/v1".into(),
+                model: "Index-Translate-2B".into(), effort: None,
+            },
+            group: "provider".into(), needs_key: false,
+        };
+        let shape = batch_shape(Some(&p));
+        let cues = vec![Segment {
+            text: "文".repeat(230), start: 0., end: 1., words: None, speaker: None,
+        }; 10];
+        let groups = batches(&cues, &[], shape);
+        assert_eq!(groups.iter().map(|b| b.ids.len()).collect::<Vec<_>>(), [3, 3, 3, 1]);
+        p.provider.base_url = "http://localhost/v1".into();
+        assert_eq!(batch_shape(Some(&p)).chars, 2600);
+    }
 
     #[test]
     fn batches_split_by_lines_chars_and_gaps() {

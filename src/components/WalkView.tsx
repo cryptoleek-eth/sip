@@ -1,6 +1,6 @@
 /**
  * [INPUT]: WordCard 提供单词和例句点查。SelectionBar 提供划词翻译、析句、收金句与生词收藏。walkTranslation 提供双语切换，walk 提供抽取与回看，ShelfQuote 提供金句操作，appStore 打开阅读器与节目。
- * [OUTPUT]: WalkView 渲染一条内容（所有英文标题与摘要均支持单词直点查词与划词工具栏，中文段落支持划词），底栏提供 ← / →、J / K 与空格切换及双向历史态提示。两组选项共用 WalkTab。isFromWalk 判断漫步来源，WalkReturn 作为内嵌返回按钮供文章与节目顶栏复用。
+ * [OUTPUT]: 页签保持点击区域和字重。WalkView 渲染一条内容（所有英文标题与摘要均支持单词直点查词与划词工具栏，中文段落支持划词），底栏提供 ← / →、J / K 与空格切换及双向历史态提示。两组选项共用 WalkTab。isFromWalk 判断漫步来源，WalkReturn 作为内嵌返回按钮供文章与节目顶栏复用。
  * [POS]: SipShell 挂载的随机漫步页。底部切换区独立于长文滚动区。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -21,6 +21,7 @@ import {
 import { walk, kinds, type Filter, type Encounter } from "../store/walk";
 import { createWalkTranslation, walkLanguages } from "../store/walkTranslation";
 import { formatDuration } from "../utils/format";
+import { t } from "../utils/i18n";
 import {
   resolveEnglishFontFamily,
   resolveEnglishFontSize,
@@ -29,40 +30,47 @@ import {
 import { activeThemePalette, SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
 import { ArrowLeft, Ico, PanelLeftClose, PanelLeftOpen, Shuffle } from "./Icons";
 import { SipButton } from "./SipButton";
+import { SipIconButton } from "./SipChrome";
 import { SipEmptyState } from "./SipEmptyState";
 import { ShelfQuote } from "./ShelfQuote";
-import { FeatureTipBanner } from "./FeatureTipBanner";
-import { openAiMemoryModal } from "../store/aiMemory";
 
-const labels = { all: "混合", quote: "书摘", article: "文章", podcast: "播客", word: "生词" };
-const hints = {
-  all: "先读一篇文章、划一句书摘，或收藏一个生词。",
-  quote: "阅读时划一句喜欢的话，或在书架关联微信读书。",
-  article: "先同步文章或添加订阅。",
-  podcast: "订阅播客后，这里会出现可收听的单集。",
-  word: "阅读或听播客时，查词后就能加入生词本。",
+const labelFor = (mode: Filter) => {
+  if (mode === "all") return t("walk.tabAll");
+  if (mode === "quote") return t("walk.tabQuote");
+  if (mode === "article") return t("walk.tabArticle");
+  if (mode === "podcast") return t("walk.tabPodcast");
+  return t("walk.tabWord");
+};
+const hintFor = (mode: Filter) => {
+  if (mode === "all") return t("walk.emptyAll");
+  if (mode === "quote") return t("walk.emptyQuote");
+  if (mode === "article") return t("walk.emptyArticle");
+  if (mode === "podcast") return t("walk.emptyPodcast");
+  return t("walk.emptyWord");
 };
 const modes: Filter[] = ["all", ...kinds];
 const accent = "text-[14px] font-medium text-sip-accent";
-const body = "text-[18px] leading-[32px] text-[#47443E] dark:text-[#D6D2CB]";
-const source = "text-[14px] leading-[22px] text-[#77716B] dark:text-[#ABA69F]";
-const bar = "flex-row items-center gap-3 pr-6 border-b border-border";
+const body = "text-[18px] leading-[32px] text-foreground/85";
+const source = "text-[13px] leading-[22px] text-muted-foreground";
+const bar = "flex-row items-center gap-2.5 pr-4 border-b border-border bg-background";
 const barStyle = () => ({
   height: SIP_LAYOUT.TOP_BAR_H,
-  paddingLeft: sidebarVisible() ? 18 : SIP_LAYOUT.TRAFFIC_LIGHT_SAFE_LEFT,
+  paddingLeft: sidebarVisible() ? 16 : SIP_LAYOUT.TRAFFIC_LIGHT_SAFE_LEFT,
 });
 
-// 固定点击区域，用同一行框居中两种字重，切换时不改变布局。
-function WalkTab(p:{id:string; label:string; selected:()=>boolean; choose:()=>void; compact?:boolean}) {
+// 固定最小点击区域并随语言自适应留白，锁定字重防止切换微抖。
+function WalkTab(p:{id:string; label:string|(()=>string); selected:()=>boolean; choose:()=>void; compact?:boolean}) {
   return (
     <View role="button" testID={"walk-"+p.id} onPress={p.choose}
-      style={{cursor:"pointer",width:p.compact?44:48,height:24}}
+      style={{cursor:"pointer",minWidth:p.compact?44:48,height:24}}
       class={p.selected()
-        ? "items-center justify-center rounded-md bg-white dark:bg-[#47433D]"
-        : "items-center justify-center rounded-md hover:bg-black/[0.04]"}>
+        ? "items-center justify-center rounded-md px-2.5 bg-background shadow-xs"
+        : "items-center justify-center rounded-md px-2.5 hover:bg-background/50 active:opacity-75"}>
       <Text class={p.selected()
         ? "text-center text-[12px] font-medium text-foreground"
-        : "text-center text-[12px] text-[#736F68] dark:text-[#BBB6AD]"}>{p.label}</Text>
+        : "text-center text-[12px] font-medium text-muted-foreground"}>
+        {typeof p.label === "function" ? p.label() : p.label}
+      </Text>
     </View>
   );
 }
@@ -97,6 +105,7 @@ function WalkRichText(p: {
   source: WordSource;
   fontSize: number;
   lineHeight: number;
+  fontFamily?: string;
   fontWeight?: TextStyle["fontWeight"];
   color: string;
   testID?: string;
@@ -116,6 +125,7 @@ function WalkRichText(p: {
             root: {
               fontSize: p.fontSize,
               lineHeight: p.lineHeight,
+              fontFamily: p.fontFamily,
               fontWeight: p.fontWeight,
               color: p.color,
             },
@@ -134,6 +144,7 @@ function WalkRichText(p: {
         source={p.source}
         fontSize={p.fontSize}
         lineHeight={p.lineHeight}
+        family={p.fontFamily}
         fontWeight={p.fontWeight}
         color={p.color}
         onSelecting={p.onSelecting}
@@ -148,10 +159,10 @@ function Content(p: {
   onSelect: (sel: WalkSelection | null) => void;
 }) {
   const e = p.entry;
-  const dark = () => colorScheme() === "dark";
-  const headingColor = () => (dark() ? "#F6F5F0" : "#211F1C");
-  const bodyColor = () => (dark() ? "#D6D2CB" : "#47443E");
-  const origColor = () => (dark() ? "#BBB6AD" : "#79736C");
+  const pal = () => activeThemePalette(colorScheme());
+  const headingColor = () => pal().ink;
+  const bodyColor = () => pal().ink;
+  const origColor = () => pal().muted;
 
   if (e.kind === "quote") {
     const saved = signal(e.saved);
@@ -262,7 +273,7 @@ function Content(p: {
   const zhSecondaryCls = () =>
     bStyle() === "tint"
       ? SIP_ACCENT.text
-      : "text-[#79736C] dark:text-[#BBB6AD]";
+      : "text-muted-foreground";
   const duration = article ? "" : formatDuration(e.episode.duration);
   const baseWordSource = (sentence: string, sentenceZh?: string): WordSource => ({
     sentence,
@@ -303,7 +314,7 @@ function Content(p: {
       <View class="flex-row items-center justify-between gap-2 flex-wrap">
         <Text class={accent}>{article ? "推荐文章" : "播客单集" + (duration ? "　·　" + duration : "")}</Text>
         <If when={tr.foreign}>
-          <View class="flex-row rounded-lg p-0.5 bg-[#F3F1EB] dark:bg-[#292824]">
+          <View class="flex-row rounded-lg p-0.5 bg-muted">
             <Each of={walkLanguages}>{(option) => (
               <WalkTab id={option().id} label={option().label} compact
                 selected={()=>tr.language()===option().id} choose={()=>tr.select(option().id)}/>
@@ -321,6 +332,7 @@ function Content(p: {
           )}
           fontSize={27}
           lineHeight={40}
+          fontFamily={origFirst() && tr.titleOriginal() ? enFont() : zhFont()}
           fontWeight="600"
           color={headingColor()}
           onSelecting={() => p.onSelect(null)}
@@ -338,6 +350,7 @@ function Content(p: {
             )}
             fontSize={15.5}
             lineHeight={23}
+            fontFamily={origFirst() ? zhFont() : enFont()}
             fontWeight="500"
             color={
               origFirst() && bStyle() === "tint"
@@ -365,6 +378,7 @@ function Content(p: {
             lineHeight={Math.round(
               (origFirst() && tr.summaryOriginal() ? enFs() : baseFs()) * 1.65,
             )}
+            fontFamily={origFirst() && tr.summaryOriginal() ? enFont() : zhFont()}
             color={bodyColor()}
             onSelecting={() => p.onSelect(null)}
             onSelected={selectText(
@@ -400,6 +414,7 @@ function Content(p: {
                   )}
                   fontSize={subFs}
                   lineHeight={Math.round(subFs * 1.58)}
+                  fontFamily={origFirst() ? zhFont() : enFont()}
                   color={subColor}
                   onSelecting={() => p.onSelect(null)}
                   onSelected={selectText(
@@ -423,22 +438,22 @@ function Content(p: {
       <Text class={source}>{article ? e.source : e.episode.showTitle || ""}</Text>
       <View class="flex-row items-center gap-2">
         <SipButton
-          label={article ? "阅读文章" : "打开单集"}
+          label={() => (article ? t("walk.readArticle") : t("walk.openEpisode"))}
           testID="walk-open"
           variant="secondary"
           onPress={() => {
             if (article) {
-              activeChannel.set({ mode: "qiaomu", label: "随机漫步", fromWalk: true });
+              activeChannel.set({ mode: "qiaomu", label: t("walk.title"), fromWalk: true });
               void openArticle(e.articleId);
             } else {
               episodes.set([e.episode]);
-              activeChannel.set({ mode: "media", label: "随机漫步", fromWalk: true });
+              activeChannel.set({ mode: "media", label: t("walk.title"), fromWalk: true });
               void openEpisode(e.episode.id);
             }
           }}
         />
         <If when={wordCardsEnabled() && tr.foreign && (tr.language()!=="zh" || tr.missing())}>
-          <SipButton label="查词" testID="walk-lookup" variant="ghost" onPress={()=>openWordCard({
+          <SipButton label={() => t("walk.lookupWord")} testID="walk-lookup" variant="ghost" onPress={()=>openWordCard({
             sentence:tr.originalText, episodeId:article?"article:"+e.articleId:e.episode.id,
             episodeTitle:article?e.title:e.episode.title, showTitle:article?e.source:e.episode.showTitle||"",
             start:0,end:0,local:article&&e.articleId.startsWith("obsdoc:"),
@@ -446,7 +461,7 @@ function Content(p: {
         </If>
         <If when={tr.missing() && !tr.original()}>
           <SipButton testID="walk-translate" variant="ghost" onPress={tr.translate}
-            loading={tr.busy} loadingLabel="翻译中…" label={() => tr.tried() ? "重试翻译" : "翻译成中文"} />
+            loading={tr.busy} loadingLabel={t("walk.translating")} label={() => tr.tried() ? t("walk.retryTranslate") : t("walk.translateToZh")} />
         </If>
       </View>
     </View>
@@ -484,39 +499,37 @@ export function WalkView() {
         )}
       </If>
       <View desktop={{ windowDrag: true }} style={barStyle()} class={bar}>
-        <View
-          role="button"
-          class="p-1.5 rounded-md hover:bg-black/[0.04]"
-          style={{ cursor: "pointer" }}
+        <SipIconButton
+          icon={sidebarVisible() ? PanelLeftClose : PanelLeftOpen}
+          tooltip={sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar")}
           onPress={() => sidebarVisible.update((v) => !v)}
-        >
-          <Ico icon={sidebarVisible() ? PanelLeftClose : PanelLeftOpen} size={15} class={source} />
-        </View>
-        <Text class="text-[15px] font-semibold flex-1 text-[#211F1C] dark:text-[#F6F5F0]">随机漫步</Text>
+        />
+        <Text class="text-[14.5px] font-semibold flex-1 text-foreground">{t("walk.title")}</Text>
         <View class="flex-row p-0.5 rounded-lg bg-muted">
           {modes.map((mode) => (
-            <WalkTab id={mode} label={labels[mode]}
+            <WalkTab id={mode} label={() => labelFor(mode)}
               selected={()=>walk.filter()===mode} choose={()=>void walk.next(mode)}/>
           ))}
         </View>
       </View>
       <Scroll class="flex-1" contentClass="grow items-center justify-center px-9 py-10">
         <View class="w-full gap-5" style={{ maxWidth: 600 }}>
-          <If when={!empty() && Boolean(walk.current())}>
-            <FeatureTipBanner
-              tipId="walk-keyboard-and-memory"
-              text="可用 ← / →、J / K 或空格快速漫步；也可在 MEMORY.md 中定制你的 AI 伴读风格。"
-              actionLabel="编辑 AI 记忆"
-              onAction={() => openAiMemoryModal()}
-            />
-          </If>
           <If when={walk.busy() && !walk.current()}>
-            <Text class="text-[14px] text-center text-[#77716B] dark:text-[#ABA69F]">正在挑选内容…</Text>
+            <Text class="text-[14px] text-center text-muted-foreground">正在挑选内容…</Text>
           </If>
           <If when={!walk.busy() && empty()}>
-            <SipEmptyState kind="compass" title={walk.error()} hint={hints[walk.filter()]}>
-              <If when={walk.filter() !== "all"}>
-                <SipButton label="回到混合" variant="secondary" onPress={() => walk.next("all")} />
+            <SipEmptyState kind="compass" title={walk.error()} hint={hintFor(walk.filter())}>
+              <If
+                when={walk.filter() !== "all"}
+                else={
+                  <SipButton
+                    label={() => t("nav.discover")}
+                    variant="primary"
+                    onPress={() => void selectChannel({ mode: "discover", label: t("nav.discover") })}
+                  />
+                }
+              >
+                <SipButton label={() => t("walk.tabAll")} variant="secondary" onPress={() => walk.next("all")} />
               </If>
             </SipEmptyState>
           </If>
@@ -543,13 +556,13 @@ export function WalkView() {
           <Text class={source}>{empty() ? "" : walk.only() ? "目前只有这一条" : "← → / J K / 空格 切换"}</Text>
           <SipButton
             testID="walk-next"
-            label={() => (empty() ? "再试一次" : walk.canForward() ? "下一条" : "换一条")}
+            label={() => (empty() ? t("walk.anotherItem") : walk.canForward() ? t("walk.nextItem") : t("walk.anotherItem"))}
             icon={Shuffle}
             variant="primary"
             loading={walk.busy}
-            loadingLabel="正在找…"
+            loadingLabel={t("stream.loading")}
             onPress={() => walk.next()}
-            tooltip={() => (empty() ? "再试一次" : walk.canForward() ? "下一条" : "换一条")}
+            tooltip={() => (empty() ? t("walk.anotherItem") : walk.canForward() ? t("walk.nextItem") : t("walk.anotherItem"))}
             tooltipShortcut="→ / J / Space"
           />
         </View>

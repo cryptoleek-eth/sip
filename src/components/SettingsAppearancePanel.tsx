@@ -1,28 +1,41 @@
 /**
- * [INPUT]: SIP_ACCENT 与 SIP_THEMES 提供外观与主题预设。depends on nsh primitives (colorScheme, Text, View), appStore (activeChannel, activeColorMode, activeThemeId, openKnowledgeHub, selectChannel, setAppColorMode, setAppTheme, sipSettings, updateSipTypography), SettingsSwitchRow, Icons
- * [OUTPUT]: exports SettingsAppearanceSection managing 5 four-character themes, Light/Dark/System mode, 书房与侧栏栏目开关（收藏内 X 书签标签页、知识本金句/生词本/学习统计子标签页与动态开关）, and stream list density/thumbnail/summary display
+ * [INPUT]: SIP_ACCENT 与 SIP_THEMES 提供外观与主题预设。depends on nsh primitives (colorScheme, signal, Text, View), appStore (activeChannel, activeColorMode, activeThemeId, openKnowledgeHub, selectChannel, setAppColorMode, setAppTheme, sipSettings, updateSipTypography), SettingsSwitchRow, Icons
+ * [OUTPUT]: exports SettingsAppearanceSection managing 5 four-character themes (5-column mini-window gallery with hover/active inspector strip), Light/Dark/System mode, 书房与侧栏栏目开关（收藏内 X 书签标签页、知识本金句/生词本/学习统计子标签页与动态开关）, and stream list density/thumbnail/summary display
  * [POS]: Mounted as Settings › 外观与界面 inside SettingsView
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { colorScheme, Text, View } from "nsh";
+import { colorScheme, signal, Text, View } from "nsh";
 import {
   activeChannel,
   activeColorMode,
   activeThemeId,
+  activeUiLanguage,
+  notify,
   openKnowledgeHub,
   selectChannel,
   setAppColorMode,
   setAppTheme,
+  setAppUiLanguage,
   sipSettings,
   updateSipTypography,
 } from "../store/appStore";
-import type { SipColorMode } from "../types";
-import { getSipTheme, SIP_ACCENT, SIP_THEMES } from "../utils/tokens";
-import { Ico, LayoutList, Monitor, Moon, Palette, SlidersHorizontal, Sun } from "./Icons";
+import type { SipColorMode, SipUiLanguage } from "../types";
+import {
+  getUiLanguageAutonym,
+  resolvedUiLocale,
+  SIP_UI_LANGUAGE_OPTIONS,
+  t,
+} from "../utils/i18n";
+import { getSipTheme, SIP_ACCENT, SIP_THEMES, type SipThemeId } from "../utils/tokens";
+import { Check, Globe, Ico, LayoutList, Monitor, Moon, Palette, SlidersHorizontal, Sun } from "./Icons";
 import { SettingsSwitchRow } from "./SettingsPrimitives";
 
 export function SettingsAppearanceSection() {
   const s = sipSettings;
+  const hoveredThemeId = signal<SipThemeId | null>(null);
+  const inspectedTheme = () => getSipTheme(hoveredThemeId() ?? activeThemeId());
+  const inspectedPalette = () => inspectedTheme()[colorScheme()];
+  const isInspectingActive = () => inspectedTheme().id === activeThemeId();
 
   return (
     <View class="gap-5">
@@ -34,23 +47,25 @@ export function SettingsAppearanceSection() {
         <View class="flex-row flex-wrap items-center justify-between gap-3">
           <View class="flex-row items-center gap-2">
             <Ico icon={Palette} size={15} class={SIP_ACCENT.icon} />
-            <Text class="text-[14px] font-semibold text-foreground">外观与主题</Text>
+            <Text class="text-[14px] font-semibold text-foreground">{t("appearance.title")}</Text>
             <Text testID="appearance-status-text" class="text-[11.5px] text-muted-foreground">
               {`· ${getSipTheme(activeThemeId()).name} · ${
                 activeColorMode() === "dark"
-                  ? "深色"
+                  ? t("appearance.dark")
                   : activeColorMode() === "light"
-                    ? "浅色"
-                    : `跟随系统（${colorScheme() === "dark" ? "深色" : "浅色"}）`
+                    ? t("appearance.light")
+                    : t("appearance.followSystemWithMode", {
+                        mode: colorScheme() === "dark" ? t("appearance.dark") : t("appearance.light"),
+                      })
               }`}
             </Text>
           </View>
-          <View class="flex-row items-center gap-1 rounded-lg bg-muted p-0.5">
+          <View class="flex-row items-center gap-0.5 rounded-lg border border-border/60 bg-muted p-0.5">
             <Each
               of={[
-                { id: "system" as SipColorMode, label: "跟随系统", icon: Monitor },
-                { id: "light" as SipColorMode, label: "浅色", icon: Sun },
-                { id: "dark" as SipColorMode, label: "深色", icon: Moon },
+                { id: "system" as SipColorMode, label: () => t("appearance.followSystem"), icon: Monitor },
+                { id: "light" as SipColorMode, label: () => t("appearance.light"), icon: Sun },
+                { id: "dark" as SipColorMode, label: () => t("appearance.dark"), icon: Moon },
               ]}
             >
               {(m) => {
@@ -63,7 +78,7 @@ export function SettingsAppearanceSection() {
                     style={{ cursor: "pointer" }}
                     class={
                       active()
-                        ? "flex-row items-center gap-1.5 rounded-md bg-background border border-border px-2.5 py-1 active:opacity-75"
+                        ? "flex-row items-center gap-1.5 rounded-md bg-background border border-border/80 px-2.5 py-1 active:opacity-75"
                         : "flex-row items-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 hover:bg-accent active:opacity-75"
                     }
                   >
@@ -79,7 +94,7 @@ export function SettingsAppearanceSection() {
                           : "text-[11.5px] text-muted-foreground"
                       }
                     >
-                      {m().label}
+                      {m().label()}
                     </Text>
                   </View>
                 );
@@ -88,99 +103,409 @@ export function SettingsAppearanceSection() {
           </View>
         </View>
 
-        <View class="flex-row flex-wrap gap-2.5">
+        {/* 5-Column Mini-Window Theme Gallery */}
+        <View class="flex-row gap-3">
           <Each of={SIP_THEMES}>
             {(t) => {
               const active = () => activeThemeId() === t().id;
+              const hovered = () => hoveredThemeId() === t().id;
               const pal = () => t()[colorScheme()];
               return (
                 <View
                   testID={`theme-card-${t().id}`}
                   onPress={() => void setAppTheme(t().id)}
+                  onMouseEnter={() => hoveredThemeId.set(t().id)}
+                  onMouseLeave={() => {
+                    if (hoveredThemeId() === t().id) hoveredThemeId.set(null);
+                  }}
                   role="button"
-                  style={{ width: 224, cursor: "pointer" }}
+                  accessibilityLabel={t().name}
+                  accessibilityState={{ selected: active() }}
+                  style={{ cursor: "pointer" }}
+                  class="flex-1 min-w-0 items-center gap-2 active:opacity-80"
+                >
+                  {/* Selection Ring Container (fixed 2px border prevents any hover/select jitter) */}
+                  <View
+                    class="w-full rounded-[13px] p-[2px]"
+                    style={{
+                      borderWidth: 2,
+                      borderColor: active()
+                        ? pal().accentDot
+                        : hovered()
+                          ? pal().border
+                          : "transparent",
+                    }}
+                  >
+                    {/* Mini Sip Window Preview */}
+                    <View
+                      class="w-full flex-row rounded-[9px] overflow-hidden"
+                      style={{
+                        height: 86,
+                        backgroundColor: pal().paper,
+                        borderWidth: 1,
+                        borderColor: pal().border,
+                      }}
+                    >
+                      {/* Mini Sidebar */}
+                      <View
+                        class="p-1.5 justify-between"
+                        style={{
+                          width: "35%",
+                          backgroundColor: pal().list,
+                          borderRightWidth: 1,
+                          borderRightColor: pal().border,
+                        }}
+                      >
+                        {/* Subtle Window Controls */}
+                        <View class="flex-row items-center gap-[3px] px-0.5 pt-0.5">
+                          <View
+                            class="rounded-full"
+                            style={{ width: 4, height: 4, backgroundColor: pal().border }}
+                          />
+                          <View
+                            class="rounded-full"
+                            style={{ width: 4, height: 4, backgroundColor: pal().border }}
+                          />
+                          <View
+                            class="rounded-full"
+                            style={{ width: 4, height: 4, backgroundColor: pal().border }}
+                          />
+                        </View>
+
+                        {/* Sidebar Navigation Items */}
+                        <View class="gap-1.5 pb-0.5">
+                          <View
+                            class="flex-row items-center gap-1 rounded-[4px] px-1"
+                            style={{ height: 13, backgroundColor: pal().card }}
+                          >
+                            <View
+                              class="rounded-full"
+                              style={{ width: 4, height: 4, backgroundColor: pal().accentDot }}
+                            />
+                            <View
+                              class="flex-1 rounded-full"
+                              style={{ height: 3, backgroundColor: pal().ink, opacity: 0.7 }}
+                            />
+                          </View>
+                          <View class="px-1">
+                            <View
+                              class="rounded-full"
+                              style={{ width: "78%", height: 3, backgroundColor: pal().muted, opacity: 0.35 }}
+                            />
+                          </View>
+                          <View class="px-1">
+                            <View
+                              class="rounded-full"
+                              style={{ width: "62%", height: 3, backgroundColor: pal().muted, opacity: 0.28 }}
+                            />
+                          </View>
+                        </View>
+                      </View>
+
+                      {/* Mini Reader Paper Pane */}
+                      <View class="flex-1 p-2 justify-between" style={{ backgroundColor: pal().paper }}>
+                        <View class="gap-1.5">
+                          {/* Accent Eyebrow */}
+                          <View
+                            class="rounded-full"
+                            style={{ width: "36%", height: 3.5, backgroundColor: pal().accentDot }}
+                          />
+                          {/* Title & Body Lines */}
+                          <View
+                            class="rounded-full"
+                            style={{ width: "86%", height: 5, backgroundColor: pal().ink, opacity: 0.85 }}
+                          />
+                          <View class="gap-1 pt-0.5">
+                            <View
+                              class="rounded-full"
+                              style={{ width: "94%", height: 3, backgroundColor: pal().muted, opacity: 0.38 }}
+                            />
+                            <View
+                              class="rounded-full"
+                              style={{ width: "72%", height: 3, backgroundColor: pal().muted, opacity: 0.3 }}
+                            />
+                          </View>
+                        </View>
+
+                        {/* Mini Accent Surface Card */}
+                        <View
+                          class="flex-row items-center gap-1.5 rounded-[5px] px-1.5"
+                          style={{
+                            height: 16,
+                            backgroundColor: pal().card,
+                            borderWidth: 0.5,
+                            borderColor: pal().border,
+                          }}
+                        >
+                          <View
+                            class="rounded-full"
+                            style={{ width: 4.5, height: 4.5, backgroundColor: pal().accentDot }}
+                          />
+                          <View
+                            class="rounded-full"
+                            style={{ width: "54%", height: 3, backgroundColor: pal().accentText, opacity: 0.78 }}
+                          />
+                        </View>
+                      </View>
+
+                      {/* Active Check Badge */}
+                      <If when={active()}>
+                        <View
+                          class="items-center justify-center rounded-full"
+                          style={{
+                            position: "absolute",
+                            top: 5,
+                            right: 5,
+                            width: 16,
+                            height: 16,
+                            backgroundColor: pal().accentDot,
+                          }}
+                        >
+                          <Ico icon={Check} size={10} strokeWidth={2.5} class="text-primary-foreground" />
+                        </View>
+                      </If>
+                    </View>
+                  </View>
+
+                  {/* Theme Name */}
+                  <Text
+                    class={
+                      active()
+                        ? "text-[12.5px] font-semibold text-foreground"
+                        : "text-[12.5px] font-medium text-muted-foreground"
+                    }
+                  >
+                    {t().name}
+                  </Text>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+
+        {/* Active / Hovered Theme Inspector Strip (no text truncation) */}
+        <View class="flex-row items-center justify-between gap-4 rounded-xl border border-border/70 bg-secondary/60 px-3.5 py-2.5">
+          <View class="flex-1 min-w-0 gap-0.5">
+            <View class="flex-row items-center gap-2">
+              <Text class="text-[12.5px] font-semibold text-foreground">
+                {inspectedTheme().name}
+              </Text>
+              <Text class="text-[11px] text-muted-foreground">
+                {inspectedTheme().subtitle}
+              </Text>
+              <Text
+                class={
+                  isInspectingActive()
+                    ? `text-[10.5px] font-medium ${SIP_ACCENT.text}`
+                    : "text-[10.5px] text-muted-foreground"
+                }
+              >
+                {isInspectingActive()
+                  ? "· 当前使用"
+                  : inspectedTheme().isDefault
+                    ? "· 默认主题 · 点击切换"
+                    : "· 点击切换"}
+              </Text>
+            </View>
+            <Text class="text-[11.5px] text-muted-foreground">
+              {inspectedTheme().description}
+            </Text>
+          </View>
+
+          {/* 4-Step Material Swatches */}
+          <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
+            <View
+              class="rounded-full"
+              style={{
+                width: 14,
+                height: 14,
+                backgroundColor: inspectedPalette().paper,
+                borderWidth: 1,
+                borderColor: inspectedPalette().border,
+              }}
+            />
+            <View
+              class="rounded-full"
+              style={{
+                width: 14,
+                height: 14,
+                backgroundColor: inspectedPalette().list,
+                borderWidth: 1,
+                borderColor: inspectedPalette().border,
+              }}
+            />
+            <View
+              class="rounded-full"
+              style={{
+                width: 14,
+                height: 14,
+                backgroundColor: inspectedPalette().card,
+                borderWidth: 1,
+                borderColor: inspectedPalette().border,
+              }}
+            />
+            <View
+              class="rounded-full"
+              style={{
+                width: 14,
+                height: 14,
+                backgroundColor: inspectedPalette().accentDot,
+              }}
+            />
+          </View>
+        </View>
+      </View>
+
+      {/* Interface Language Card */}
+      <View
+        testID="settings-language-card"
+        class="rounded-2xl border border-border bg-card p-5 gap-3.5"
+      >
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <View class="flex-row items-center gap-2">
+            <Ico icon={Globe} size={15} class={SIP_ACCENT.icon} />
+            <Text class="text-[14px] font-semibold text-foreground">
+              {t("appearance.languageTitle")}
+            </Text>
+            <Text testID="language-status-text" class="text-[11.5px] text-muted-foreground">
+              {activeUiLanguage() === "system"
+                ? `· ${t("appearance.languageFollowSystem")}（${getUiLanguageAutonym(resolvedUiLocale())}）`
+                : `· ${getUiLanguageAutonym(resolvedUiLocale())}`}
+            </Text>
+          </View>
+          <Text class="text-[11.5px] text-muted-foreground">
+            {t("appearance.languageSubtitle")}
+          </Text>
+        </View>
+
+        <View class="flex-row flex-wrap gap-2">
+          {/* Follow System Option */}
+          <View
+            testID="settings-lang-system"
+            role="button"
+            style={{ cursor: "pointer", minHeight: 38 }}
+            onPress={() => {
+              void setAppUiLanguage("system").then(() => {
+                notify(
+                  t("appearance.languageSwitched", {
+                    label: `${t("appearance.languageFollowSystem")} (${getUiLanguageAutonym(resolvedUiLocale())})`,
+                  })
+                );
+              });
+            }}
+            class={
+              activeUiLanguage() === "system"
+                ? "flex-row items-center gap-2 rounded-xl border border-sip-dot/60 bg-sip-dot/10 px-3 py-2 active:opacity-75"
+                : "flex-row items-center gap-2 rounded-xl border border-border bg-sidebar/60 px-3 py-2 hover:bg-accent active:opacity-75"
+            }
+          >
+            <Ico
+              icon={Monitor}
+              size={13.5}
+              class={activeUiLanguage() === "system" ? SIP_ACCENT.text : "text-muted-foreground"}
+            />
+            <Text
+              class={
+                activeUiLanguage() === "system"
+                  ? "text-[12.5px] font-medium text-foreground"
+                  : "text-[12.5px] text-foreground"
+              }
+            >
+              {t("appearance.languageFollowSystem")}
+            </Text>
+            <Text class="text-[11px] text-muted-foreground">
+              {getUiLanguageAutonym(resolvedUiLocale())}
+            </Text>
+            <View style={{ width: 14, height: 14 }} class="items-center justify-center">
+              <If when={activeUiLanguage() === "system"}>
+                <Ico icon={Check} size={13} class={SIP_ACCENT.text} />
+              </If>
+            </View>
+          </View>
+
+          {/* Explicit Language Options (always rendered with native autonyms) */}
+          <Each of={[...SIP_UI_LANGUAGE_OPTIONS]}>
+            {(opt) => {
+              const active = () => activeUiLanguage() === opt().id;
+              return (
+                <View
+                  testID={`settings-lang-${opt().id}`}
+                  role="button"
+                  style={{ cursor: "pointer", minHeight: 38 }}
+                  onPress={() => {
+                    const id: SipUiLanguage = opt().id;
+                    const label = opt().autonym;
+                    void setAppUiLanguage(id).then(() => {
+                      notify(t("appearance.languageSwitched", { label }));
+                    });
+                  }}
                   class={
                     active()
-                      ? "rounded-xl border border-sip-dot bg-card p-3 gap-2 active:opacity-80"
-                      : "rounded-xl border border-border bg-background hover:bg-secondary p-3 gap-2 active:opacity-80"
+                      ? "flex-row items-center gap-2 rounded-xl border border-sip-dot/60 bg-sip-dot/10 px-3 py-2 active:opacity-75"
+                      : "flex-row items-center gap-2 rounded-xl border border-border bg-sidebar/60 px-3 py-2 hover:bg-accent active:opacity-75"
                   }
                 >
-                  <View class="flex-row items-center justify-between gap-2">
-                    <View class="flex-row items-center gap-1">
-                      <View
-                        class="w-3.5 h-3.5 rounded-full border"
-                        style={{ backgroundColor: pal().paper, borderColor: pal().border }}
-                      />
-                      <View
-                        class="w-3.5 h-3.5 rounded-full border"
-                        style={{ backgroundColor: pal().list, borderColor: pal().border }}
-                      />
-                      <View
-                        class="w-3.5 h-3.5 rounded-full"
-                        style={{ backgroundColor: pal().border }}
-                      />
-                      <View
-                        class="w-3.5 h-3.5 rounded-full"
-                        style={{ backgroundColor: pal().accentDot }}
-                      />
-                    </View>
-                    <Text
-                      class={
-                        active()
-                          ? `text-[10.5px] font-medium ${SIP_ACCENT.text}`
-                          : t().isDefault
-                            ? "text-[10px] font-medium text-muted-foreground"
-                            : "text-[10px] text-transparent"
-                      }
-                    >
-                      {active() ? "✓ 使用中" : t().isDefault ? "默认" : " "}
+                  <View class="rounded bg-muted px-1.5 py-0.5">
+                    <Text class="text-[10px] font-mono font-medium text-muted-foreground">
+                      {opt().badge}
                     </Text>
                   </View>
-                  <View class="gap-0.5">
-                    <View class="flex-row items-center gap-1.5">
-                      <Text class="text-[13px] font-semibold text-foreground">{t().name}</Text>
-                      <Text class="text-[10.5px] text-muted-foreground">{t().subtitle}</Text>
-                    </View>
-                    <Text class="line-clamp-1 text-[11px] text-muted-foreground">
-                      {t().description}
-                    </Text>
+                  <Text
+                    class={
+                      active()
+                        ? "text-[12.5px] font-medium text-foreground"
+                        : "text-[12.5px] text-foreground"
+                    }
+                  >
+                    {opt().autonym}
+                  </Text>
+                  <View style={{ width: 14, height: 14 }} class="items-center justify-center">
+                    <If when={active()}>
+                      <Ico icon={Check} size={13} class={SIP_ACCENT.text} />
+                    </If>
                   </View>
                 </View>
               );
             }}
           </Each>
         </View>
+
+        <Text class="text-[11.5px] leading-[18px] text-muted-foreground">
+          {t("appearance.languageNote")}
+        </Text>
       </View>
 
       {/* Sidebar & Study Hub Modules Card */}
-      <View class="rounded-2xl border border-border bg-card p-5 gap-3.5">
-        <View class="flex-row items-center gap-2">
+      <View class="rounded-2xl border border-border bg-card p-5 gap-2">
+        <View class="flex-row items-center gap-2 pb-1">
           <Ico icon={SlidersHorizontal} size={14} class={SIP_ACCENT.icon} />
-          <Text class="text-[14px] font-semibold text-foreground">侧栏与书房栏目</Text>
+          <Text class="text-[14px] font-semibold text-foreground">
+            {t("appearance.sidebarModulesTitle")}
+          </Text>
           <Text class="text-[12px] text-muted-foreground">
-            · 关闭后仍可通过 ⌘K 命令面板直达
+            {t("appearance.sidebarModulesHint")}
           </Text>
         </View>
 
-        <View class="rounded-xl border border-border bg-sidebar overflow-hidden">
+        <View class="border-t border-border/60">
           <SettingsSwitchRow
             testID="toggle-show-x-bookmarks"
-            title="在「收藏」中显示「X 书签」标签页"
-            desc="开启后在书房「收藏」顶部提供 X 书签切换；关闭后仅显示站内收藏"
+            title={t("appearance.showXBookmarksTitle")}
+            desc={t("appearance.showXBookmarksDesc")}
             checked={() => s().showXBookmarks !== false}
             onToggle={() => {
               const next = !(s().showXBookmarks !== false);
               void updateSipTypography({ showXBookmarks: next });
               if (!next && activeChannel().mode === "x_bookmarks") {
-                void selectChannel({ mode: "bookmarks", label: "收藏" });
+                void selectChannel({ mode: "bookmarks", label: t("nav.saved") });
               }
             }}
           />
           <SettingsSwitchRow
             testID="toggle-show-highlights"
             borderedTop
-            title="「知识本」显示「金句」标签页"
-            desc="展示跨模态划线摘录与海报工坊；三项全关将自动隐藏侧栏「知识本」"
+            title={t("appearance.showHighlightsTitle")}
+            desc={t("appearance.showHighlightsDesc")}
             checked={() => s().showHighlights}
             onToggle={() => {
               const next = !s().showHighlights;
@@ -189,7 +514,7 @@ export function SettingsAppearanceSection() {
                 if (s().showVocab || s().showStats !== false) {
                   void openKnowledgeHub();
                 } else {
-                  void selectChannel({ mode: "qiaomu", label: "精选栏目" });
+                  void selectChannel({ mode: "qiaomu", label: t("nav.featured") });
                 }
               }
             }}
@@ -197,8 +522,8 @@ export function SettingsAppearanceSection() {
           <SettingsSwitchRow
             testID="toggle-show-vocab"
             borderedTop
-            title="「知识本」显示「生词本」标签页"
-            desc="展示词卡收藏、间隔复习与侧栏待复习提醒"
+            title={t("appearance.showVocabTitle")}
+            desc={t("appearance.showVocabDesc")}
             checked={() => s().showVocab}
             onToggle={() => {
               const next = !s().showVocab;
@@ -207,7 +532,7 @@ export function SettingsAppearanceSection() {
                 if (s().showHighlights || s().showStats !== false) {
                   void openKnowledgeHub();
                 } else {
-                  void selectChannel({ mode: "qiaomu", label: "精选栏目" });
+                  void selectChannel({ mode: "qiaomu", label: t("nav.featured") });
                 }
               }
             }}
@@ -215,8 +540,8 @@ export function SettingsAppearanceSection() {
           <SettingsSwitchRow
             testID="toggle-show-stats"
             borderedTop
-            title="「知识本」显示「学习统计」标签页"
-            desc="展示跨模态阅读时长、热力图与 AI 学习画像"
+            title={t("appearance.showStatsTitle")}
+            desc={t("appearance.showStatsDesc")}
             checked={() => s().showStats !== false}
             onToggle={() => {
               const next = !(s().showStats !== false);
@@ -225,7 +550,7 @@ export function SettingsAppearanceSection() {
                 if (s().showHighlights || s().showVocab) {
                   void openKnowledgeHub();
                 } else {
-                  void selectChannel({ mode: "qiaomu", label: "精选栏目" });
+                  void selectChannel({ mode: "qiaomu", label: t("nav.featured") });
                 }
               }
             }}
@@ -233,14 +558,14 @@ export function SettingsAppearanceSection() {
           <SettingsSwitchRow
             testID="toggle-show-social"
             borderedTop
-            title="启用「动态」（X / 微博 / 即刻 / RSSHub）"
-            desc="在侧栏与探索发现展示实时社交动态信息流"
+            title={t("appearance.showSocialTitle")}
+            desc={t("appearance.showSocialDesc")}
             checked={() => s().showSocial !== false}
             onToggle={() => {
               const next = !(s().showSocial !== false);
               void updateSipTypography({ showSocial: next });
               if (!next && activeChannel().mode === "social") {
-                void selectChannel({ mode: "qiaomu", label: "精选栏目" });
+                void selectChannel({ mode: "qiaomu", label: t("nav.featured") });
               }
             }}
           />
@@ -251,27 +576,29 @@ export function SettingsAppearanceSection() {
       <View class="rounded-2xl border border-border bg-card p-5 gap-3.5">
         <View class="flex-row items-center gap-2">
           <Ico icon={LayoutList} size={14} class={SIP_ACCENT.icon} />
-          <Text class="text-[14px] font-semibold text-foreground">信息流列表样式</Text>
+          <Text class="text-[14px] font-semibold text-foreground">
+            {t("appearance.streamStyleTitle")}
+          </Text>
         </View>
 
         <View class="rounded-xl border border-border bg-sidebar overflow-hidden">
           <SettingsSwitchRow
-            title="列表显示缩略图"
-            desc="在文章与动态条目右侧展示封面或首图"
+            title={t("appearance.showThumbnailsTitle")}
+            desc={t("appearance.showThumbnailsDesc")}
             checked={() => s().showThumbnails}
             onToggle={() => void updateSipTypography({ showThumbnails: !s().showThumbnails })}
           />
           <SettingsSwitchRow
             borderedTop
-            title="列表显示摘要"
-            desc="在标题下方预览两行正文摘要"
+            title={t("appearance.showSummaryTitle")}
+            desc={t("appearance.showSummaryDesc")}
             checked={() => s().showSummary}
             onToggle={() => void updateSipTypography({ showSummary: !s().showSummary })}
           />
           <SettingsSwitchRow
             borderedTop
-            title="紧凑列表密度"
-            desc="减小条目间距，一屏容纳更多文章"
+            title={t("appearance.compactDensityTitle")}
+            desc={t("appearance.compactDensityDesc")}
             checked={() => s().listDensity === "compact"}
             onToggle={() =>
               void updateSipTypography({
@@ -287,7 +614,9 @@ export function SettingsAppearanceSection() {
           class="rounded-xl border border-border bg-sidebar/70 overflow-hidden"
         >
           <View class="px-3.5 py-2 border-b border-border/60">
-            <Text class="text-[11px] font-medium text-muted-foreground">信息流列表示样</Text>
+            <Text class="text-[11px] font-medium text-muted-foreground">
+              {t("appearance.streamPreviewLabel")}
+            </Text>
           </View>
           {[
             {
@@ -325,7 +654,9 @@ export function SettingsAppearanceSection() {
                   class="rounded-lg border border-border/70 bg-muted items-center justify-center"
                   style={{ width: 52, height: 52, flexShrink: 0 }}
                 >
-                  <Text class="text-[10px] text-muted-foreground">图</Text>
+                  <Text class="text-[10px] text-muted-foreground">
+                    {t("appearance.streamPreviewThumb")}
+                  </Text>
                 </View>
               </If>
             </View>

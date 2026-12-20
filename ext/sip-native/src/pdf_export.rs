@@ -140,6 +140,41 @@ pub async fn export_pdf_to_downloads(payload: &Value) -> Result<Value> {
     Ok(json!({ "path": dest.to_string_lossy() }))
 }
 
+/// Save a lossless incrementally-annotated PDF copy (produced by PDF.js `saveDocument()`) into ~/Downloads.
+pub fn save_annotated_pdf_to_downloads(payload: &Value) -> Result<Value> {
+    use base64::Engine as _;
+    let title = payload["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Sip-带批注");
+    let b64 = payload["base64"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少批注 PDF 数据"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| anyhow!("PDF 数据解码失败：{e}"))?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(anyhow!("无效的 PDF 文件头"));
+    }
+    let downloads = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .ok_or_else(|| anyhow!("找不到下载文件夹"))?;
+    if !downloads.exists() {
+        std::fs::create_dir_all(&downloads)?;
+    }
+    let dest = unique_download_path(&downloads, title);
+    let temp = std::env::temp_dir().join(format!(
+        "sip-annot-pdf-{}-{}.pdf",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+    ));
+    std::fs::write(&temp, &bytes)?;
+    finalize_pdf_file(&temp, &dest)?;
+    Ok(json!({ "path": dest.to_string_lossy(), "bytes": bytes.len() }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

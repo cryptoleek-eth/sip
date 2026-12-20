@@ -1,19 +1,16 @@
 /**
- * [INPUT]: 使用指南通过 activeChannel.tab 直达博客、音视频与图书。 本地音视频导入提示从 Finder 复制路径。显示任务操作。recognition 选择本机模型。SIP_ACCENT 提供品牌橙。depends on nsh primitives, Input from "nsh/base", sipApi, appStore, SettingsObsidianPanel, PreviewDrawer, JikeFollowsDialog, Icons, format utilities
- * [OUTPUT]: exports DiscoverView clean bookstore-style scrollable discovery page (in-place category & preview browsing with back breadcrumb, Readwise X leaderboard shelf & full tab, X / Weibo / Jike / Zhihu login prompts + Weibo / Jike / Zhihu follows batch import, adaptive catalogs, live YouTube/Apple Podcasts search)
+ * [INPUT]: 使用指南通过 activeChannel.tab 直达博客、音视频与图书。本地音视频导入提示从 Finder 复制路径。显示任务操作。recognition 选择本机模型。SIP_ACCENT 提供品牌橙。depends on nsh primitives, Input from "nsh/base", sipApi, appStore, DiscoverPrimitives, DiscoverSocialTab, DiscoverManageTab, WechatCatalogPanel, DiscoverBooksPanel, VideoPlatformHub, PreviewDrawer, JikeFollowsDialog, Icons, format utilities
+ * [OUTPUT]: 换词立即作废旧结果。区分零条结果与分区请求失败。保留原词和重试入口。exports DiscoverView clean bookstore-style scrollable discovery workspace with unified editorial cards, compact top bar, in-place preview browsing, live search, and 8 harmonized discovery tabs
  * [POS]: Full-width Studio view inside SipShell reachable from Sidebar「探索发现」、专栏管理或「+」icon
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { TranscriptionProgress } from "./TranscriptionControls";
-import { recognition } from "../store/transcription";
-import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
-import { cleanup, Clipboard, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, Image, Picker, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
-  activeChannel, activeTasks,
-  deleteMediaShowById,
-  deletePersonalFeedById,
+  activeChannel,
+  activeTasks,
+  importLocalMediaViaPicker,
   mediaShows,
   notify,
   obsidianSources,
@@ -29,33 +26,70 @@ import {
   selectChannel,
   sidebarVisible,
   sipSettings,
-  socialLoginPrompt,
   subscribeSmart,
   tryPromptSocialLogin,
   unifiedSettings,
   updateQiaomuSourceMeta,
 } from "../store/appStore";
+import { recognition } from "../store/transcription";
 import type {
   DiscoverPreviewTarget,
   DiscoveryItem,
   MediaSearchResult,
   QiaomuSource,
+  SocialConfigStatus,
+  SocialContentItem,
   SocialSearchPerson,
+  StarterPack,
 } from "../types";
 import {
   classifyClipboardUrl,
+  formatDuration,
   isLikelyMediaUrl,
   isLikelySocialUrl,
   looksLikeLink,
   normalizePastedUrl,
 } from "../utils/format";
-import { platformBadgeMeta, SHOW_XHS_UI_ENTRY } from "../utils/socialMeta";
+import { platformBadgeMeta } from "../utils/socialMeta";
+import { t } from "../utils/i18n";
+import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
+import { bilibiliAuth, refreshBilibiliAuthStatus } from "./BilibiliLoginDialog";
+import { DiscoverBooksPanel } from "./DiscoverBooksPanel";
+import {
+  DiscoverContentResults,
+  DiscoverSearchModeToggle,
+  type DiscoverResultMode,
+} from "./DiscoverContentResults";
+import { DiscoverManageTab } from "./DiscoverManageTab";
+import {
+  chunkRows,
+  cleanTemplateDescription,
+  DiscoverFilterInput,
+  DiscoverNoticeBar,
+  DiscoverSectionHeader,
+  DiscoverSourceCard,
+} from "./DiscoverPrimitives";
+import {
+  DiscoverScopeBar,
+  parseScopePrefix,
+  scopePlaceholder,
+  scopeSupportsContent,
+  type DiscoverSearchScope,
+} from "./DiscoverScopeBar";
+import { DiscoverSocialTab } from "./DiscoverSocialTab";
+import {
+  ConnectedPlatformsStrip,
+  DiscoverStarterPacks,
+  isStarterPlatformReady,
+} from "./DiscoverStarterPacks";
+import { refreshTedAuthStatus, tedAuth } from "./TedLoginDialog";
+import { refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
 import {
   ArrowLeft,
   Check,
   Download,
-  Eye,
   FileAudio,
+  FolderOpen,
   Globe,
   Headphones,
   Ico,
@@ -64,20 +98,20 @@ import {
   MessageCircle,
   PanelLeftOpen,
   Plus,
-  Rss,
   Search,
-  Trash2,
   Tv,
   Upload,
   X,
 } from "./Icons";
-import { DiscoverBooksPanel } from "./DiscoverBooksPanel";
-import { SettingsObsidianSection, showFolderDialog } from "./SettingsObsidianPanel";
+import { JikeFollowsDialog, WeiboFollowsDialog, ZhihuFollowsDialog } from "./JikeFollowsDialog";
+import { PreviewDrawer } from "./PreviewDrawer";
+import { showFolderDialog } from "./SettingsObsidianPanel";
+import { SipSpinner } from "./SipArt";
 import { SipButton } from "./SipButton";
 import { SipTooltip } from "./SipTooltip";
-import { PreviewDrawer } from "./PreviewDrawer";
+import { TranscriptionProgress } from "./TranscriptionControls";
 import { VideoPlatformHub } from "./VideoPlatformHub";
-import { JikeFollowsDialog, WeiboFollowsDialog, ZhihuFollowsDialog } from "./JikeFollowsDialog";
+import { WechatCatalogPanel } from "./WechatCatalogPanel";
 
 type DiscoverTab = "overview" | "books" | "media" | "social" | "qiaomu" | "wechat" | "blogs" | "manage";
 const QIAOMU_DIVIDERS = ["全部", "微信公众号", "播客", "Newsletter", "博客与资讯"] as const;
@@ -85,14 +119,6 @@ const MEDIA_TOPICS = ["全部", "AI", "科技", "商业", "人物", "中文"] as
 
 function normUrl(u: string): string {
   return u.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/$/, "");
-}
-
-function chunkRows<T>(list: T[], cols: number): T[][] {
-  const rows: T[][] = [];
-  for (let i = 0; i < list.length; i += cols) {
-    rows.push(list.slice(i, i + cols));
-  }
-  return rows;
 }
 
 function dividerIcon(div: string): string {
@@ -108,11 +134,13 @@ function dividerIcon(div: string): string {
   }
 }
 
-const localJob=signal("");
+const localJob = signal("");
+
 export function DiscoverView() {
   const initialReturn = pendingDiscoverReturn();
   if (initialReturn) pendingDiscoverReturn.set(null);
   const activeTab = signal<DiscoverTab>(initialReturn?.tab ?? "overview");
+
   effect(() => {
     const ch = activeChannel();
     if (ch.mode === "discover" && (ch.tab === "books" || ch.tab === "blogs" || ch.tab === "media")) {
@@ -132,9 +160,10 @@ export function DiscoverView() {
       pendingDiscoverQuery.set(null);
       query.set(pq);
       previewTarget.set(null);
-      void runUnifiedSearch(pq);
+      scheduleSearch(pq, 0);
     }
   });
+
   const query = signal("");
   const previewTarget = signal<DiscoverPreviewTarget | null>(null);
 
@@ -147,11 +176,20 @@ export function DiscoverView() {
   });
 
   // Live unified search state
+  const searchScope = signal<DiscoverSearchScope>("all");
+  const resultMode = signal<DiscoverResultMode>("accounts");
   const searching = signal(false);
+  const searchFailure = signal("");
+  const blogFailed = signal(false);
   const mediaSearchResults = signal<MediaSearchResult[]>([]);
   const mediaSearchWarning = signal<string | null>(null);
   const rssSearchResults = signal<DiscoveryItem[]>([]);
   const socialSearchResults = signal<SocialSearchPerson[]>([]);
+  const contentSearchResults = signal<SocialContentItem[]>([]);
+  const contentSearchLoading = signal(false);
+  const contentSearchNotice = signal<string | null>(null);
+  const socialConfig = signal<SocialConfigStatus | null>(null);
+  const starterPacks = signal<StarterPack[]>([]);
   const socialBrowseQuery = signal(initialReturn?.socialBrowseQuery ?? "");
   const socialPlatform = signal<string>(initialReturn?.socialPlatform ?? "all");
   const morePlatformsOpen = signal(false);
@@ -179,15 +217,50 @@ export function DiscoverView() {
   const mediaPicks = signal<DiscoveryItem[]>([]);
   const featuredRss = signal<DiscoveryItem[]>([]);
   const wechatRss = signal<DiscoveryItem[]>([]);
+  const wechatDajialaConfigured = signal(false);
+  const wechatMpConfigured = signal(false);
+  const tedOverviewTalks = signal<
+    Array<{
+      id: string;
+      slug: string;
+      title: string;
+      author: string;
+      intro?: string;
+      cover?: string | null;
+      feedUrl: string;
+      duration?: number | null;
+      publishedText?: string;
+      hasSubtitles?: boolean | null;
+    }>
+  >([]);
+  const tedOverviewLoaded = signal(false);
+  const videoHubPreferredPlatform = signal<"youtube" | "bilibili" | "ted" | null>(null);
+  const videoHubImportTrigger = signal<{
+    platform: "youtube" | "bilibili" | "ted";
+    seq: number;
+  } | null>(null);
+  let videoHubImportSeq = 0;
   const blogItems = signal<DiscoveryItem[]>([]);
   const blogTotal = signal(0);
+  const blogQuery = signal("");
+  const blogLimit = signal(80);
+  const blogLoading = signal(false);
   const catalogLoaded = signal(false);
 
-  // Filters & quiet bottom import drawers
+  // Filters & bottom import drawers
   const mediaTopic = signal<string>("全部");
   const qiaomuDivider = signal<string>("全部");
   const qiaomuLocalQuery = signal("");
-  const busyKey = signal<string | null>(null);
+  const busyKeys = signal<Record<string, boolean>>({});
+  const isBusyKey = (k: string) => Boolean(busyKeys()[k]);
+  const setBusyKey = (k: string, val: boolean) => {
+    busyKeys.update((prev) => {
+      if (val) return { ...prev, [k]: true };
+      const next = { ...prev };
+      delete next[k];
+      return next;
+    });
+  };
   const linkBusy = signal(false);
   const opmlOpen = signal(false);
   const opmlText = signal("");
@@ -200,7 +273,29 @@ export function DiscoverView() {
   const trimmedQuery = computed(() => query().trim());
 
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let blogTimer: ReturnType<typeof setTimeout> | null = null;
   let searchSeq = 0;
+  let runningKey = "";
+  let blogSeq = 0;
+
+  async function loadBlogs(q: string, limit: number) {
+    if (blogTimer) clearTimeout(blogTimer);
+    blogTimer = null;
+    const seq = ++blogSeq;
+    blogFailed.set(false);
+    blogLoading.set(true);
+    try {
+      const bRes = await sipApi.queryDiscovery("blogs", q.trim(), limit);
+      if (seq === blogSeq) {
+        blogItems.set(bRes.items);
+        if (!q.trim()) blogTotal.set(bRes.total);
+      }
+    } catch {
+      if (seq === blogSeq) blogFailed.set(true);
+    } finally {
+      if (seq === blogSeq) blogLoading.set(false);
+    }
+  }
 
   async function loadInitialCatalogs() {
     if (catalogLoaded()) return;
@@ -209,13 +304,30 @@ export function DiscoverView() {
       const [mRes, fRes, wRes, bRes] = await Promise.all([
         sipApi.queryDiscovery("media", "", 80),
         sipApi.queryDiscovery("featured", "", 40),
-        sipApi.queryDiscovery("wechat", "", 40),
+        sipApi.queryDiscovery("wechat", "", 400),
         sipApi.queryDiscovery("blogs", "", 80),
       ]);
+      void sipApi
+        .getSocialConfig()
+        .then((c) => {
+          socialConfig.set(c);
+          wechatDajialaConfigured.set(Boolean(c.wechatDajialaConfigured));
+          wechatMpConfigured.set(Boolean(c.wechatMpConfigured));
+        })
+        .catch(() => {});
+      if (youtubeSignedIn() === null) void refreshYouTubeAuthStatus();
+      if (bilibiliAuth() === null) void refreshBilibiliAuthStatus();
+      if (tedAuth() === null) void refreshTedAuthStatus();
+      if (sipSettings().showSocial !== false) {
+        void sipApi
+          .getStarterPacks()
+          .then((res) => starterPacks.set(res.packs ?? []))
+          .catch(() => {});
+      }
       mediaPicks.set(mRes.items);
       featuredRss.set(fRes.items);
       wechatRss.set(wRes.items);
-      blogItems.set(bRes.items);
+      if (!blogSeq) blogItems.set(bRes.items);
       blogTotal.set(bRes.total);
       if (sipSettings().showSocial !== false) {
         if (socialPlatform() === "readwise_x") {
@@ -225,7 +337,7 @@ export function DiscoverView() {
             socialBrowseQuery(),
             readwiseLimit(),
             false,
-            isDefaultThreads
+            isDefaultThreads,
           );
           if (!isDefaultThreads) {
             void sipApi
@@ -241,9 +353,26 @@ export function DiscoverView() {
         }
       }
     } catch (e) {
+      catalogLoaded.set(false);
       notify(`加载发现目录失败：${String(e)}`, "error");
     }
   }
+
+  // Load latest TED talks for Overview recommendations (public API, no TED login required)
+  effect(() => {
+    if (tedOverviewLoaded()) return;
+    tedOverviewLoaded.set(true);
+    void sipApi
+      .tedBrowse("newest", 6)
+      .then((res) => {
+        if (res.results && res.results.length > 0) {
+          tedOverviewTalks.set(res.results.slice(0, 6));
+        }
+      })
+      .catch(() => {
+        tedOverviewLoaded.set(false);
+      });
+  });
 
   let socialSearchSeq = 0;
   async function loadSocialDirectory(q: string, platform: string) {
@@ -257,27 +386,13 @@ export function DiscoverView() {
       const res = await sipApi.searchSocialPeople(q, platform);
       if (seq === socialSearchSeq) {
         socialBrowseItems.set(res.results);
-        if (typeof res.xLiveAvailable === "boolean") {
-          xLiveAvailable.set(res.xLiveAvailable);
-        }
-        if (typeof res.jikeLiveAvailable === "boolean") {
-          jikeLiveAvailable.set(res.jikeLiveAvailable);
-        }
-        if (typeof res.jikeAuthExpired === "boolean") {
-          jikeAuthExpired.set(res.jikeAuthExpired);
-        }
-        if (typeof res.weiboLiveAvailable === "boolean") {
-          weiboLiveAvailable.set(res.weiboLiveAvailable);
-        }
-        if (typeof res.weiboAuthExpired === "boolean") {
-          weiboAuthExpired.set(res.weiboAuthExpired);
-        }
-        if (typeof res.zhihuLiveAvailable === "boolean") {
-          zhihuLiveAvailable.set(res.zhihuLiveAvailable);
-        }
-        if (typeof res.zhihuAuthExpired === "boolean") {
-          zhihuAuthExpired.set(res.zhihuAuthExpired);
-        }
+        if (typeof res.xLiveAvailable === "boolean") xLiveAvailable.set(res.xLiveAvailable);
+        if (typeof res.jikeLiveAvailable === "boolean") jikeLiveAvailable.set(res.jikeLiveAvailable);
+        if (typeof res.jikeAuthExpired === "boolean") jikeAuthExpired.set(res.jikeAuthExpired);
+        if (typeof res.weiboLiveAvailable === "boolean") weiboLiveAvailable.set(res.weiboLiveAvailable);
+        if (typeof res.weiboAuthExpired === "boolean") weiboAuthExpired.set(res.weiboAuthExpired);
+        if (typeof res.zhihuLiveAvailable === "boolean") zhihuLiveAvailable.set(res.zhihuLiveAvailable);
+        if (typeof res.zhihuAuthExpired === "boolean") zhihuAuthExpired.set(res.zhihuAuthExpired);
       }
     } catch {
       // ignore transient network errors
@@ -292,7 +407,7 @@ export function DiscoverView() {
     q: string,
     limit: number,
     refresh = false,
-    seedOverview = false
+    seedOverview = false,
   ) {
     const seq = ++readwiseSeq;
     readwiseLoading.set(true);
@@ -315,102 +430,381 @@ export function DiscoverView() {
 
   void loadInitialCatalogs();
 
-  async function runUnifiedSearch(rawQ: string) {
-    const q = rawQ.trim();
-    if (!q || looksLikeLink(q)) {
-      mediaSearchResults.set([]);
-      rssSearchResults.set([]);
-      socialSearchResults.set([]);
-      mediaSearchWarning.set(null);
-      searching.set(false);
-      return;
-    }
-    const seq = ++searchSeq;
-    searching.set(true);
+  // 输入时立即作废旧请求，等待期间不允许旧卡片响应订阅。
+  function resetSearch() {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = null;
+    searchSeq++;
+    runningKey = "";
+    mediaSearchResults.set([]);
+    rssSearchResults.set([]);
+    socialSearchResults.set([]);
+    contentSearchResults.set([]);
+    contentSearchNotice.set(null);
     mediaSearchWarning.set(null);
+    searchFailure.set("");
+    searching.set(false);
+    contentSearchLoading.set(false);
+  }
+
+  function scheduleSearch(raw: string, delay = 220) {
+    resetSearch();
+    const q = raw.trim();
+    if (!q || looksLikeLink(q)) return;
+    searching.set(true);
+    contentSearchLoading.set(scopeSupportsContent(searchScope()));
+    searchTimer = setTimeout(() => void runUnifiedSearch(q), delay);
+  }
+
+  async function runUnifiedSearch(rawQ: string, scope = searchScope()) {
+    const q = rawQ.trim();
+    const key = scope + ":" + q;
+    if (runningKey === key) return;
+    resetSearch();
+    if (!q || looksLikeLink(q)) return;
+    runningKey = key;
+    const seq = searchSeq;
+    searching.set(true);
+    const wantsContent = scope !== "all" && scopeSupportsContent(scope);
+    contentSearchLoading.set(wantsContent);
+    const reportFailure = (label: string) => {
+      if (seq !== searchSeq) return;
+      searchFailure.set(searchFailure() ? "部分搜索结果暂时无法加载" : label);
+    };
+    const failed = <T,>(label: string, fallback: T) => () => {
+      reportFailure(label);
+      return fallback;
+    };
+    const searchContent = (limit: number) =>
+      sipApi.searchSocialContent(q, scope, limit).catch(failed("帖子与内容暂时无法加载", {
+        items: [] as SocialContentItem[],
+        notice: null,
+      }));
+
     try {
       const socialOn = sipSettings().showSocial !== false;
-      const [mRes, biliRes, dRes, sRes] = await Promise.all([
-        sipApi.searchMedia(q),
-        sipApi.bilibiliSearch(q, "channel", 4).catch(() => ({ results: [], signedIn: false })),
-        sipApi.queryDiscovery("all", q, 40),
-        socialOn
-          ? sipApi.searchSocialPeople(q, "all").catch(() => ({ results: [], curatedOnly: true }))
-          : Promise.resolve({ results: [] as SocialSearchPerson[], curatedOnly: true }),
-      ]);
+
+      if (scope === "all") {
+        // Progressive rendering: fast local/social sources render immediately without waiting on slow media search
+        const pDiscovery = sipApi
+          .queryDiscovery("all", q, 40)
+          .then((dRes) => {
+            if (seq === searchSeq) rssSearchResults.set(dRes.items.filter((it) => it.kind === "rss"));
+          })
+          .catch(() => reportFailure("订阅源暂时无法加载"));
+
+        const pSocial = socialOn
+          ? sipApi
+              .searchSocialPeople(q, "all")
+              .then((sRes) => {
+                if (seq === searchSeq) {
+                  socialSearchResults.set(sRes.results);
+                  syncSocialSearchFlags(sRes);
+                }
+              })
+              .catch(() => reportFailure("博主账号暂时无法加载"))
+          : Promise.resolve().then(() => {
+              if (seq === searchSeq) socialSearchResults.set([]);
+            });
+
+        const pMedia = Promise.all([
+          sipApi.searchMedia(q).catch(failed("音视频暂时无法加载", { results: [] as MediaSearchResult[], warning: null })),
+          sipApi.bilibiliSearch(q, "channel", 4).catch(failed("B 站频道暂时无法加载", { results: [], signedIn: false })),
+          sipApi.tedSearch(q, 4).catch(failed("TED 演讲暂时无法加载", { results: [] })),
+        ]).then(([mRes, biliRes, tedRes]) => {
+          if (seq !== searchSeq) return;
+          const biliRows: MediaSearchResult[] = (biliRes.results ?? []).map((b) => ({
+            title: b.title,
+            origTitle: b.title,
+            author: b.author,
+            intro: b.intro ?? "",
+            cover: b.cover ?? null,
+            feedUrl: b.feedUrl,
+            genre: "B 站 UP 主",
+            episodes: b.episodes ?? null,
+            source: "bilibili",
+            isVideo: true,
+            hasDeep: false,
+            curated: false,
+            subscribed: b.subscribed,
+          }));
+          const tedRows: MediaSearchResult[] = (tedRes.results ?? []).map((t) => ({
+            title: t.title,
+            origTitle: t.title,
+            author: t.author,
+            intro: t.intro ?? "",
+            cover: t.cover ?? null,
+            feedUrl: t.feedUrl,
+            genre: "TED 演讲 · 英中字幕",
+            episodes: null,
+            source: "ted",
+            isVideo: true,
+            hasDeep: false,
+            curated: false,
+            subscribed: t.subscribed,
+          }));
+          mediaSearchResults.set([...biliRows, ...tedRows, ...mRes.results]);
+          mediaSearchWarning.set(mRes.warning ?? null);
+        });
+
+        await Promise.all([pDiscovery, pSocial, pMedia]);
+      } else if (scope === "youtube") {
+        const [ytRes, contentRes] = await Promise.all([
+          sipApi.youtubeSearch(q, "channel", 16).catch(failed("YouTube 频道暂时无法加载", { results: [], signedIn: false })),
+          searchContent(16),
+        ]);
+        if (seq !== searchSeq) return;
+        const ytRows: MediaSearchResult[] = (ytRes.results ?? []).map((y) => ({
+          title: y.title,
+          origTitle: y.title,
+          author: y.author,
+          intro: y.intro ?? "",
+          cover: y.cover ?? null,
+          feedUrl: y.feedUrl,
+          genre: "YouTube 频道",
+          episodes: null,
+          source: "youtube",
+          isVideo: true,
+          hasDeep: false,
+          curated: false,
+          subscribed: y.subscribed,
+        }));
+        mediaSearchResults.set(ytRows);
+        rssSearchResults.set([]);
+        socialSearchResults.set([]);
+        contentSearchResults.set(contentRes.items);
+        contentSearchNotice.set(contentRes.notice ?? null);
+      } else if (scope === "bilibili") {
+        const [biliRes, contentRes] = await Promise.all([
+          sipApi.bilibiliSearch(q, "channel", 16).catch(failed("B 站频道暂时无法加载", { results: [], signedIn: false })),
+          searchContent(16),
+        ]);
+        if (seq !== searchSeq) return;
+        const biliRows: MediaSearchResult[] = (biliRes.results ?? []).map((b) => ({
+          title: b.title,
+          origTitle: b.title,
+          author: b.author,
+          intro: b.intro ?? "",
+          cover: b.cover ?? null,
+          feedUrl: b.feedUrl,
+          genre: "B 站 UP 主",
+          episodes: b.episodes ?? null,
+          source: "bilibili",
+          isVideo: true,
+          hasDeep: false,
+          curated: false,
+          subscribed: b.subscribed,
+        }));
+        mediaSearchResults.set(biliRows);
+        rssSearchResults.set([]);
+        socialSearchResults.set([]);
+        contentSearchResults.set(contentRes.items);
+        contentSearchNotice.set(contentRes.notice ?? null);
+      } else if (scope === "ted") {
+        const [tedRes, contentRes] = await Promise.all([
+          sipApi.tedSearch(q, 12).catch(failed("TED 演讲暂时无法加载", { results: [] })),
+          searchContent(12),
+        ]);
+        if (seq !== searchSeq) return;
+        const tedRows: MediaSearchResult[] = (tedRes.results ?? []).map((t) => ({
+          title: t.title,
+          origTitle: t.title,
+          author: t.author,
+          intro: t.intro ?? "",
+          cover: t.cover ?? null,
+          feedUrl: t.feedUrl,
+          genre: "TED 演讲 · 英中字幕",
+          episodes: null,
+          source: "ted",
+          isVideo: true,
+          hasDeep: false,
+          curated: false,
+          subscribed: t.subscribed,
+        }));
+        mediaSearchResults.set(tedRows);
+        rssSearchResults.set([]);
+        socialSearchResults.set([]);
+        contentSearchResults.set(contentRes.items);
+        contentSearchNotice.set(contentRes.notice ?? null);
+      } else if (scope === "wechat") {
+        const [dRes, contentRes] = await Promise.all([
+          sipApi.queryDiscovery("wechat", q, 40),
+          searchContent(16),
+        ]);
+        if (seq !== searchSeq) return;
+        mediaSearchResults.set([]);
+        socialSearchResults.set([]);
+        rssSearchResults.set(dRes.items);
+        contentSearchResults.set(contentRes.items);
+        contentSearchNotice.set(contentRes.notice ?? null);
+      } else if (scope === "blogs") {
+        const dRes = await sipApi.queryDiscovery("blogs", q, 60);
+        if (seq !== searchSeq) return;
+        mediaSearchResults.set([]);
+        socialSearchResults.set([]);
+        rssSearchResults.set(dRes.items);
+      } else {
+        const [sRes, contentRes] = await Promise.all([
+          sipApi.searchSocialPeople(q, scope, 25).catch(failed("博主账号暂时无法加载", { results: [], curatedOnly: true })),
+          wantsContent
+            ? searchContent(16)
+            : Promise.resolve(null),
+        ]);
+        if (seq !== searchSeq) return;
+        mediaSearchResults.set([]);
+        rssSearchResults.set([]);
+        socialSearchResults.set(sRes.results);
+        syncSocialSearchFlags(sRes);
+        if (contentRes) {
+          contentSearchResults.set(contentRes.items);
+          contentSearchNotice.set(contentRes.notice ?? null);
+        }
+      }
+    } catch {
       if (seq !== searchSeq) return;
-      const biliRows: MediaSearchResult[] = (biliRes.results ?? []).map((b) => ({
-        title: b.title,
-        origTitle: b.title,
-        author: b.author,
-        intro: b.intro ?? "",
-        cover: b.cover ?? null,
-        feedUrl: b.feedUrl,
-        genre: "B 站 UP 主",
-        episodes: b.episodes ?? null,
-        source: "bilibili",
-        isVideo: true,
-        hasDeep: false,
-        curated: false,
-        subscribed: b.subscribed,
-      }));
-      mediaSearchResults.set([...biliRows, ...mRes.results]);
-      mediaSearchWarning.set(mRes.warning ?? null);
-      rssSearchResults.set(dRes.items.filter((it) => it.kind === "rss"));
-      socialSearchResults.set(sRes.results);
-      if ("xLiveAvailable" in sRes && typeof sRes.xLiveAvailable === "boolean") {
-        xLiveAvailable.set(sRes.xLiveAvailable);
-      }
-      if ("jikeLiveAvailable" in sRes && typeof sRes.jikeLiveAvailable === "boolean") {
-        jikeLiveAvailable.set(sRes.jikeLiveAvailable);
-      }
-      if ("jikeAuthExpired" in sRes && typeof sRes.jikeAuthExpired === "boolean") {
-        jikeAuthExpired.set(sRes.jikeAuthExpired);
-      }
-      if ("weiboLiveAvailable" in sRes && typeof sRes.weiboLiveAvailable === "boolean") {
-        weiboLiveAvailable.set(sRes.weiboLiveAvailable);
-      }
-      if ("weiboAuthExpired" in sRes && typeof sRes.weiboAuthExpired === "boolean") {
-        weiboAuthExpired.set(sRes.weiboAuthExpired);
-      }
-      if ("zhihuLiveAvailable" in sRes && typeof sRes.zhihuLiveAvailable === "boolean") {
-        zhihuLiveAvailable.set(sRes.zhihuLiveAvailable);
-      }
-      if ("zhihuAuthExpired" in sRes && typeof sRes.zhihuAuthExpired === "boolean") {
-        zhihuAuthExpired.set(sRes.zhihuAuthExpired);
-      }
-    } catch (e) {
-      if (seq !== searchSeq) return;
-      mediaSearchWarning.set(`搜索遇到问题：${String(e)}`);
+      reportFailure("搜索未完成，请检查网络后重试");
     } finally {
-      if (seq === searchSeq) searching.set(false);
+      if (seq === searchSeq) {
+        runningKey = "";
+        searching.set(false);
+        contentSearchLoading.set(false);
+      }
     }
   }
 
-  effect(() => {
-    const q = query();
-    if (searchTimer) clearTimeout(searchTimer);
-    if (!q.trim() || looksLikeLink(q)) {
-      mediaSearchResults.set([]);
-      rssSearchResults.set([]);
-      socialSearchResults.set([]);
-      mediaSearchWarning.set(null);
-      searching.set(false);
+  function syncSocialSearchFlags(sRes: Record<string, unknown>) {
+    if (typeof sRes.xLiveAvailable === "boolean") xLiveAvailable.set(sRes.xLiveAvailable);
+    if (typeof sRes.jikeLiveAvailable === "boolean") jikeLiveAvailable.set(sRes.jikeLiveAvailable);
+    if (typeof sRes.jikeAuthExpired === "boolean") jikeAuthExpired.set(sRes.jikeAuthExpired);
+    if (typeof sRes.weiboLiveAvailable === "boolean") weiboLiveAvailable.set(sRes.weiboLiveAvailable);
+    if (typeof sRes.weiboAuthExpired === "boolean") weiboAuthExpired.set(sRes.weiboAuthExpired);
+    if (typeof sRes.zhihuLiveAvailable === "boolean") zhihuLiveAvailable.set(sRes.zhihuLiveAvailable);
+    if (typeof sRes.zhihuAuthExpired === "boolean") zhihuAuthExpired.set(sRes.zhihuAuthExpired);
+  }
+
+  function handleSelectScope(next: DiscoverSearchScope) {
+    searchScope.set(next);
+    // Default HN search to content mode since users primarily search stories/discussions
+    resultMode.set(next === "hn" ? "content" : "accounts");
+    const q = query().trim();
+    if (q && !looksLikeLink(q)) {
+      void runUnifiedSearch(q, next);
       return;
     }
-    searchTimer = setTimeout(() => {
-      void runUnifiedSearch(q);
-    }, 300);
-  });
+    if (next === "ted") {
+      videoHubPreferredPlatform.set("ted");
+      activeTab.set("media");
+    }
+  }
+
+  function handleSearchInputChange(raw: string) {
+    const parsed = parseScopePrefix(raw);
+    if (parsed) {
+      searchScope.set(parsed.scope);
+      resultMode.set(parsed.scope === "hn" ? "content" : "accounts");
+      query.set(parsed.rest);
+      scheduleSearch(parsed.rest);
+      return;
+    }
+    query.set(raw);
+    scheduleSearch(raw);
+  }
+
+  function isSocialOrMediaSubscribed(item: SocialSearchPerson): boolean {
+    return isRssSubscribed(item.inputUrl) || isMediaSubscribed(item.inputUrl);
+  }
+
+  function starterItemKind(platform: string): "media" | "rss" | "social" {
+    if (platform === "bilibili" || platform === "youtube" || platform === "podcast") {
+      return "media";
+    }
+    if (platform === "blogs") return "rss";
+    return "social";
+  }
+
+  async function handleSubscribeStarterPack(pack: StarterPack) {
+    const ready = pack.items.filter((it) => isStarterPlatformReady(it.platform, socialConfig()));
+    const skippedAuth = pack.items.length - ready.length;
+    const pending = ready.filter((it) => !isSocialOrMediaSubscribed(it));
+    if (pending.length === 0) {
+      notify(
+        skippedAuth > 0
+          ? `已连接平台的账号均已订阅（另有 ${skippedAuth} 个需先连接对应平台）`
+          : `「${pack.title}」中的订阅源已全部订阅`,
+      );
+      return;
+    }
+    let ok = 0;
+    let fail = 0;
+    for (const item of pending) {
+      try {
+        await subscribeSmart(item.inputUrl, starterItemKind(item.platform), pack.title, false);
+        ok += 1;
+      } catch {
+        fail += 1;
+      }
+    }
+    if (ok > 0 && fail === 0 && skippedAuth === 0) {
+      notify(`已一键订阅「${pack.title}」全部 ${ok} 个订阅源`);
+    } else if (ok > 0) {
+      notify(
+        `已订阅 ${ok} 个订阅源${
+          fail + skippedAuth > 0 ? `（另有 ${fail + skippedAuth} 个需连接对应平台或稍后重试）` : ""
+        }`,
+      );
+    } else {
+      notify(`订阅失败，请检查网络或先在「设置 → 社交平台」连接对应平台`, "error");
+    }
+  }
+
+  function handleOpenContentItem(item: SocialContentItem) {
+    if (item.mediaKind === "video") {
+      previewTarget.set({
+        kind: "media",
+        input: item.url,
+        title: item.title,
+        subtitle: item.author,
+        intro: item.snippet,
+        cover: item.cover,
+        isVideo: true,
+      });
+      return;
+    }
+    if (item.mediaKind === "repo") {
+      previewTarget.set({
+        kind: "social",
+        input: item.url,
+        title: item.title,
+        platform: "github",
+        handle: item.author,
+        bio: item.snippet,
+      });
+      return;
+    }
+    void openSingleUrlInReader(item.url);
+  }
+
+  function handleSubscribeContentAuthor(item: SocialContentItem) {
+    const targetUrl = item.authorUrl;
+    if (!targetUrl) return;
+    const kind = item.platform === "bilibili" || item.platform === "youtube" ? "media" : "social";
+    void handleQuickSubscribe(targetUrl, kind, item.author);
+  }
+
   cleanup(() => {
+    searchSeq++;
+    blogSeq++;
     if (searchTimer) clearTimeout(searchTimer);
+    if (blogTimer) clearTimeout(blogTimer);
   });
 
   const matchingQiaomuSources = computed<QiaomuSource[]>(() => {
     const q = trimmedQuery().toLowerCase();
     if (!q || isPastedLink()) return [];
     return qiaomuSources()
-      .filter((s) => `${s.name} ${s.divider} ${s.category}`.toLowerCase().includes(q))
+      .filter((s) =>
+        `${s.name} ${s.divider} ${s.description ?? ""} ${s.category}`.toLowerCase().includes(q),
+      )
       .slice(0, 12);
   });
 
@@ -420,7 +814,9 @@ export function DiscoverView() {
     const list = qiaomuSources().filter((s) => (div === "全部" ? true : s.divider === div));
     return q
       ? list.filter((s) =>
-          `${s.name} ${s.originalName ?? ""} ${s.divider} ${s.category}`.toLowerCase().includes(q)
+          `${s.name} ${s.originalName ?? ""} ${s.divider} ${s.description ?? ""} ${s.category}`
+            .toLowerCase()
+            .includes(q),
         )
       : list;
   });
@@ -437,54 +833,6 @@ export function DiscoverView() {
     });
   });
 
-  function QiaomuSourceCard(p: { src: QiaomuSource }) {
-    const isSub = () => p.src.subscribed !== false;
-    const key = () => `qm:${p.src.id}`;
-    const isBusy = () => busyKey() === key();
-    return (
-      <View class="flex-1 min-w-0 flex-row items-center justify-between gap-2.5 rounded-xl border border-border bg-card px-3.5 py-2.5">
-        <View
-          onPress={() =>
-            previewTarget.set({
-              kind: "qiaomu",
-              sourceId: p.src.id,
-              title: p.src.name,
-              divider: p.src.divider,
-              siteUrl: p.src.siteUrl,
-            })
-          }
-          role="button"
-          style={{ cursor: "pointer" }}
-          class="flex-1 min-w-0 flex-row items-center gap-2 hover:opacity-80 active:opacity-65"
-        >
-          <Ico icon={dividerIcon(p.src.divider)} size={13} class={SIP_ACCENT.text} />
-          <View class="flex-1 min-w-0">
-            <Text class="line-clamp-1 text-[13.5px] font-medium text-foreground">
-              {p.src.name}
-            </Text>
-            <Text class="line-clamp-1 text-[11px] text-muted-foreground">
-              {p.src.divider}
-            </Text>
-          </View>
-        </View>
-        <SipButton
-          testID={`discover-qiaomu-sub-${p.src.id}`}
-          size="xs"
-          variant={isSub() ? "secondary" : "primary"}
-          label={isSub() ? "已订阅" : "订阅"}
-          loading={isBusy}
-          onPress={() => {
-            if (isBusy()) return;
-            busyKey.set(key());
-            void updateQiaomuSourceMeta(p.src.id, { subscribed: !isSub() }).finally(() => {
-              if (busyKey() === key()) busyKey.set(null);
-            });
-          }}
-        />
-      </View>
-    );
-  }
-
   function isMediaSubscribed(feedUrl: string): boolean {
     const k = normUrl(feedUrl);
     return mediaShows().some((s) => normUrl(s.feedUrl) === k);
@@ -500,10 +848,10 @@ export function DiscoverView() {
     kind: "media" | "rss" | "social",
     label: string,
     group?: string,
-    retried = false
+    retried = false,
   ) {
-    if (busyKey()) return;
-    busyKey.set(url);
+    if (isBusyKey(url)) return;
+    setBusyKey(url, true);
     try {
       await subscribeSmart(url, kind, group, false);
     } catch (e) {
@@ -519,7 +867,7 @@ export function DiscoverView() {
       }
       notify(`订阅「${label}」失败：${String(e)}`, "error");
     } finally {
-      busyKey.set(null);
+      setBusyKey(url, false);
     }
   }
 
@@ -529,11 +877,7 @@ export function DiscoverView() {
     const clean = normalizePastedUrl(raw) || raw;
     if (sipSettings().showSocial !== false && (isLikelySocialUrl(clean) || clean.startsWith("@"))) {
       const input = clean.startsWith("@") ? `x:${clean}` : clean;
-      previewTarget.set({
-        kind: "social",
-        input,
-        title: clean,
-      });
+      previewTarget.set({ kind: "social", input, title: clean });
     } else if (isLikelyMediaUrl(clean)) {
       previewTarget.set({
         kind: "media",
@@ -565,7 +909,7 @@ export function DiscoverView() {
           ? raw
           : `https://${raw}`;
       await subscribeSmart(normalized, isSocial ? "social" : undefined, undefined, true);
-      query.set("");
+      if (trimmedQuery() === raw) handleSearchInputChange("");
     } catch (e) {
       if (
         await tryPromptSocialLogin(e, {
@@ -588,9 +932,15 @@ export function DiscoverView() {
     if (!filePath || localBusy()) return;
     localBusy.set(true);
     try {
-      const {engine,model,language,installed}=recognition(unifiedSettings(),"local");
-      if(!installed){ notify("请先在「设置 → 语音识别模型」下载本机模型");return; }
-      const {taskId}=await sipApi.startLocalTranscribe({ filePath, engine, model, language });
+      const { engine, model, language, installed } = recognition(unifiedSettings(), "local");
+      if (!installed) {
+        notify("请先在「设置 → 语音与朗读」下载本机模型", "error", {
+          label: "去下载",
+          onPress: () => openSettingsPage("voice"),
+        });
+        return;
+      }
+      const { taskId } = await sipApi.startLocalTranscribe({ filePath, engine, model, language });
       localJob.set(taskId);
       localFilePath.set("");
       localFileOpen.set(false);
@@ -629,6 +979,137 @@ export function DiscoverView() {
     }
   }
 
+  function QiaomuSourceCard(p: { src: QiaomuSource }) {
+    const isSub = () => p.src.subscribed !== false;
+    const key = () => `qm:${p.src.id}`;
+    const isBusy = () => isBusyKey(key());
+    return (
+      <DiscoverSourceCard
+        title={p.src.name}
+        badge={p.src.divider}
+        summary={p.src.description?.trim() || undefined}
+        icon={dividerIcon(p.src.divider)}
+        monogramTone="accent"
+        subscribed={isSub}
+        busy={isBusy}
+        subTestID={`discover-qiaomu-sub-${p.src.id}`}
+        onPreview={() =>
+          previewTarget.set({
+            kind: "qiaomu",
+            sourceId: p.src.id,
+            title: p.src.name,
+            divider: p.src.divider,
+            siteUrl: p.src.siteUrl,
+            description: p.src.description,
+          })
+        }
+        onSubscribe={() => {
+          if (isBusy()) return;
+          setBusyKey(key(), true);
+          void updateQiaomuSourceMeta(p.src.id, { subscribed: !isSub() }).finally(() => {
+            setBusyKey(key(), false);
+          });
+        }}
+      />
+    );
+  }
+
+  function RssRowCard(props: { item: DiscoveryItem; tone?: "auto" | "wechat" }) {
+    const done = () => isRssSubscribed(props.item.url);
+    const busy = () => isBusyKey(props.item.url);
+    const cleaned = cleanTemplateDescription(props.item.description, props.item.subtitle);
+    const openPreview = () =>
+      previewTarget.set({
+        kind: "rss",
+        url: props.item.url,
+        title: props.item.name,
+        subtitle: props.item.subtitle,
+        description: props.item.description,
+      });
+
+    return (
+      <DiscoverSourceCard
+        title={props.item.name}
+        badge={cleaned.badge}
+        summary={cleaned.summary || undefined}
+        monogramTone={props.tone ?? "auto"}
+        subscribed={done}
+        busy={busy}
+        onPreview={openPreview}
+        onSubscribe={() =>
+          void handleQuickSubscribe(props.item.url, "rss", props.item.name, props.item.subtitle)
+        }
+        onOpenSubscribed={() => {
+          const feed = personalFeeds().find((f) => normUrl(f.url) === normUrl(props.item.url));
+          if (feed) {
+            void selectChannel({
+              mode: feed.feedKind === "social" ? "social" : "personal",
+              feedId: feed.id,
+              label: feed.title,
+            });
+          }
+        }}
+      />
+    );
+  }
+
+  function SocialPersonCard(props: { p: SocialSearchPerson }) {
+    const isBili = props.p.platform === "bilibili";
+    const done = () => isSocialOrMediaSubscribed(props.p);
+    const busy = () => isBusyKey(props.p.inputUrl);
+    const badge = () => platformBadgeMeta(props.p.platform);
+    const metaText = [props.p.handle, props.p.followers].filter(Boolean).join(" · ");
+
+    return (
+      <DiscoverSourceCard
+        title={props.p.name}
+        badge={badge().label}
+        badgePillClass={badge().pillClass}
+        badgeTextClass={badge().textClass}
+        meta={metaText || undefined}
+        summary={props.p.bio || undefined}
+        avatar={props.p.avatar}
+        avatarRounded="full"
+        monogramTone="accent"
+        subscribed={done}
+        busy={busy}
+        onPreview={() =>
+          isBili
+            ? previewTarget.set({
+                kind: "media",
+                input: props.p.inputUrl,
+                title: props.p.name,
+                subtitle: "B 站 UP 主",
+                intro: props.p.bio,
+                cover: props.p.avatar,
+                isVideo: true,
+              })
+            : previewTarget.set({
+                kind: "social",
+                input: props.p.inputUrl,
+                title: props.p.name,
+                platform: props.p.platform,
+                handle: props.p.handle,
+                avatar: props.p.avatar,
+                bio: props.p.bio,
+              })
+        }
+        onSubscribe={() =>
+          void handleQuickSubscribe(props.p.inputUrl, isBili ? "media" : "social", props.p.name)
+        }
+        onOpenSubscribed={() => {
+          if (isBili) {
+            const sub = mediaShows().find((s) => normUrl(s.feedUrl) === normUrl(props.p.inputUrl));
+            if (sub) void selectChannel({ mode: "media", showId: sub.id, label: sub.title });
+            return;
+          }
+          const feed = personalFeeds().find((f) => normUrl(f.url) === normUrl(props.p.inputUrl));
+          if (feed) void selectChannel({ mode: "social", feedId: feed.id, label: feed.title });
+        }}
+      />
+    );
+  }
+
   /** SubCast-Style Borderless Square Cover Tile: Artwork first, zero box clutter */
   function MediaCoverTile(props: {
     title: string;
@@ -640,7 +1121,7 @@ export function DiscoverView() {
     hasDeep?: boolean;
   }) {
     const done = () => isMediaSubscribed(props.feedUrl);
-    const busy = () => busyKey() === props.feedUrl;
+    const busy = () => isBusyKey(props.feedUrl);
     const openPreview = () =>
       previewTarget.set({
         kind: "media",
@@ -655,12 +1136,15 @@ export function DiscoverView() {
 
     return (
       <View class="flex-1 flex-col gap-2 min-w-0">
-        {/* Square Cover Frame with Discreet Corner Badge & Floating Action */}
-        <View class="relative w-full rounded-xl overflow-hidden border border-border bg-muted" style={{ height: 176 }}>
+        <View
+          class="relative w-full rounded-xl overflow-hidden border border-border bg-muted"
+          style={{ height: 176 }}
+        >
           <View
             onPress={openPreview}
             role="button"
-            class="w-full h-full items-center justify-center"
+            style={{ cursor: "pointer" }}
+            class="w-full h-full items-center justify-center active:opacity-85"
           >
             <If
               when={props.cover}
@@ -701,12 +1185,18 @@ export function DiscoverView() {
             when={done()}
             else={
               <View
-                onPress={() => void handleQuickSubscribe(props.feedUrl, "media", props.title)}
+                onPress={() => {
+                  if (busy()) return;
+                  void handleQuickSubscribe(props.feedUrl, "media", props.title);
+                }}
                 role="button"
-                class="absolute bottom-2 right-2 w-7 h-7 rounded-full items-center justify-center active:opacity-80"
-                style={{ backgroundColor: "rgba(24, 23, 21, 0.84)" }}
+                accessibilityState={{ disabled: busy() }}
+                style={{ backgroundColor: "rgba(24, 23, 21, 0.84)", cursor: busy() ? "not-allowed" : "pointer" }}
+                class="absolute bottom-2 right-2 w-7 h-7 rounded-full items-center justify-center hover:opacity-90 active:opacity-75"
               >
-                <Ico icon={Plus} size={14} class="text-white" />
+                <If when={busy()} else={<Ico icon={Plus} size={14} class="text-white" />}>
+                  <SipSpinner size={12} color="#FFFFFF" trackColor="rgba(255,255,255,0.28)" />
+                </If>
               </View>
             }
           >
@@ -717,15 +1207,19 @@ export function DiscoverView() {
               }}
               role="button"
               style={{ backgroundColor: "rgba(16, 130, 88, 0.92)", cursor: "pointer" }}
-              class="absolute bottom-2 right-2 w-7 h-7 rounded-full items-center justify-center active:opacity-80"
+              class="absolute bottom-2 right-2 w-7 h-7 rounded-full items-center justify-center hover:opacity-90 active:opacity-75"
             >
               <Ico icon={Check} size={13} class="text-white" />
             </View>
           </If>
         </View>
 
-        {/* Clean Metadata Below Cover */}
-        <View onPress={openPreview} role="button" class="flex-col gap-0.5 px-0.5">
+        <View
+          onPress={openPreview}
+          role="button"
+          style={{ cursor: "pointer" }}
+          class="flex-col gap-0.5 px-0.5 active:opacity-75"
+        >
           <Text class="line-clamp-1 text-[13.5px] font-semibold text-foreground">
             {busy() ? `${props.title}（订阅中…）` : props.title}
           </Text>
@@ -733,7 +1227,7 @@ export function DiscoverView() {
             <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">{props.subtitle}</Text>
           </If>
           <If when={props.intro}>
-            <Text class="line-clamp-2 text-[12px] leading-[17.5px] text-[#66635E] dark:text-muted-foreground pt-0.5">
+            <Text class="line-clamp-2 text-[12px] leading-[17.5px] text-muted-foreground pt-0.5">
               {props.intro}
             </Text>
           </If>
@@ -742,10 +1236,10 @@ export function DiscoverView() {
     );
   }
 
-  /** Clean Horizontal Row for Live Search Results */
+  /** Clean Horizontal Row for Live Media Search Results */
   function MediaSearchRow(props: { r: MediaSearchResult }) {
     const done = () => isMediaSubscribed(props.r.feedUrl);
-    const busy = () => busyKey() === props.r.feedUrl;
+    const busy = () => isBusyKey(props.r.feedUrl);
     const openPreview = () =>
       previewTarget.set({
         kind: "media",
@@ -760,14 +1254,19 @@ export function DiscoverView() {
 
     return (
       <View class="flex-row items-center justify-between gap-3.5 rounded-xl border border-border bg-card px-3.5 py-2.5 hover:bg-accent">
-        <View onPress={openPreview} role="button" class="flex-row items-center gap-3 flex-1 overflow-hidden">
+        <View
+          onPress={openPreview}
+          role="button"
+          style={{ cursor: "pointer" }}
+          class="flex-row items-center gap-3 flex-1 min-w-0 overflow-hidden active:opacity-75"
+        >
           <If
             when={props.r.cover}
             else={
-              <View class="w-12 h-12 rounded-lg bg-muted items-center justify-center border border-border">
+              <View class="w-11 h-11 rounded-lg bg-muted items-center justify-center border border-border">
                 <Ico
                   icon={props.r.isVideo ? Tv : Headphones}
-                  size={18}
+                  size={17}
                   class="text-muted-foreground"
                 />
               </View>
@@ -776,254 +1275,71 @@ export function DiscoverView() {
             {(img) => (
               <Image
                 src={img()}
-                class="rounded-lg border border-black/5 bg-muted"
-                style={{ width: 48, height: 48 }}
+                class="rounded-lg border border-border/60 bg-muted object-cover"
+                style={{ width: 44, height: 44, flexShrink: 0 }}
               />
             )}
           </If>
 
-          <View class="flex-1 flex-col gap-0.5 overflow-hidden">
-            <View class="flex-row items-center gap-1.5">
-              <Text class="line-clamp-1 text-[13.5px] font-semibold text-foreground">
+          <View class="flex-1 min-w-0 flex-col gap-0.5 overflow-hidden">
+            <View class="flex-row items-center gap-1.5 min-w-0">
+              <Text class="line-clamp-1 text-[13.5px] font-semibold text-foreground shrink">
                 {props.r.title}
               </Text>
-              <Text class="text-[11px] text-muted-foreground">
-                {props.r.isVideo ? "· 视频" : "· 播客"}
-              </Text>
+              <View class="rounded-md bg-muted px-1.5 py-0.5" style={{ flexShrink: 0 }}>
+                <Text class="text-[10px] text-muted-foreground">
+                  {props.r.source === "ted"
+                    ? "TED · 英中字幕"
+                    : props.r.source === "bilibili"
+                      ? "B 站"
+                      : props.r.isVideo
+                        ? "视频"
+                        : "播客"}
+                </Text>
+              </View>
             </View>
             <Text class="line-clamp-1 text-[12px] text-muted-foreground">
               {props.r.episodes
                 ? `${props.r.author || "播客"} · ${props.r.episodes} 期`
-                : props.r.author || (props.r.isVideo ? "YouTube 频道" : "播客")}
+                : props.r.author ||
+                  (props.r.source === "ted"
+                    ? "TED 演讲"
+                    : props.r.source === "bilibili"
+                      ? "B 站 UP 主"
+                      : props.r.isVideo
+                        ? "YouTube 频道"
+                        : "播客")}
             </Text>
           </View>
         </View>
 
-        <View class="flex-row items-center gap-1.5">
-          <View
-            onPress={openPreview}
-            role="button"
-            class="flex-row items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 hover:bg-accent active:opacity-75"
-          >
-            <Ico icon={Eye} size={11} class="text-muted-foreground" />
-            <Text class="text-[12px] text-[#4B4843] dark:text-[#C5C2BC]">预览</Text>
-          </View>
+        <View style={{ flexShrink: 0 }}>
           <If
             when={done()}
             else={
-              <View
+              <SipButton
+                size="xs"
+                variant="primary"
+                icon={Plus}
+                minWidth={60}
+                label="订阅"
+                loadingLabel="订阅中…"
+                loading={busy}
                 onPress={() => void handleQuickSubscribe(props.r.feedUrl, "media", props.r.title)}
-                role="button"
-                class="flex-row items-center gap-1 rounded-lg bg-primary hover:opacity-90 px-3 py-1.5 active:opacity-80"
-              >
-                <Ico icon={Plus} size={11} class="text-primary-foreground" />
-                <Text class="text-[12px] font-medium text-primary-foreground">
-                  {busy() ? "订阅中…" : "订阅"}
-                </Text>
-              </View>
+              />
             }
           >
-            <View
+            <SipButton
+              size="xs"
+              variant="success"
+              icon={Check}
+              minWidth={66}
+              label="已订阅"
               onPress={() => {
                 const sub = mediaShows().find((s) => normUrl(s.feedUrl) === normUrl(props.r.feedUrl));
                 if (sub) void selectChannel({ mode: "media", showId: sub.id, label: sub.title });
               }}
-              role="button"
-              style={{ cursor: "pointer" }}
-              class="flex-row items-center gap-1 rounded-lg bg-[#F0F7F2] dark:bg-emerald-950/40 hover:opacity-85 px-2.5 py-1.5"
-            >
-              <Ico icon={Check} size={11} class="text-emerald-700 dark:text-emerald-300" />
-              <Text class="text-[12px] font-medium text-emerald-700 dark:text-emerald-300">
-                已订阅
-              </Text>
-            </View>
-          </If>
-        </View>
-      </View>
-    );
-  }
-
-  /** Lightweight 2-Column RSS Publication Row */
-  function RssRowCard(props: { item: DiscoveryItem }) {
-    const done = () => isRssSubscribed(props.item.url);
-    const busy = () => busyKey() === props.item.url;
-    const openPreview = () =>
-      previewTarget.set({
-        kind: "rss",
-        url: props.item.url,
-        title: props.item.name,
-        subtitle: props.item.subtitle,
-        description: props.item.description,
-      });
-
-    return (
-      <View class="flex-1 min-w-0 flex-row items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-3 hover:bg-accent">
-        <View onPress={openPreview} role="button" class="flex-1 flex-col gap-0.5 overflow-hidden">
-          <View class="flex-row items-center gap-1.5">
-            <Text class="line-clamp-1 text-[13.5px] font-semibold text-foreground">
-              {props.item.name}
-            </Text>
-            <Text class="text-[11px] text-muted-foreground">{props.item.subtitle}</Text>
-          </View>
-          <Text class="line-clamp-1 text-[12px] text-muted-foreground">
-            {props.item.description}
-          </Text>
-        </View>
-
-        <View class="flex-row items-center gap-1.5">
-          <View
-            onPress={openPreview}
-            role="button"
-            class="rounded-lg border border-border px-2.5 py-1 hover:bg-accent active:opacity-75"
-          >
-            <Text class="text-[11.5px] text-muted-foreground">预览</Text>
-          </View>
-          <If
-            when={done()}
-            else={
-              <View
-                onPress={() =>
-                  void handleQuickSubscribe(
-                    props.item.url,
-                    "rss",
-                    props.item.name,
-                    props.item.subtitle
-                  )
-                }
-                role="button"
-                class="rounded-lg bg-primary hover:opacity-90 px-2.5 py-1 active:opacity-80"
-              >
-                <Text class="text-[11.5px] font-medium text-primary-foreground">
-                  {busy() ? "订阅中…" : "订阅"}
-                </Text>
-              </View>
-            }
-          >
-            <View
-              onPress={() => {
-                const feed = personalFeeds().find((f) => normUrl(f.url) === normUrl(props.item.url));
-                if (feed)
-                  void selectChannel({
-                    mode: feed.feedKind === "social" ? "social" : "personal",
-                    feedId: feed.id,
-                    label: feed.title,
-                  });
-              }}
-              role="button"
-              style={{ cursor: "pointer" }}
-              class="rounded-lg bg-[#F0F7F2] dark:bg-emerald-950/40 hover:opacity-85 px-2.5 py-1"
-            >
-              <Text class="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                已订阅
-              </Text>
-            </View>
-          </If>
-        </View>
-      </View>
-    );
-  }
-
-  /** Social Person Search & Curated Card (X / Weibo / Bluesky / Jike) */
-  function SocialPersonCard(props: { p: SocialSearchPerson }) {
-    const done = () => isRssSubscribed(props.p.inputUrl);
-    const busy = () => busyKey() === props.p.inputUrl;
-    const badge = () => platformBadgeMeta(props.p.platform);
-    const openPreview = () =>
-      previewTarget.set({
-        kind: "social",
-        input: props.p.inputUrl,
-        title: props.p.name,
-        platform: props.p.platform,
-        handle: props.p.handle,
-        avatar: props.p.avatar,
-        bio: props.p.bio,
-      });
-
-    return (
-      <View class="flex-1 min-w-0 flex-row items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-3 hover:bg-accent">
-        <View
-          onPress={openPreview}
-          role="button"
-          style={{ cursor: "pointer" }}
-          class="flex-1 min-w-0 flex-row items-center gap-2.5 overflow-hidden"
-        >
-          <If
-            when={props.p.avatar}
-            else={
-              <View class="w-9 h-9 rounded-full bg-muted items-center justify-center border border-border">
-                <Text class="text-[12.5px] font-semibold text-sip-accent">
-                  {props.p.name.slice(0, 1).toUpperCase()}
-                </Text>
-              </View>
-            }
-          >
-            {(av) => (
-              <Image
-                src={av()}
-                class="rounded-full bg-[#F5F1EA]"
-                style={{ width: 36, height: 36 }}
-              />
-            )}
-          </If>
-          <View class="flex-1 min-w-0 flex-col gap-0.5 overflow-hidden">
-            <View class="flex-row items-center gap-1.5">
-              <Text class="line-clamp-1 text-[13.5px] font-semibold text-foreground">
-                {props.p.name}
-              </Text>
-              <View class={`rounded px-1.5 py-0.5 ${badge().pillClass}`}>
-                <Text class={`text-[10px] font-medium ${badge().textClass}`}>
-                  {badge().label}
-                </Text>
-              </View>
-            </View>
-            <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
-              {[props.p.handle, props.p.followers].filter(Boolean).join(" · ")}
-            </Text>
-            <If when={props.p.bio !== ""}>
-              <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
-                {props.p.bio}
-              </Text>
-            </If>
-          </View>
-        </View>
-
-        <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
-          <View
-            onPress={openPreview}
-            role="button"
-            style={{ cursor: "pointer" }}
-            class="rounded-lg border border-border px-2.5 py-1 hover:bg-accent active:opacity-75"
-          >
-            <Text class="text-[11.5px] text-muted-foreground">预览</Text>
-          </View>
-          <If
-            when={done()}
-            else={
-              <View
-                onPress={() => void handleQuickSubscribe(props.p.inputUrl, "social", props.p.name)}
-                role="button"
-                style={{ cursor: "pointer" }}
-                class="rounded-lg bg-primary hover:opacity-90 px-2.5 py-1 active:opacity-80"
-              >
-                <Text class="text-[11.5px] font-medium text-primary-foreground">
-                  {busy() ? "订阅中…" : "订阅"}
-                </Text>
-              </View>
-            }
-          >
-            <View
-              onPress={() => {
-                const feed = personalFeeds().find((f) => normUrl(f.url) === normUrl(props.p.inputUrl));
-                if (feed) void selectChannel({ mode: "social", feedId: feed.id, label: feed.title });
-              }}
-              role="button"
-              style={{ cursor: "pointer" }}
-              class="rounded-lg bg-[#F0F7F2] dark:bg-emerald-950/40 px-2.5 py-1"
-            >
-              <Text class="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                已订阅
-              </Text>
-            </View>
+            />
           </If>
         </View>
       </View>
@@ -1037,10 +1353,11 @@ export function DiscoverView() {
         testID={`discover-tab-${props.id}`}
         onPress={() => activeTab.set(props.id)}
         role="button"
+        style={{ cursor: "pointer" }}
         class={
           active()
             ? "rounded-full border border-transparent bg-primary px-3.5 py-1.5 items-center justify-center"
-            : "rounded-full border border-transparent bg-muted hover:bg-accent px-3.5 py-1.5 items-center justify-center"
+            : "rounded-full border border-transparent bg-muted hover:bg-accent px-3.5 py-1.5 items-center justify-center active:opacity-75"
         }
       >
         <Text
@@ -1061,14 +1378,13 @@ export function DiscoverView() {
       when={previewTarget()}
       else={
         <View testID="discover-view" class="flex-1 bg-background overflow-hidden">
-          {/* Entire Page Scrolls Smoothly Together (SubCast Style — Zero Fixed Top Clutter) */}
           <Scroll class="flex-1" contentClass="px-10 pb-16 items-center">
             {/* Invisible macOS Titlebar Drag Strip */}
-            <View desktop={{ windowDrag: true }} class="w-full" style={{ height: 34 }} />
+            <View desktop={{ windowDrag: true }} class="w-full" style={{ height: 32 }} />
 
-            <View class="w-full flex-col gap-7" style={{ maxWidth: 960 }}>
-              {/* Clean Minimal Header + Search Bar (Zero Subtitle Bloat, Scrolls Naturally) */}
-              <View class="flex-col gap-3 pt-2">
+            <View class="w-full flex-col gap-6" style={{ maxWidth: 960 }}>
+              {/* Unified Minimal Header + Global Search + Tab Strip */}
+              <View class="flex-col gap-3.5 pb-4 border-b border-border">
                 <View class="flex-row items-center justify-between gap-2">
                   <View class="flex-row items-center gap-2.5">
                     <If when={!sidebarVisible()}>
@@ -1077,53 +1393,88 @@ export function DiscoverView() {
                         role="button"
                         accessibilityLabel="展开边栏"
                         tooltip={<SipTooltip label="展开边栏" />}
-                        style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
+                        style={{
+                          cursor: "pointer",
+                          height: SIP_LAYOUT.TOOLBAR_BTN_H,
+                          width: SIP_LAYOUT.TOOLBAR_BTN_H,
+                        }}
                         class="items-center justify-center rounded-md border border-border bg-card hover:bg-accent active:opacity-75"
                       >
                         <Ico icon={PanelLeftOpen} size={15} class="text-muted-foreground" />
                       </View>
                     </If>
                     <Text class="text-[24px] font-semibold tracking-tight text-foreground">探索发现</Text>
+                    <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() !== "overview"}>
+                      <View
+                        testID="discover-back-overview-btn"
+                        onPress={() => activeTab.set("overview")}
+                        role="button"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center gap-1 rounded-full bg-muted px-2.5 py-1 hover:bg-accent active:opacity-75"
+                      >
+                        <Ico icon={ArrowLeft} size={12} class="text-muted-foreground" />
+                        <Text class="text-[11.5px] text-muted-foreground">精选推荐</Text>
+                      </View>
+                    </If>
                   </View>
-                  <SipButton testID="discover-folder" label="添加本地文件夹" icon={Plus} variant="secondary" onPress={()=>showFolderDialog()} />
+                  <View class="flex-row items-center gap-2">
+                    <SipButton
+                      testID="discover-tab-manage"
+                      label={`已订阅 ${obsidianSources().length + personalFeeds().length + mediaShows().filter((s) => s.id !== "single").length} ›`}
+                      variant={activeTab() === "manage" ? "primary" : "ghost"}
+                      size="sm"
+                      onPress={() => activeTab.set(activeTab() === "manage" ? "overview" : "manage")}
+                    />
+                    <SipButton
+                      testID="discover-folder"
+                      label="添加本地文件夹"
+                      icon={Plus}
+                      variant="secondary"
+                      size="sm"
+                      onPress={() => showFolderDialog()}
+                    />
+                  </View>
                 </View>
 
-                <View class="flex-row items-center gap-2.5 rounded-xl border border-border bg-sidebar px-3.5 py-2">
+                <View class="flex-row items-center gap-2 rounded-xl border border-border bg-card px-2.5 py-1.5">
+                  <If when={!isPastedLink()}>
+                    <DiscoverScopeBar
+                      scope={searchScope}
+                      onSelectScope={handleSelectScope}
+                      socialConfig={socialConfig}
+                      youtubeSignedIn={() => Boolean(youtubeSignedIn())}
+                      bilibiliSignedIn={() => Boolean(bilibiliAuth()?.signedIn)}
+                      tedSignedIn={() => Boolean(tedAuth()?.signedIn)}
+                      showSocial={() => sipSettings().showSocial !== false}
+                      onOpenSettings={() => openSettingsPage("social")}
+                    />
+                  </If>
                   <Ico
                     icon={isPastedLink() ? Link2 : Search}
-                    size={15}
-                    class={
-                      isPastedLink()
-                        ? SIP_ACCENT.text
-                        : "text-muted-foreground"
-                    }
+                    size={14}
+                    class={isPastedLink() ? `${SIP_ACCENT.text} ml-1` : "text-muted-foreground"}
                   />
-                  <View class="flex-1">
+                  <View class="flex-1 min-w-0">
                     <Input
                       testID="discover-search-input"
                       value={query()}
-                      placeholder={
-                        sipSettings().showSocial !== false
-                          ? SHOW_XHS_UI_ENTRY
-                            ? "搜博主、贴主页或单篇链接（X / 知乎 / 小红书 / Reddit / GitHub / HN / 即刻）…"
-                            : "搜博主、贴主页或单篇链接（X / 知乎 / Reddit / GitHub / HN / 即刻）…"
-                          : "搜索节目、博客，或粘贴订阅链接"
-                      }
-                      onChange={(e) => query.set(e.value)}
+                      placeholder={scopePlaceholder(
+                        searchScope(),
+                        sipSettings().showSocial !== false,
+                      )}
+                      onChange={(e) => handleSearchInputChange(e.value)}
                       onSubmit={() => {
-                        if (isPastedLink()) {
-                          handleLinkPreview();
-                        } else {
-                          void runUnifiedSearch(query());
-                        }
+                        if (isPastedLink()) handleLinkPreview();
+                        else void runUnifiedSearch(query());
                       }}
-                      class="text-[13.5px] text-foreground"
+                      class="w-full text-[13.5px] text-foreground"
                     />
                   </View>
 
                   <If when={trimmedQuery() !== ""}>
                     <View
-                      onPress={() => query.set("")}
+                      testID="discover-search-clear"
+                      onPress={() => handleSearchInputChange("")}
                       role="button"
                       accessibilityLabel="清空搜索"
                       style={{ cursor: "pointer" }}
@@ -1134,243 +1485,407 @@ export function DiscoverView() {
                   </If>
 
                   <If when={trimmedQuery() !== "" && !isPastedLink()}>
-                    <View
+                    <SipButton
+                      size="xs"
+                      variant="primary"
+                      label="搜索"
+                      loadingLabel="搜索中…"
+                      loading={searching}
                       onPress={() => void runUnifiedSearch(query())}
-                      role="button"
-                      style={{ cursor: "pointer" }}
-                      class="rounded-lg bg-primary px-3 py-1 hover:opacity-90 active:opacity-80"
-                    >
-                      <Text class="text-[12px] font-medium text-primary-foreground">
-                        {searching() ? "搜索中…" : "搜索"}
-                      </Text>
-                    </View>
+                    />
                   </If>
 
                   <If when={isPastedLink()}>
                     <View class="flex-row items-center gap-1.5">
                       <If when={classifyClipboardUrl(trimmedQuery())?.kind === "single_post"}>
-                        <View
+                        <SipButton
                           testID="discover-link-clip-btn"
+                          size="xs"
+                          variant="accent"
+                          label="精读此条"
                           onPress={() => {
                             const url = trimmedQuery();
-                            query.set("");
+                            handleSearchInputChange("");
                             void openSingleUrlInReader(url);
                           }}
-                          role="button"
-                          style={{ cursor: "pointer" }}
-                          class="rounded-lg bg-[#E96F1A] px-3 py-1 hover:opacity-90 active:opacity-80"
-                        >
-                          <Text class="text-[12px] font-medium text-white">
-                            精读此条
-                          </Text>
-                        </View>
+                        />
                       </If>
-                      <View
+                      <SipButton
                         testID="discover-link-preview-btn"
+                        size="xs"
+                        variant="secondary"
+                        label="预览"
                         onPress={handleLinkPreview}
-                        role="button"
-                        class="rounded-lg border border-[#DCD9D2] dark:border-[#363430] bg-card px-3 py-1 hover:bg-accent active:opacity-80"
-                      >
-                        <Text class="text-[12px] font-medium text-foreground">
-                          预览
-                        </Text>
-                      </View>
-                      <View
+                      />
+                      <SipButton
                         testID="discover-link-subscribe-btn"
+                        size="xs"
+                        variant="primary"
+                        label="订阅"
+                        loadingLabel="订阅中…"
+                        loading={linkBusy}
                         onPress={() => void handleLinkDirectSubscribe()}
-                        role="button"
-                        class="rounded-lg bg-primary px-3 py-1 active:opacity-80"
-                      >
-                        <Text class="text-[12px] font-medium text-primary-foreground">
-                          {linkBusy() ? "订阅中…" : "订阅"}
-                        </Text>
-                      </View>
+                      />
                     </View>
                   </If>
                 </View>
 
-                {/* Simple Category Filter Pills (SubCast TopicChips style) */}
                 <If when={trimmedQuery() === "" || isPastedLink()}>
-                  <View class="flex-row flex-wrap items-center gap-2 pt-0.5">
-                    <TabChip id="overview" label="精选推荐" />
-                    <TabChip id="books" label="发现图书" />
-                    <TabChip id="media" label="视频与播客" />
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <TabChip id="overview" label={t("discover.tabFeatured")} />
+                    <TabChip id="books" label={t("discover.tabBooks")} />
+                    <TabChip id="media" label={t("discover.tabMedia")} />
                     <If when={sipSettings().showSocial !== false}>
-                      <TabChip id="social" label="社交动态" />
+                      <TabChip id="social" label={t("discover.tabSocial")} />
                     </If>
                     <TabChip
                       id="qiaomu"
-                      label={`乔木精选${qiaomuSources().length > 0 ? ` (${qiaomuSources().length})` : ""}`}
+                      label={`${t("nav.featured")}${qiaomuSources().length > 0 ? ` (${qiaomuSources().length})` : ""}`}
                     />
-                    <TabChip id="wechat" label="微信公众号" />
+                    <TabChip id="wechat" label={t("discover.tabWechat")} />
                     <TabChip
                       id="blogs"
-                      label={`独立博客${blogTotal() > 0 ? ` (${blogTotal()})` : ""}`}
+                      label={`${t("discover.tabBlogs")}${blogTotal() > 0 ? ` (${blogTotal()})` : ""}`}
                     />
-                    <TabChip
-                      id="manage"
-                      label={`已订阅 (${obsidianSources().length + personalFeeds().length + mediaShows().filter((s) => s.id !== "single").length})`}
-                    />
-                  </View>
-                </If>
-                <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() !== "overview"}>
-                  <View class="flex-row items-center justify-between gap-3 pt-1 border-t border-border">
-                    <View
-                      testID="discover-back-overview-btn"
-                      onPress={() => activeTab.set("overview")}
-                      role="button"
-                      style={{ cursor: "pointer" }}
-                      class="flex-row items-center gap-1.5 rounded-lg px-2 py-1 hover:bg-accent active:opacity-75"
-                    >
-                      <Ico icon={ArrowLeft} size={13} class="text-muted-foreground" />
-                      <Text class="text-[12px] font-medium text-foreground">返回精选推荐</Text>
-                    </View>
-                    <If when={activeTab() === "qiaomu" && qiaomuDivider() !== "全部"}>
-                      <View
-                        onPress={() =>
-                          void selectChannel({
-                            mode: "qiaomu",
-                            divider: qiaomuDivider(),
-                            label: qiaomuDivider(),
-                          })
-                        }
-                        role="button"
-                        style={{ cursor: "pointer" }}
-                        class="rounded-lg border border-border bg-card px-2.5 py-1 hover:bg-accent active:opacity-75"
-                      >
-                        <Text class="text-[11.5px] text-muted-foreground">
-                          {`进入「${qiaomuDivider()}」阅读流`}
-                        </Text>
-                      </View>
-                    </If>
                   </View>
                 </If>
               </View>
 
               {/* ── LIVE SEARCH RESULTS ────────────────────────────────────────── */}
               <If when={trimmedQuery() !== "" && !isPastedLink()}>
-                <View testID="discover-search-results" class="flex-col gap-6">
-                  <View class="flex-col gap-2.5">
-                    <View class="flex-row items-center justify-between">
-                      <Text class="text-[13px] font-semibold text-foreground">
-                        {searching()
-                          ? `正在搜索「${trimmedQuery()}」…`
-                          : `视频与播客（${mediaSearchResults().length}）`}
-                      </Text>
-                      <If when={mediaSearchWarning()}>
-                        <Text class="text-[11.5px] text-[#B91C1C] dark:text-[#F87171]">
-                          {mediaSearchWarning()}
-                        </Text>
-                      </If>
-                    </View>
-                    <If
-                      when={mediaSearchResults().length > 0}
-                      else={
-                        <If when={!searching()}>
-                          <Text class="text-[12.5px] text-muted-foreground py-2">
-                            未找到匹配的播客或 YouTube 频道，可以换个关键词，或直接粘贴小宇宙 / RSS 链接。
-                          </Text>
-                        </If>
+                <View testID="discover-search-results" class="flex-col gap-5">
+                  <If when={searchFailure()}>
+                    <DiscoverNoticeBar message={searchFailure} actionLabel="重试" actionTestID="discover-search-retry"
+                      onAction={() => void runUnifiedSearch(query())} />
+                  </If>
+                  <If when={searchScope() !== "all" && scopeSupportsContent(searchScope())}>
+                    <DiscoverSearchModeToggle
+                      mode={resultMode}
+                      onChangeMode={(m) => resultMode.set(m)}
+                      accountCount={() =>
+                        mediaSearchResults().length +
+                        socialSearchResults().length +
+                        rssSearchResults().length
                       }
-                    >
-                      <View class="flex-col gap-2">
-                        <Each of={mediaSearchResults()}>
-                          {(r) => <MediaSearchRow r={r()} />}
-                        </Each>
-                      </View>
-                    </If>
-                  </View>
-
-                  <If when={matchingQiaomuSources().length > 0}>
-                    <View class="flex-col gap-2.5">
-                      <Text class="text-[13px] font-semibold text-foreground">
-                        {`乔木精选栏目（${matchingQiaomuSources().length}）`}
-                      </Text>
-                      <View class="flex-col gap-2.5">
-                        <Each of={chunkRows(matchingQiaomuSources(), 2)}>
-                          {(row) => (
-                            <View class="flex-row gap-3">
-                              <Each of={row()}>
-                                {(src) => <QiaomuSourceCard src={src()} />}
-                              </Each>
-                              <If when={row().length < 2}>
-                                <View class="flex-1" />
-                              </If>
-                            </View>
-                          )}
-                        </Each>
-                      </View>
-                    </View>
+                      contentCount={() => contentSearchResults().length}
+                      platformLabel={() => platformBadgeMeta(searchScope()).label}
+                    />
                   </If>
 
-                  <If when={sipSettings().showSocial !== false && socialSearchResults().length > 0}>
-                    <View class="flex-col gap-2.5">
-                      <Text class="text-[13px] font-semibold text-foreground">
-                        {`社交创作者与圈子（${socialSearchResults().length}）`}
-                      </Text>
-                      <View class="flex-col gap-2.5">
-                        <Each of={chunkRows(socialSearchResults(), 2)}>
-                          {(row) => (
-                            <View class="flex-row gap-3">
-                              <Each of={row()}>
-                                {(p) => <SocialPersonCard p={p()} />}
-                              </Each>
-                              <If when={row().length < 2}>
-                                <View class="flex-1" />
+                  <If
+                    when={
+                      searchScope() !== "all" &&
+                      scopeSupportsContent(searchScope()) &&
+                      resultMode() === "content"
+                    }
+                    else={
+                      <View class="flex-col gap-6">
+                        <If
+                          when={
+                            searchScope() === "all" ||
+                            searchScope() === "youtube" ||
+                            searchScope() === "bilibili" ||
+                            searchScope() === "ted"
+                          }
+                        >
+                          <View class="flex-col gap-2.5">
+                            <View class="flex-row items-center justify-between">
+                              <Text class="text-[14px] font-semibold text-foreground">
+                                {searching()
+                                  ? `正在搜索「${trimmedQuery()}」…`
+                                  : searchScope() === "bilibili"
+                                    ? `B 站 UP 主（${mediaSearchResults().length}）`
+                                    : searchScope() === "youtube"
+                                      ? `YouTube 频道（${mediaSearchResults().length}）`
+                                      : searchScope() === "ted"
+                                        ? `TED 演讲（${mediaSearchResults().length}）`
+                                        : `视频与播客（${mediaSearchResults().length}）`}
+                              </Text>
+                              <If when={mediaSearchWarning()}>
+                                <Text class="text-[11.5px] text-rose-600 dark:text-rose-400">
+                                  {mediaSearchWarning()}
+                                </Text>
                               </If>
                             </View>
-                          )}
-                        </Each>
-                      </View>
-                    </View>
-                  </If>
+                            <If
+                              when={mediaSearchResults().length > 0}
+                              else={
+                                <If when={!searching() && !searchFailure() && !mediaSearchWarning()}>
+                                  <Text testID="discover-media-empty" class="text-[12.5px] text-muted-foreground py-2">
+                                    未找到匹配的播客或视频频道，可以换个关键词，或切换至「帖子 / 内容」检索单条视频。
+                                  </Text>
+                                </If>
+                              }
+                            >
+                              <View class="flex-col gap-2">
+                                <Each of={mediaSearchResults()}>
+                                  {(r) => <MediaSearchRow r={r()} />}
+                                </Each>
+                              </View>
+                            </If>
+                          </View>
+                        </If>
 
-                  <If when={rssSearchResults().length > 0}>
-                    <View class="flex-col gap-2.5">
-                      <Text class="text-[13px] font-semibold text-foreground">
-                        {`RSS 与独立博客（${rssSearchResults().length}）`}
-                      </Text>
-                      <View class="flex-col gap-2.5">
-                        <Each of={chunkRows(rssSearchResults(), 2)}>
-                          {(row) => (
-                            <View class="flex-row gap-3">
-                              <Each of={row()}>
-                                {(item) => <RssRowCard item={item()} />}
+                        <If when={searchScope() === "all" && matchingQiaomuSources().length > 0}>
+                          <View class="flex-col gap-2.5">
+                            <DiscoverSectionHeader title={`乔木精选栏目（${matchingQiaomuSources().length}）`} />
+                            <View class="flex-col gap-2.5">
+                              <Each of={chunkRows(matchingQiaomuSources(), 2)}>
+                                {(row) => (
+                                  <View class="flex-row gap-3">
+                                    <Each of={row()}>{(src) => <QiaomuSourceCard src={src()} />}</Each>
+                                    <If when={row().length < 2}>
+                                      <View class="flex-1" />
+                                    </If>
+                                  </View>
+                                )}
                               </Each>
-                              <If when={row().length < 2}>
-                                <View class="flex-1" />
-                              </If>
                             </View>
-                          )}
-                        </Each>
+                          </View>
+                        </If>
+
+                        <If
+                          when={
+                            sipSettings().showSocial !== false &&
+                            (socialSearchResults().length > 0 ||
+                              (searchScope() !== "all" &&
+                                searchScope() !== "youtube" &&
+                                searchScope() !== "bilibili" &&
+                                searchScope() !== "ted" &&
+                                searchScope() !== "wechat" &&
+                                searchScope() !== "blogs"))
+                          }
+                        >
+                          <View class="flex-col gap-2.5">
+                            <DiscoverSectionHeader
+                              title={
+                                searching()
+                                  ? searchScope() === "all"
+                                    ? `社交创作者与圈子（${socialSearchResults().length}）`
+                                    : `正在检索「${platformBadgeMeta(searchScope()).label}」…`
+                                  : searchScope() === "all"
+                                    ? `社交创作者与圈子（${socialSearchResults().length}）`
+                                    : `${platformBadgeMeta(searchScope()).label} 账号与社区（${socialSearchResults().length}）`
+                              }
+                            />
+                            <If
+                              when={socialSearchResults().length > 0}
+                              else={
+                                <If when={!searching() && !searchFailure()}>
+                                  <View class="rounded-xl border border-border bg-card px-5 py-6 items-center">
+                                    <Text class="text-[12.5px] text-muted-foreground">
+                                      {`未在「${platformBadgeMeta(searchScope()).label}」找到匹配账号，可尝试换个关键词或直接粘贴主页链接`}
+                                    </Text>
+                                  </View>
+                                </If>
+                              }
+                            >
+                              <View class="flex-col gap-2.5">
+                                <Each of={chunkRows(socialSearchResults(), 2)}>
+                                  {(row) => (
+                                    <View class="flex-row gap-3">
+                                      <Each of={row()}>{(p) => <SocialPersonCard p={p()} />}</Each>
+                                      <If when={row().length < 2}>
+                                        <View class="flex-1" />
+                                      </If>
+                                    </View>
+                                  )}
+                                </Each>
+                              </View>
+                            </If>
+                          </View>
+                        </If>
+
+                        <If
+                          when={
+                            rssSearchResults().length > 0 ||
+                            searchScope() === "wechat" ||
+                            searchScope() === "blogs"
+                          }
+                        >
+                          <View class="flex-col gap-2.5">
+                            <DiscoverSectionHeader
+                              title={
+                                searching() && !rssSearchResults().length
+                                  ? `正在搜索「${trimmedQuery()}」…`
+                                  : searchScope() === "wechat"
+                                  ? `微信公众号（${rssSearchResults().length}）`
+                                  : searchScope() === "blogs"
+                                    ? `中文独立博客（${rssSearchResults().length}）`
+                                    : `RSS 与独立博客（${rssSearchResults().length}）`
+                              }
+                            />
+                            <If
+                              when={rssSearchResults().length > 0}
+                              else={
+                                <If when={!searching() && !searchFailure()}>
+                                  <View class="rounded-xl border border-border bg-card px-5 py-6 items-center">
+                                    <Text class="text-[12.5px] text-muted-foreground">
+                                      未找到匹配的订阅源，试试更短的关键词或直接粘贴链接
+                                    </Text>
+                                  </View>
+                                </If>
+                              }
+                            >
+                              <View class="flex-col gap-2.5">
+                                <Each of={chunkRows(rssSearchResults(), 2)}>
+                                  {(row) => (
+                                    <View class="flex-row gap-3">
+                                      <Each of={row()}>
+                                        {(item) => (
+                                          <RssRowCard
+                                            item={item()}
+                                            tone={searchScope() === "wechat" ? "wechat" : "auto"}
+                                          />
+                                        )}
+                                      </Each>
+                                      <If when={row().length < 2}>
+                                        <View class="flex-1" />
+                                      </If>
+                                    </View>
+                                  )}
+                                </Each>
+                              </View>
+                            </If>
+                          </View>
+                        </If>
                       </View>
-                    </View>
+                    }
+                  >
+                    <DiscoverContentResults
+                      items={contentSearchResults}
+                      loading={contentSearchLoading}
+                      notice={contentSearchNotice}
+                      failed={() => Boolean(searchFailure())}
+                      query={trimmedQuery}
+                      onOpenContent={handleOpenContentItem}
+                      onSubscribeAuthor={handleSubscribeContentAuthor}
+                    />
                   </If>
                 </View>
               </If>
 
-              {/* ── TAB: 发现图书 (Hacker Books / Gutenberg / 乔木书库) ────────── */}
+              {/* ── TAB: 发现图书 ──────────────────────────────────────────────── */}
               <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "books"}>
                 <DiscoverBooksPanel />
               </If>
 
-              {/* ── TAB 1: 精选推荐 (Clean SubCast Simplicity + Qiaomu Columns) ─── */}
+              {/* ── TAB 1: 精选推荐 ────────────────────────────────────────────── */}
               <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "overview"}>
                 <View class="flex-col gap-8">
-                  {/* 乔木精选推荐栏目 (4 Equal flex-1 Columns — Zero Clipping!) */}
-                  <View class="flex-col gap-3">
-                    <View class="flex-row items-center justify-between">
-                      <Text class="text-[15px] font-semibold text-foreground">
-                        乔木精选推荐栏目
-                      </Text>
-                      <View
-                        onPress={() => activeTab.set("qiaomu")}
-                        role="button"
-                        class="px-2 py-0.5 rounded hover:bg-accent"
-                      >
-                        <Text class="text-[12px] text-muted-foreground">查看全部</Text>
+                  {/* 单行一键导入关注提示条 */}
+                  <If when={sipSettings().showSocial !== false}>
+                    <ConnectedPlatformsStrip
+                      socialConfig={socialConfig}
+                      youtubeSignedIn={() => Boolean(youtubeSignedIn())}
+                      bilibiliSignedIn={() => Boolean(bilibiliAuth()?.signedIn)}
+                      tedSignedIn={() => Boolean(tedAuth()?.signedIn)}
+                      onImportFollows={(plat) => {
+                        if (plat === "jike") jikeFollowsOpen.set(true);
+                        else if (plat === "weibo") weiboFollowsOpen.set(true);
+                        else if (plat === "zhihu") zhihuFollowsOpen.set(true);
+                        else if (plat === "ted") {
+                          videoHubPreferredPlatform.set("ted");
+                          activeTab.set("media");
+                          videoHubImportTrigger.set({
+                            platform: "ted",
+                            seq: ++videoHubImportSeq,
+                          });
+                        }
+                      }}
+                      onOpenSettings={() => openSettingsPage("social")}
+                    />
+                  </If>
+
+                  {/* TED 最新演讲推荐（免登录公开直连） */}
+                  <If when={tedOverviewTalks().length > 0}>
+                    <View testID="discover-ted-overview-section" class="flex-col gap-3">
+                      <DiscoverSectionHeader
+                        title="TED 最新演讲"
+                        subtitle="直取官方字幕，点击预览或加入视听库"
+                        actionLabel="浏览全部 →"
+                        onAction={() => {
+                          videoHubPreferredPlatform.set("ted");
+                          activeTab.set("media");
+                        }}
+                      />
+                      <View class="flex-col gap-2.5">
+                        <Each of={chunkRows(tedOverviewTalks(), 2)}>
+                          {(row) => (
+                            <View class="flex-row gap-3">
+                              <Each of={row()}>
+                                {(talk) => (
+                                  <View
+                                    testID={`discover-ted-card-${talk().slug}`}
+                                    role="button"
+                                    style={{ cursor: "pointer" }}
+                                    onPress={() =>
+                                      previewTarget.set({
+                                        kind: "media",
+                                        input: talk().feedUrl,
+                                        title: talk().title,
+                                        isVideo: true,
+                                      })
+                                    }
+                                    class="flex-1 min-w-0 rounded-xl border border-border bg-card p-3 flex-row items-center gap-3 hover:bg-accent active:opacity-80"
+                                  >
+                                    <If
+                                      when={Boolean(talk().cover)}
+                                      else={
+                                        <View
+                                          class="rounded-lg bg-muted items-center justify-center shrink-0"
+                                          style={{ width: 92, height: 54 }}
+                                        >
+                                          <Ico icon={Tv} size={18} class="text-muted-foreground" />
+                                        </View>
+                                      }
+                                    >
+                                      <Image
+                                        src={talk().cover!}
+                                        style={{ width: 92, height: 54 }}
+                                        class="rounded-lg bg-muted object-cover shrink-0"
+                                      />
+                                    </If>
+                                    <View class="flex-1 min-w-0 flex-col gap-1">
+                                      <Text class="line-clamp-2 text-[13px] font-semibold leading-[18px] text-foreground">
+                                        {talk().title}
+                                      </Text>
+                                      <View class="flex-row items-center gap-1.5">
+                                        <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
+                                          {talk().author}
+                                        </Text>
+                                        <If when={Boolean(talk().duration)}>
+                                          <Text class="text-[11px] text-muted-foreground">
+                                            {`· ${formatDuration(talk().duration!)}`}
+                                          </Text>
+                                        </If>
+                                        <If when={talk().hasSubtitles === true}>
+                                          <Text class="text-[10.5px] font-medium text-[#C82317] dark:text-[#FF7B72]">
+                                            官方字幕
+                                          </Text>
+                                        </If>
+                                      </View>
+                                    </View>
+                                  </View>
+                                )}
+                              </Each>
+                              <If when={row().length < 2}>
+                                <View class="flex-1" />
+                              </If>
+                            </View>
+                          )}
+                        </Each>
                       </View>
                     </View>
+                  </If>
+
+                  {/* 乔木精选 · 栏目 (4 Equal Editorial Shelves) */}
+                  <View class="flex-col gap-3">
+                    <DiscoverSectionHeader
+                      title="乔木精选 · 栏目"
+                      actionLabel="查看全部 →"
+                      onAction={() => activeTab.set("qiaomu")}
+                    />
 
                     <View class="flex-row gap-3">
                       <Each
@@ -1386,7 +1901,7 @@ export function DiscoverView() {
                             qiaomuSources().filter((s) => s.divider === col().div).length;
                           const subCount = () =>
                             qiaomuSources().filter(
-                              (s) => s.divider === col().div && s.subscribed !== false
+                              (s) => s.divider === col().div && s.subscribed !== false,
                             ).length;
                           return (
                             <View
@@ -1398,26 +1913,26 @@ export function DiscoverView() {
                               }}
                               role="button"
                               style={{ cursor: "pointer" }}
-                              class="flex-1 min-w-0 rounded-xl border border-border bg-card p-3.5 flex-col gap-1.5 hover:bg-accent active:opacity-80"
+                              class="flex-1 min-w-0 rounded-xl border border-border bg-card p-3.5 flex-col gap-2.5 hover:bg-accent active:opacity-80"
                             >
                               <View class="flex-row items-center justify-between gap-2">
-                                <Ico
-                                  icon={dividerIcon(col().div)}
-                                  size={15}
-                                  class={SIP_ACCENT.text}
-                                />
+                                <View
+                                  class="items-center justify-center rounded-lg bg-sip-dot/10"
+                                  style={{ width: 28, height: 28 }}
+                                >
+                                  <Ico icon={dividerIcon(col().div)} size={14} class={SIP_ACCENT.text} />
+                                </View>
                                 <Text class="text-[11px] text-muted-foreground">
-                                  {totalCount() > 0 ? `已订 ${subCount()}/${totalCount()}` : "浏览目录"}
+                                  {totalCount() > 0 ? `已订 ${subCount()}/${totalCount()}` : "目录"}
                                 </Text>
                               </View>
-                              <Text class="line-clamp-1 text-[14px] font-semibold text-foreground">
-                                {col().div}
-                              </Text>
-                              <View class="flex-row items-center justify-between gap-2">
-                                <Text class="line-clamp-1 text-[12px] text-muted-foreground flex-1">
+                              <View class="flex-col gap-0.5">
+                                <Text class="line-clamp-1 text-[14px] font-semibold text-foreground">
+                                  {col().div}
+                                </Text>
+                                <Text class="line-clamp-1 text-[12px] text-muted-foreground">
                                   {col().desc}
                                 </Text>
-                                <Text class="text-[11px] font-medium text-sip-accent">浏览 →</Text>
                               </View>
                             </View>
                           );
@@ -1426,22 +1941,63 @@ export function DiscoverView() {
                     </View>
                   </View>
 
-                  {/* 视频与播客精选 (4 Equal flex-1 Columns per Row — Zero Clipping!) */}
+                  {/* 主题订阅包（Starter Packs） */}
+                  <If when={sipSettings().showSocial !== false && starterPacks().length > 0}>
+                    <DiscoverStarterPacks
+                      packs={starterPacks}
+                      socialConfig={socialConfig}
+                      isItemSubscribed={isSocialOrMediaSubscribed}
+                      onSubscribeOne={(it) =>
+                        handleQuickSubscribe(
+                          it.inputUrl,
+                          starterItemKind(it.platform),
+                          it.name,
+                        )
+                      }
+                      onSubscribePack={handleSubscribeStarterPack}
+                      onOpenSettings={() => openSettingsPage("social")}
+                      onPreviewItem={(it) => {
+                        const k = starterItemKind(it.platform);
+                        if (k === "media") {
+                          previewTarget.set({
+                            kind: "media",
+                            input: it.inputUrl,
+                            title: it.name,
+                            subtitle: platformBadgeMeta(it.platform).label,
+                            intro: it.bio,
+                            cover: it.avatar,
+                            isVideo: it.platform === "bilibili" || it.platform === "youtube",
+                          });
+                        } else if (k === "rss") {
+                          previewTarget.set({
+                            kind: "rss",
+                            url: it.inputUrl,
+                            title: it.name,
+                            subtitle: "独立博客",
+                            description: it.bio,
+                          });
+                        } else {
+                          previewTarget.set({
+                            kind: "social",
+                            input: it.inputUrl,
+                            title: it.name,
+                            platform: it.platform,
+                            handle: it.handle,
+                            avatar: it.avatar,
+                            bio: it.bio,
+                          });
+                        }
+                      }}
+                    />
+                  </If>
+
+                  {/* 视频与播客精选 (4-Column Artwork Grid) */}
                   <View class="flex-col gap-3.5">
-                    <View class="flex-row items-center justify-between">
-                      <Text class="text-[15px] font-semibold text-foreground">
-                        视频与播客精选
-                      </Text>
-                      <View
-                        onPress={() => activeTab.set("media")}
-                        role="button"
-                        class="px-2 py-0.5 rounded hover:bg-accent"
-                      >
-                        <Text class="text-[12px] text-muted-foreground">
-                          {`全部 ${mediaPicks().length} 档`}
-                        </Text>
-                      </View>
-                    </View>
+                    <DiscoverSectionHeader
+                      title="视频与播客精选"
+                      actionLabel={`全部 ${mediaPicks().length} 档 →`}
+                      onAction={() => activeTab.set("media")}
+                    />
 
                     <View class="flex-col gap-5">
                       <Each of={chunkRows(mediaPicks().slice(0, 8), 4)}>
@@ -1474,39 +2030,24 @@ export function DiscoverView() {
                   {/* X 高被引创作者（Readwise 热藏榜） */}
                   <If when={sipSettings().showSocial !== false && readwiseOverview().length > 0}>
                     <View class="flex-col gap-3">
-                      <View class="flex-row items-center justify-between gap-2">
-                        <View class="flex-1 min-w-0">
-                          <Text class="text-[15px] font-semibold text-foreground">
-                            X 高被引创作者（Readwise 热藏榜）
-                          </Text>
-                          <Text class="text-[12px] text-muted-foreground">
-                            来自 Readwise 全球读者高频收藏与引用的 X 长推 / 单推榜单，支持点击预览与一键订阅
-                          </Text>
-                        </View>
-                        <View
-                          testID="discover-open-readwise-btn"
-                          onPress={() => {
-                            socialPlatform.set("readwise_x");
-                            activeTab.set("social");
-                            void loadReadwiseLeaderboard(readwiseMode(), socialBrowseQuery(), readwiseLimit());
-                          }}
-                          role="button"
-                          style={{ cursor: "pointer", flexShrink: 0 }}
-                          class="px-2 py-0.5 rounded hover:bg-accent"
-                        >
-                          <Text class="text-[12px] text-sip-accent font-medium">
-                            {`浏览完整榜单${readwiseCatalogTotal() > 0 ? ` (${readwiseCatalogTotal()})` : ""} →`}
-                          </Text>
-                        </View>
-                      </View>
+                      <DiscoverSectionHeader
+                        title="X 高被引创作者（Readwise 热藏榜）"
+                        subtitle="来自 Readwise 全球读者高频收藏与引用的 X 长推 / 单推榜单"
+                        actionTestID="discover-open-readwise-btn"
+                        actionAccent
+                        actionLabel={`浏览完整榜单${readwiseCatalogTotal() > 0 ? ` (${readwiseCatalogTotal()})` : ""} →`}
+                        onAction={() => {
+                          socialPlatform.set("readwise_x");
+                          activeTab.set("social");
+                          void loadReadwiseLeaderboard(readwiseMode(), socialBrowseQuery(), readwiseLimit());
+                        }}
+                      />
 
                       <View class="flex-col gap-2.5">
                         <Each of={chunkRows(readwiseOverview(), 2)}>
                           {(row) => (
                             <View class="flex-row gap-3">
-                              <Each of={row()}>
-                                {(p) => <SocialPersonCard p={p()} />}
-                              </Each>
+                              <Each of={row()}>{(p) => <SocialPersonCard p={p()} />}</Each>
                               <If when={row().length < 2}>
                                 <View class="flex-1" />
                               </If>
@@ -1517,30 +2058,19 @@ export function DiscoverView() {
                     </View>
                   </If>
 
-                  {/* 中文精选 RSS 博客 */}
+                  {/* 中文精选博客 */}
                   <View class="flex-col gap-3">
-                    <View class="flex-row items-center justify-between">
-                      <Text class="text-[15px] font-semibold text-foreground">
-                        中文精选博客
-                      </Text>
-                      <View
-                        onPress={() => activeTab.set("blogs")}
-                        role="button"
-                        class="px-2 py-0.5 rounded hover:bg-accent"
-                      >
-                        <Text class="text-[12px] text-muted-foreground">
-                          {`全部 ${blogTotal() || 1342} 博客`}
-                        </Text>
-                      </View>
-                    </View>
+                    <DiscoverSectionHeader
+                      title="中文精选博客"
+                      actionLabel={`全部 ${blogTotal() || 894} 博客 →`}
+                      onAction={() => activeTab.set("blogs")}
+                    />
 
                     <View class="flex-col gap-2.5">
                       <Each of={chunkRows(featuredRss().slice(0, 6), 2)}>
                         {(row) => (
                           <View class="flex-row gap-3">
-                            <Each of={row()}>
-                              {(item) => <RssRowCard item={item()} />}
-                            </Each>
+                            <Each of={row()}>{(item) => <RssRowCard item={item()} />}</Each>
                             <If when={row().length < 2}>
                               <View class="flex-1" />
                             </If>
@@ -1550,95 +2080,118 @@ export function DiscoverView() {
                     </View>
                   </View>
 
-                  <If when={activeTasks().find(t=>t.id===localJob()&&!t.done)}>{task=><TranscriptionProgress task={task}/>}</If>
+                  {/* Quiet Footer Utilities (Local Media / OPML) */}
+                  <If when={activeTasks().find((t) => t.id === localJob() && !t.done)}>
+                    {(task) => <TranscriptionProgress task={task} />}
+                  </If>
                   <View class="pt-4 border-t border-border flex-col gap-3">
-                    <View class="flex-row flex-wrap items-center gap-5">
-                      <View
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <SipButton
+                        size="xs"
+                        variant={localFileOpen() ? "secondary" : "ghost"}
+                        icon={FileAudio}
+                        label="导入本地音视频"
                         onPress={() => {
                           localFileOpen.update((v) => !v);
                           opmlOpen.set(false);
                         }}
-                        role="button"
-                        class="flex-row items-center gap-1.5 py-1 hover:opacity-75"
-                      >
-                        <Ico icon={FileAudio} size={13} class="text-muted-foreground" />
-                        <Text class="text-[12px] text-muted-foreground">
-                          导入本地音视频
-                        </Text>
-                      </View>
-                      <View
+                      />
+                      <SipButton
+                        size="xs"
+                        variant={opmlOpen() ? "secondary" : "ghost"}
+                        icon={Upload}
+                        label="批量导入或导出 OPML"
                         onPress={() => {
                           opmlOpen.update((v) => !v);
                           localFileOpen.set(false);
                         }}
-                        role="button"
-                        class="flex-row items-center gap-1.5 py-1 hover:opacity-75"
-                      >
-                        <Ico icon={Upload} size={13} class="text-muted-foreground" />
-                        <Text class="text-[12px] text-muted-foreground">
-                          批量导入或导出订阅
-                        </Text>
-                      </View>
+                      />
                     </View>
 
                     <If when={localFileOpen()}>
                       <View class="rounded-xl border border-border bg-sidebar p-3 flex-row items-center gap-2">
+                        <SipButton
+                          size="sm"
+                          variant="primary"
+                          icon={FolderOpen}
+                          label="选择文件…"
+                          onPress={() => void importLocalMediaViaPicker("managed")}
+                        />
                         <View class="flex-1 rounded-lg border border-border bg-card px-3 py-1.5">
                           <Input
                             value={localFilePath()}
-                            placeholder="粘贴音视频文件路径（可从 Finder 复制路径）"
+                            placeholder="或粘贴本地音视频文件路径…"
                             onChange={(e) => localFilePath.set(e.value)}
                             onSubmit={() => void handleStartLocalFile()}
-                            class="text-[12.5px] text-foreground"
+                            class="w-full text-[12.5px] text-foreground"
                           />
                         </View>
-                        <View
+                        <SipButton
+                          size="sm"
+                          variant="secondary"
+                          label="导入并生成字幕"
+                          loadingLabel="启动中…"
+                          loading={localBusy}
+                          disabled={() => !localFilePath().trim()}
                           onPress={() => void handleStartLocalFile()}
-                          role="button"
-                          class="rounded-lg bg-primary px-3.5 py-1.5 active:opacity-80"
-                        >
-                          <Text class="text-[12px] font-medium text-primary-foreground">
-                            {localBusy() ? "启动中…" : "导入并生成字幕"}
-                          </Text>
-                        </View>
+                        />
                       </View>
                     </If>
 
                     <If when={opmlOpen()}>
                       <View class="rounded-xl border border-border bg-sidebar p-3 flex-col gap-2">
-                        <View class="flex-row items-center justify-between">
-                          <Text class="text-[12px] text-[#66635E] dark:text-muted-foreground">
-                            支持粘贴标准订阅备份文件（OPML XML）批量导入，或一键导出当前个人订阅
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class="text-[12px] text-muted-foreground">
+                            选择 OPML 文件或粘贴备份 XML 批量导入
                           </Text>
-                          <View
-                            onPress={() => void handleExportOpml()}
-                            role="button"
-                            class="flex-row items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 active:opacity-75"
-                          >
-                            <Ico icon={Download} size={11} class="text-muted-foreground" />
-                            <Text class="text-[11.5px] text-muted-foreground">
-                              复制备份
-                            </Text>
+                          <View class="flex-row items-center gap-1.5">
+                            <SipButton
+                              size="xs"
+                              variant="primary"
+                              icon={FolderOpen}
+                              label="选择 OPML 文件…"
+                              loading={opmlBusy}
+                              onPress={async () => {
+                                const picked = await Picker.pickFiles({
+                                  multiple: false,
+                                  maxSize: 10 * 1024 * 1024,
+                                  filters: [{ name: "OPML 订阅文件", extensions: ["opml", "xml"] }],
+                                }).catch(() => []);
+                                const first = picked[0];
+                                if (!first || first.status !== "read" || !first.file) return;
+                                opmlText.set(await first.file.text());
+                                await handleImportOpml();
+                              }}
+                            />
+                            <SipButton
+                              size="xs"
+                              variant="secondary"
+                              icon={Download}
+                              label="复制备份"
+                              onPress={() => void handleExportOpml()}
+                            />
                           </View>
                         </View>
-                        <View class="flex-row items-center gap-2">
+                        <View class="flex-row items-end gap-2">
                           <View class="flex-1 rounded-lg border border-border bg-card px-3 py-1.5">
                             <Input
                               value={opmlText()}
-                              placeholder="粘贴订阅备份内容…"
+                              multiline
+                              style={{ minHeight: 56 }}
+                              placeholder="或粘贴 OPML 订阅备份内容…"
                               onChange={(e) => opmlText.set(e.value)}
-                              class="text-[12px] text-foreground"
+                              class="w-full text-[12px] text-foreground"
                             />
                           </View>
-                          <View
+                          <SipButton
+                            size="sm"
+                            variant="secondary"
+                            label="确认导入"
+                            loadingLabel="导入中…"
+                            loading={opmlBusy}
+                            disabled={() => !opmlText().trim()}
                             onPress={() => void handleImportOpml()}
-                            role="button"
-                            class="rounded-lg bg-primary px-3.5 py-1.5 active:opacity-80"
-                          >
-                            <Text class="text-[12px] font-medium text-primary-foreground">
-                              {opmlBusy() ? "导入中…" : "确认导入"}
-                            </Text>
-                          </View>
+                          />
                         </View>
                       </View>
                     </If>
@@ -1646,10 +2199,12 @@ export function DiscoverView() {
                 </View>
               </If>
 
-              {/* ── TAB 2: 视频与播客 (YouTube/B站 Hub + SubCast 4-Column Cover Grid) ─ */}
+              {/* ── TAB 2: 视频与播客 ──────────────────────────────────────────── */}
               <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "media"}>
                 <View testID="discover-media-tab" class="flex-col gap-5">
                   <VideoPlatformHub
+                    preferredPlatform={videoHubPreferredPlatform}
+                    importTrigger={videoHubImportTrigger}
                     onPreviewChannel={(url, title) =>
                       previewTarget.set({
                         kind: "media",
@@ -1659,64 +2214,73 @@ export function DiscoverView() {
                       })
                     }
                   />
-                  <View class="flex-row flex-wrap items-center gap-2">
-                    <Each of={[...MEDIA_TOPICS]}>
-                      {(topic) => {
-                        const on = () => mediaTopic() === topic();
-                        return (
-                          <View
-                            onPress={() => mediaTopic.set(topic())}
-                            role="button"
-                            class={
-                              on()
-                                ? "rounded-full border border-transparent bg-primary px-3 py-1 items-center justify-center"
-                                : "rounded-full border border-border bg-card px-3 py-1 hover:bg-accent items-center justify-center"
-                            }
-                          >
-                            <Text
-                              class={
-                                on()
-                                  ? "text-[12px] font-medium text-primary-foreground"
-                                  : "text-[12px] text-muted-foreground"
-                              }
-                            >
-                              {topic()}
-                            </Text>
-                          </View>
-                        );
-                      }}
-                    </Each>
-                  </View>
-                  <View class="flex-col gap-5">
-                    <Each of={chunkRows(filteredMediaPicks(), 4)}>
-                      {(row) => (
-                        <View class="flex-row gap-4">
-                          <Each of={row()}>
-                            {(p) => (
-                              <MediaCoverTile
-                                title={p().name}
-                                subtitle={p().subtitle}
-                                intro={p().description}
-                                cover={p().cover}
-                                feedUrl={p().url}
-                                isVideo={p().isVideo}
-                                hasDeep={p().hasDeep}
-                              />
-                            )}
-                          </Each>
-                          <If when={row().length < 4}>
-                            <Each of={Array.from({ length: 4 - row().length }, (_, i) => i)}>
-                              {() => <View class="flex-1" />}
+                  <View class="flex-col gap-3.5">
+                    <View class="flex-row flex-wrap items-center justify-between gap-2">
+                      <View class="flex-row flex-wrap items-center gap-1.5">
+                        <Each of={[...MEDIA_TOPICS]}>
+                          {(topic) => {
+                            const on = () => mediaTopic() === topic();
+                            return (
+                              <View
+                                onPress={() => mediaTopic.set(topic())}
+                                role="button"
+                                style={{ cursor: "pointer" }}
+                                class={
+                                  on()
+                                    ? "rounded-full border border-transparent bg-primary px-3 py-1 items-center justify-center"
+                                    : "rounded-full border border-border bg-card px-3 py-1 hover:bg-accent items-center justify-center active:opacity-75"
+                                }
+                              >
+                                <Text
+                                  class={
+                                    on()
+                                      ? "text-[12px] font-medium text-primary-foreground"
+                                      : "text-[12px] text-muted-foreground"
+                                  }
+                                >
+                                  {topic()}
+                                </Text>
+                              </View>
+                            );
+                          }}
+                        </Each>
+                      </View>
+                      <Text class="text-[11.5px] text-muted-foreground">
+                        {`${filteredMediaPicks().length} 档精选节目`}
+                      </Text>
+                    </View>
+
+                    <View class="flex-col gap-5">
+                      <Each of={chunkRows(filteredMediaPicks(), 4)}>
+                        {(row) => (
+                          <View class="flex-row gap-4">
+                            <Each of={row()}>
+                              {(p) => (
+                                <MediaCoverTile
+                                  title={p().name}
+                                  subtitle={p().subtitle}
+                                  intro={p().description}
+                                  cover={p().cover}
+                                  feedUrl={p().url}
+                                  isVideo={p().isVideo}
+                                  hasDeep={p().hasDeep}
+                                />
+                              )}
                             </Each>
-                          </If>
-                        </View>
-                      )}
-                    </Each>
+                            <If when={row().length < 4}>
+                              <Each of={Array.from({ length: 4 - row().length }, (_, i) => i)}>
+                                {() => <View class="flex-1" />}
+                              </Each>
+                            </If>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
                   </View>
                 </View>
               </If>
 
-              {/* ── TAB: X 与微博（搜索人物 + 精选博主 + 路由直达） ──────────────── */}
+              {/* ── TAB 3: 社交动态 ────────────────────────────────────────────── */}
               <If
                 when={
                   (trimmedQuery() === "" || isPastedLink()) &&
@@ -1724,471 +2288,56 @@ export function DiscoverView() {
                   sipSettings().showSocial !== false
                 }
               >
-                <View testID="discover-social-tab" class="flex-col gap-5">
-                  <View class="rounded-2xl border border-border bg-sidebar p-4 flex-col gap-3">
-                    <View class="flex-row items-start justify-between gap-3">
-                      <View class="flex-1 min-w-0 flex-col gap-0.5">
-                        <Text class="text-[14px] font-semibold text-foreground">
-                          搜索并订阅全平台创作者 / 社区 / 仓库
-                        </Text>
-                        <Text class="text-[12px] text-muted-foreground">
-                          {SHOW_XHS_UI_ENTRY
-                            ? "支持 X、Readwise 高被引榜、知乎、即刻、微博、Reddit、GitHub、Hacker News、Mastodon、Substack、V2EX、小红书、Threads、B 站"
-                            : "支持 X、Readwise 高被引榜、知乎、即刻、微博、Reddit、GitHub、Hacker News、Mastodon、Substack、V2EX、Threads、B 站"}
-                        </Text>
-                      </View>
-                      <View style={{ flexShrink: 0 }}>
-                        <SipButton
-                          label="源与凭证配置"
-                          size="xs"
-                          variant="secondary"
-                          onPress={() => openSettingsPage("social")}
-                        />
-                      </View>
-                    </View>
-
-                    <View class="flex-row items-center gap-2">
-                      <View class="flex-1 flex-row items-center gap-2 rounded-xl border border-border bg-card px-3 py-1.5">
-                        <Ico icon={Search} size={14} class="text-muted-foreground" />
-                        <View class="flex-1">
-                          <Input
-                            testID="social-person-search-input"
-                            value={socialBrowseQuery()}
-                            placeholder="搜索创作者或圈子（X 中文昵称 / 即刻用户与圈子 / 微博 / Readwise 榜单）…"
-                            onChange={(e) => socialBrowseQuery.set(e.value)}
-                            onSubmit={() =>
-                              void loadSocialDirectory(socialBrowseQuery(), socialPlatform())
-                            }
-                            class="text-[13px] text-foreground"
-                          />
-                        </View>
-                      </View>
-                      <SipButton
-                        label="搜索博主"
-                        loadingLabel="搜索中…"
-                        loading={() => socialBrowseLoading() || readwiseLoading()}
-                        variant="primary"
-                        size="sm"
-                        onPress={() =>
-                          void loadSocialDirectory(socialBrowseQuery(), socialPlatform())
-                        }
-                      />
-                    </View>
-
-                    <View class="gap-1.5">
-                      <View class="flex-row flex-wrap items-center gap-1.5">
-                        <Each
-                          of={[
-                            { id: "all", label: "全部平台" },
-                            { id: "x", label: "X (Twitter)" },
-                            { id: "readwise_x", label: "Readwise 热藏榜" },
-                            { id: "zhihu", label: "知乎" },
-                            { id: "jike", label: "即刻" },
-                            { id: "weibo", label: "微博" },
-                            { id: "reddit", label: "Reddit" },
-                            { id: "github", label: "GitHub" },
-                            { id: "hn", label: "Hacker News" },
-                          ]}
-                        >
-                          {(opt) => {
-                            const on = () => socialPlatform() === opt().id;
-                            return (
-                              <View
-                                onPress={() => {
-                                  socialPlatform.set(opt().id);
-                                  void loadSocialDirectory(socialBrowseQuery(), opt().id);
-                                }}
-                                role="button"
-                                style={{ cursor: "pointer" }}
-                                class={
-                                  on()
-                                    ? "rounded-full border border-transparent bg-primary px-3 py-1 items-center justify-center"
-                                    : "rounded-full border border-border bg-card hover:bg-accent px-3 py-1 items-center justify-center"
-                                }
-                              >
-                                <Text
-                                  class={
-                                    on()
-                                      ? "text-[11.5px] font-medium text-primary-foreground"
-                                      : "text-[11.5px] text-muted-foreground"
-                                  }
-                                >
-                                  {opt().label}
-                                </Text>
-                              </View>
-                            );
-                          }}
-                        </Each>
-                        <View
-                          testID="discover-social-more-platforms"
-                          onPress={() => morePlatformsOpen.update((v) => !v)}
-                          role="button"
-                          style={{ cursor: "pointer" }}
-                          class="rounded-full border border-border bg-card hover:bg-accent px-3 py-1 items-center justify-center"
-                        >
-                          <Text class="text-[11.5px] text-muted-foreground">
-                            {morePlatformsOpen() ? "收起 ▴" : "更多平台 ▾"}
-                          </Text>
-                        </View>
-                      </View>
-                      <If when={morePlatformsOpen()}>
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <Each
-                            of={[
-                              { id: "bluesky", label: "Bluesky" },
-                              { id: "mastodon", label: "Mastodon" },
-                              { id: "substack", label: "Substack" },
-                              { id: "v2ex", label: "V2EX" },
-                              ...(SHOW_XHS_UI_ENTRY ? [{ id: "xiaohongshu", label: "小红书" }] : []),
-                              { id: "threads", label: "Threads" },
-                              { id: "bilibili", label: "B 站" },
-                            ]}
-                          >
-                            {(opt) => {
-                              const on = () => socialPlatform() === opt().id;
-                              return (
-                                <View
-                                  onPress={() => {
-                                    socialPlatform.set(opt().id);
-                                    void loadSocialDirectory(socialBrowseQuery(), opt().id);
-                                  }}
-                                  role="button"
-                                  style={{ cursor: "pointer" }}
-                                  class={
-                                    on()
-                                      ? "rounded-full border border-transparent bg-primary px-3 py-1 items-center justify-center"
-                                      : "rounded-full border border-border bg-card hover:bg-accent px-3 py-1 items-center justify-center"
-                                  }
-                                >
-                                  <Text
-                                    class={
-                                      on()
-                                        ? "text-[11.5px] font-medium text-primary-foreground"
-                                        : "text-[11.5px] text-muted-foreground"
-                                    }
-                                  >
-                                    {opt().label}
-                                  </Text>
-                                </View>
-                              );
-                            }}
-                          </Each>
-                        </View>
-                      </If>
-                    </View>
-                  </View>
-
-                  {/* X Cookie Search Notice when searching by name without logged-in X session */}
-                  <If
-                    when={
-                      socialPlatform() !== "readwise_x" &&
-                      socialBrowseQuery().trim() !== "" &&
-                      (socialPlatform() === "all" || socialPlatform() === "x") &&
-                      !xLiveAvailable()
+                <DiscoverSocialTab
+                  socialBrowseQuery={socialBrowseQuery}
+                  setSocialBrowseQuery={(q) => socialBrowseQuery.set(q)}
+                  socialPlatform={socialPlatform}
+                  setSocialPlatform={(p) => {
+                    socialPlatform.set(p);
+                    if (p === "all" || p === "readwise_x") {
+                      searchScope.set(p === "readwise_x" ? "x" : "all");
+                    } else {
+                      searchScope.set(p as DiscoverSearchScope);
                     }
-                  >
-                    <View class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5">
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        尚未登录 X，目前仅匹配本地精选库。登录 X 后即可按中文昵称实时搜索全部 X 账号（如“玉伯”“宝玉”）。
-                      </Text>
-                      <SipButton
-                        size="xs"
-                        variant="primary"
-                        label="一键登录 X"
-                        onPress={() =>
-                          socialLoginPrompt.set({
-                            platform: "x",
-                            reason: "登录后即可按中文昵称实时搜索任意 X 账号并直连同步",
-                            onSuccess: () =>
-                              void loadSocialDirectory(socialBrowseQuery(), socialPlatform()),
-                          })
-                        }
-                      />
-                    </View>
-                  </If>
-
-                  {/* Jike Login Notice when browsing or searching Jike without an active session */}
-                  <If
-                    when={
-                      socialPlatform() !== "readwise_x" &&
-                      !jikeLiveAvailable() &&
-                      (socialPlatform() === "jike" ||
-                        (socialPlatform() === "all" && socialBrowseQuery().trim() !== ""))
-                    }
-                  >
-                    <View
-                      testID="discover-jike-login-banner"
-                      class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5"
-                    >
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        {jikeAuthExpired()
-                          ? "即刻登录态已失效。重新扫码登录即刻后，即可按中文昵称全站搜即友/圈子并一键导入关注列表。"
-                          : "尚未登录即刻，当前仅匹配精选博主。扫码登录即刻后即可全站搜索任意即友与圈子，并一键导入你的关注列表。"}
-                      </Text>
-                      <SipButton
-                        testID="discover-jike-login-btn"
-                        size="xs"
-                        variant="primary"
-                        label={jikeAuthExpired() ? "重新扫码登录" : "扫码登录即刻"}
-                        onPress={() =>
-                          socialLoginPrompt.set({
-                            platform: "jike",
-                            reason: "扫码登录即刻后，即可全站实时搜索任意即友/圈子并一键导入关注列表",
-                            onSuccess: () => {
-                              jikeLiveAvailable.set(true);
-                              jikeAuthExpired.set(false);
-                              void loadSocialDirectory(socialBrowseQuery(), socialPlatform());
-                            },
-                          })
-                        }
-                      />
-                    </View>
-                  </If>
-
-                  {/* Direct Entry Banner when browsing Hacker News in Discover */}
-                  <If when={socialPlatform() === "hn"}>
-                    <View class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5">
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        免订阅免登录 · 支持首页精选 / 升温榜 / 产品雷达 / AI 专题，默认自动抓原文正文并配对讨论速读与精选评论。
-                      </Text>
-                      <SipButton
-                        size="xs"
-                        variant="primary"
-                        label="直接进入 HN 速读"
-                        onPress={() =>
-                          void selectChannel({
-                            mode: "social",
-                            platform: "hn",
-                            label: "Hacker News 速读",
-                          })
-                        }
-                      />
-                    </View>
-                  </If>
-
-                  {/* Jike Connected Bar with One-Click Import */}
-                  <If when={socialPlatform() === "jike" && jikeLiveAvailable()}>
-                    <View
-                      testID="discover-jike-connected-bar"
-                      class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5"
-                    >
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        即刻已登录 · 支持按中文昵称全站搜索即友与圈子，也可批量导入关注列表。
-                      </Text>
-                      <SipButton
-                        testID="discover-jike-import-btn"
-                        size="xs"
-                        variant="secondary"
-                        label="导入我关注的即友与圈子"
-                        onPress={() => jikeFollowsOpen.set(true)}
-                      />
-                    </View>
-                  </If>
-
-                  {/* Weibo Login Notice when browsing or searching Weibo without an active session */}
-                  <If
-                    when={
-                      socialPlatform() !== "readwise_x" &&
-                      !weiboLiveAvailable() &&
-                      (socialPlatform() === "weibo" ||
-                        (weiboAuthExpired() &&
-                          socialPlatform() === "all" &&
-                          socialBrowseQuery().trim() !== ""))
-                    }
-                  >
-                    <View
-                      testID="discover-weibo-login-banner"
-                      class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5"
-                    >
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        {weiboAuthExpired()
-                          ? "微博登录态已失效。重新登录微博后，可稳定直连博主长文、超话，并一键导入关注列表。"
-                          : "微博基础主页免登录即可预览，登录微博后支持全文展开、超话订阅、全站搜索超话及一键导入关注列表。"}
-                      </Text>
-                      <SipButton
-                        testID="discover-weibo-login-btn"
-                        size="xs"
-                        variant="primary"
-                        label={weiboAuthExpired() ? "重新登录微博" : "登录微博"}
-                        onPress={() =>
-                          socialLoginPrompt.set({
-                            platform: "weibo",
-                            reason: "登录微博后，即可直连博主长文/超话并一键导入你的关注列表",
-                            onSuccess: () => {
-                              weiboLiveAvailable.set(true);
-                              weiboAuthExpired.set(false);
-                              void loadSocialDirectory(socialBrowseQuery(), socialPlatform());
-                            },
-                          })
-                        }
-                      />
-                    </View>
-                  </If>
-
-                  {/* Weibo Connected Bar with One-Click Import */}
-                  <If when={socialPlatform() === "weibo" && weiboLiveAvailable()}>
-                    <View
-                      testID="discover-weibo-connected-bar"
-                      class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5"
-                    >
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        微博已登录 · 支持博主长文自动展开、超话订阅与全站搜索，也可批量导入关注列表。
-                      </Text>
-                      <SipButton
-                        testID="discover-weibo-import-btn"
-                        size="xs"
-                        variant="secondary"
-                        label="导入我关注的微博博主与超话"
-                        onPress={() => weiboFollowsOpen.set(true)}
-                      />
-                    </View>
-                  </If>
-
-                  {/* Zhihu Login Notice when browsing or searching Zhihu without an active session */}
-                  <If
-                    when={
-                      socialPlatform() !== "readwise_x" &&
-                      (!zhihuLiveAvailable() || zhihuAuthExpired()) &&
-                      (socialPlatform() === "zhihu" ||
-                        (zhihuAuthExpired() &&
-                          socialPlatform() === "all" &&
-                          socialBrowseQuery().trim() !== ""))
-                    }
-                  >
-                    <View
-                      testID="discover-zhihu-login-banner"
-                      class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5"
-                    >
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        {zhihuAuthExpired()
-                          ? "知乎登录态已失效。重新扫码登录知乎后，可全站搜索答主/专栏并一键导入关注列表。"
-                          : "登录知乎后可开启全站搜索答主与专栏、稳定直读回答/专栏/想法，并一键导入关注列表。"}
-                      </Text>
-                      <SipButton
-                        testID="discover-zhihu-login-btn"
-                        size="xs"
-                        variant="primary"
-                        label={zhihuAuthExpired() ? "重新登录知乎" : "登录知乎"}
-                        onPress={() =>
-                          socialLoginPrompt.set({
-                            platform: "zhihu",
-                            reason: "登录知乎后，即可全站搜索答主/专栏并一键导入你的关注列表",
-                            onSuccess: () => {
-                              zhihuLiveAvailable.set(true);
-                              zhihuAuthExpired.set(false);
-                              void loadSocialDirectory(socialBrowseQuery(), socialPlatform());
-                            },
-                          })
-                        }
-                      />
-                    </View>
-                  </If>
-
-                  {/* Zhihu Connected Bar with One-Click Import */}
-                  <If when={socialPlatform() === "zhihu" && zhihuLiveAvailable() && !zhihuAuthExpired()}>
-                    <View
-                      testID="discover-zhihu-connected-bar"
-                      class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary px-4 py-2.5"
-                    >
-                      <Text class="flex-1 min-w-0 text-[12px] text-muted-foreground">
-                        知乎已登录 · 支持订阅答主回答/文章/想法与专栏、全站搜索，也可批量导入关注列表。
-                      </Text>
-                      <SipButton
-                        testID="discover-zhihu-import-btn"
-                        size="xs"
-                        variant="secondary"
-                        label="导入我关注的知乎答主与专栏"
-                        onPress={() => zhihuFollowsOpen.set(true)}
-                      />
-                    </View>
-                  </If>
-
-                  <If
-                    when={socialPlatform() === "readwise_x"}
-                    else={
-                      <View class="flex-col gap-2.5">
-                        <Each of={chunkRows(socialBrowseItems(), 2)}>
-                          {(row) => (
-                            <View class="flex-row gap-3">
-                              <Each of={row()}>
-                                {(p) => <SocialPersonCard p={p()} />}
-                              </Each>
-                              <If when={row().length < 2}>
-                                <View class="flex-1" />
-                              </If>
-                            </View>
-                          )}
-                        </Each>
-                      </View>
-                    }
-                  >
-                    <View class="flex-col gap-3">
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="flex-row items-center gap-2">
-                          <SipButton
-                            testID="readwise-mode-threads"
-                            size="xs"
-                            variant={() => (readwiseMode() === "threads" ? "primary" : "secondary")}
-                            label="长推榜 (Threads)"
-                            onPress={() => {
-                              readwiseMode.set("threads");
-                              void loadReadwiseLeaderboard("threads", socialBrowseQuery(), readwiseLimit());
-                            }}
-                          />
-                          <SipButton
-                            testID="readwise-mode-tweets"
-                            size="xs"
-                            variant={() => (readwiseMode() === "tweets" ? "primary" : "secondary")}
-                            label="单推榜 (Tweets)"
-                            onPress={() => {
-                              readwiseMode.set("tweets");
-                              void loadReadwiseLeaderboard("tweets", socialBrowseQuery(), readwiseLimit());
-                            }}
-                          />
-                        </View>
-                        <Text class="text-[11.5px] text-muted-foreground">
-                          {`共 ${readwiseTotal()} 位高被引 X 创作者 · 支持点击预览与订阅`}
-                        </Text>
-                      </View>
-                      <View class="flex-col gap-2.5">
-                        <Each of={chunkRows(readwiseItems(), 2)}>
-                          {(row) => (
-                            <View class="flex-row gap-3">
-                              <Each of={row()}>
-                                {(p) => <SocialPersonCard p={p()} />}
-                              </Each>
-                              <If when={row().length < 2}>
-                                <View class="flex-1" />
-                              </If>
-                            </View>
-                          )}
-                        </Each>
-                      </View>
-                      <If when={readwiseItems().length < readwiseTotal()}>
-                        <View class="items-center pt-1">
-                          <SipButton
-                            size="sm"
-                            variant="secondary"
-                            loading={readwiseLoading}
-                            label={`展开更多（已显 ${readwiseItems().length} / ${readwiseTotal()}）`}
-                            onPress={() => {
-                              const next = readwiseLimit() + 60;
-                              readwiseLimit.set(next);
-                              void loadReadwiseLeaderboard(readwiseMode(), socialBrowseQuery(), next);
-                            }}
-                          />
-                        </View>
-                      </If>
-                    </View>
-                  </If>
-                </View>
+                  }}
+                  morePlatformsOpen={morePlatformsOpen}
+                  toggleMorePlatforms={() => morePlatformsOpen.update((v) => !v)}
+                  socialBrowseItems={socialBrowseItems}
+                  socialBrowseLoading={socialBrowseLoading}
+                  xLiveAvailable={xLiveAvailable}
+                  jikeLiveAvailable={jikeLiveAvailable}
+                  setJikeLiveAvailable={(v) => jikeLiveAvailable.set(v)}
+                  jikeAuthExpired={jikeAuthExpired}
+                  setJikeAuthExpired={(v) => jikeAuthExpired.set(v)}
+                  onOpenJikeFollows={() => jikeFollowsOpen.set(true)}
+                  weiboLiveAvailable={weiboLiveAvailable}
+                  setWeiboLiveAvailable={(v) => weiboLiveAvailable.set(v)}
+                  weiboAuthExpired={weiboAuthExpired}
+                  setWeiboAuthExpired={(v) => weiboAuthExpired.set(v)}
+                  onOpenWeiboFollows={() => weiboFollowsOpen.set(true)}
+                  zhihuLiveAvailable={zhihuLiveAvailable}
+                  setZhihuLiveAvailable={(v) => zhihuLiveAvailable.set(v)}
+                  zhihuAuthExpired={zhihuAuthExpired}
+                  setZhihuAuthExpired={(v) => zhihuAuthExpired.set(v)}
+                  onOpenZhihuFollows={() => zhihuFollowsOpen.set(true)}
+                  readwiseMode={readwiseMode}
+                  setReadwiseMode={(m) => readwiseMode.set(m)}
+                  readwiseItems={readwiseItems}
+                  readwiseTotal={readwiseTotal}
+                  readwiseLimit={readwiseLimit}
+                  setReadwiseLimit={(n) => readwiseLimit.set(n)}
+                  readwiseLoading={readwiseLoading}
+                  onSearchDirectory={(q, plat) => void loadSocialDirectory(q, plat)}
+                  onLoadReadwise={(mode, q, limit) => void loadReadwiseLeaderboard(mode, q, limit)}
+                  renderPersonCard={(p) => <SocialPersonCard p={p} />}
+                />
               </If>
 
-              {/* ── TAB 3: 乔木精选全部栏目 ──────────────────────────────────────── */}
+              {/* ── TAB 4: 乔木精选全部栏目 ────────────────────────────────────── */}
               <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "qiaomu"}>
                 <View class="flex-col gap-4">
                   <View class="flex-row flex-wrap items-center justify-between gap-2.5">
-                    <View class="flex-row flex-wrap items-center gap-2">
+                    <View class="flex-row flex-wrap items-center gap-1.5">
                       <Each of={[...QIAOMU_DIVIDERS]}>
                         {(div) => {
                           const on = () => qiaomuDivider() === div();
@@ -2205,7 +2354,7 @@ export function DiscoverView() {
                               class={
                                 on()
                                   ? "rounded-full border border-transparent bg-primary px-3 py-1 items-center justify-center"
-                                  : "rounded-full border border-border bg-card px-3 py-1 hover:bg-accent items-center justify-center"
+                                  : "rounded-full border border-border bg-card px-3 py-1 hover:bg-accent items-center justify-center active:opacity-75"
                               }
                             >
                               <Text
@@ -2224,23 +2373,37 @@ export function DiscoverView() {
                         }}
                       </Each>
                     </View>
-                    <View style={{ width: 240 }}>
-                      <Input
+
+                    <View class="flex-row items-center gap-2">
+                      <DiscoverFilterInput
                         testID="discover-qiaomu-filter-input"
-                        value={qiaomuLocalQuery()}
+                        value={qiaomuLocalQuery}
+                        onChange={(v) => qiaomuLocalQuery.set(v)}
                         placeholder="筛选名称，例如 36氪、晚点…"
-                        onChange={(e) => qiaomuLocalQuery.set(e.value)}
-                        class="w-full rounded-lg border border-border bg-card px-2.5 py-1.5 text-[12px] text-foreground"
+                        width={230}
                       />
+                      <If when={qiaomuDivider() !== "全部"}>
+                        <SipButton
+                          size="sm"
+                          variant="secondary"
+                          label={`进入「${qiaomuDivider()}」阅读流`}
+                          onPress={() =>
+                            void selectChannel({
+                              mode: "qiaomu",
+                              divider: qiaomuDivider(),
+                              label: qiaomuDivider(),
+                            })
+                          }
+                        />
+                      </If>
                     </View>
                   </View>
+
                   <View class="flex-col gap-2.5">
                     <Each of={chunkRows(filteredQiaomuBrowse(), 2)}>
                       {(row) => (
                         <View class="flex-row gap-3">
-                          <Each of={row()}>
-                            {(src) => <QiaomuSourceCard src={src()} />}
-                          </Each>
+                          <Each of={row()}>{(src) => <QiaomuSourceCard src={src()} />}</Each>
                           <If when={row().length < 2}>
                             <View class="flex-1" />
                           </If>
@@ -2251,142 +2414,101 @@ export function DiscoverView() {
                 </View>
               </If>
 
-              {/* ── TAB 4: 微信公众号 ────────────────────────────────────────────── */}
+              {/* ── TAB 5: 微信公众号 ──────────────────────────────────────────── */}
               <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "wechat"}>
-                <View class="flex-col gap-2.5">
-                  <Each of={chunkRows(wechatRss(), 2)}>
-                    {(row) => (
-                      <View class="flex-row gap-3">
-                        <Each of={row()}>
-                          {(item) => <RssRowCard item={item()} />}
-                        </Each>
-                        <If when={row().length < 2}>
-                          <View class="flex-1" />
-                        </If>
-                      </View>
-                    )}
-                  </Each>
-                </View>
+                <WechatCatalogPanel
+                  items={() => wechatRss()}
+                  dajialaConfigured={() => wechatDajialaConfigured()}
+                  mpConfigured={() => wechatMpConfigured()}
+                  renderFreeCard={(item) => <RssRowCard item={item} tone="wechat" />}
+                />
               </If>
 
-              {/* ── TAB 5: 独立博客目录 ──────────────────────────────────────────── */}
+              {/* ── TAB 6: 独立博客目录 ────────────────────────────────────────── */}
               <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "blogs"}>
-                <View testID="discover-blogs-tab" class="flex-col gap-2.5">
-                  <Each of={chunkRows(blogItems(), 2)}>
-                    {(row) => (
-                      <View class="flex-row gap-3">
-                        <Each of={row()}>
-                          {(item) => <RssRowCard item={item()} />}
-                        </Each>
-                        <If when={row().length < 2}>
-                          <View class="flex-1" />
-                        </If>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              </If>
-
-              {/* ── TAB 6: 已订阅管理 ────────────────────────────────────────────── */}
-              <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "manage"}>
-                <View class="flex-col gap-6">
-                  <If when={obsidianSources().length > 0}><SettingsObsidianSection compact /></If>
-                  <View class="flex-col gap-2">
-                    <Text class="text-[13px] font-semibold text-[#4B4843] dark:text-[#C5C2BC]">
-                      {`个人 RSS 订阅（${personalFeeds().length}）`}
+                <View testID="discover-blogs-tab" class="flex-col gap-4">
+                  <View class="flex-row flex-wrap items-center justify-between gap-2.5">
+                    <Text class="text-[12.5px] text-muted-foreground">
+                      {blogLoading() ? "正在检索独立博客…" : blogFailed() ? "独立博客" : blogQuery().trim()
+                        ? `匹配到 ${blogItems().length} 个独立博客`
+                        : `收录 ${blogTotal() || blogItems().length} 个中文独立博客，支持实时检索与一键试读`}
                     </Text>
-                    <If
-                      when={personalFeeds().length > 0}
-                      else={
-                        <Text class="text-[12.5px] text-muted-foreground">
-                          暂无个人 RSS 订阅，可在精选推荐中浏览添加。
-                        </Text>
-                      }
-                    >
-                      <Each of={personalFeeds()}>
-                        {(feed) => (
-                          <View class="flex-row items-center justify-between rounded-xl border border-border bg-card px-4 py-2.5 gap-3">
-                            <View
-                              onPress={() =>
-                                void selectChannel({
-                                  mode: feed().feedKind === "social" ? "social" : "personal",
-                                  feedId: feed().id,
-                                  label: feed().title,
-                                })
-                              }
-                              role="button"
-                              style={{ cursor: "pointer" }}
-                              class="flex-1 flex-col gap-0.5 overflow-hidden active:opacity-75"
-                            >
-                              <Text class="line-clamp-1 text-[13.5px] font-medium text-foreground">
-                                {feed().title}
-                              </Text>
-                              <Text class="line-clamp-1 text-[11px] text-muted-foreground">
-                                {feed().url}
-                              </Text>
-                            </View>
-                            <View
-                              onPress={() => void deletePersonalFeedById(feed().id)}
-                              role="button"
-                              style={{ cursor: "pointer" }}
-                              class="flex-row items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900 px-2.5 py-1 hover:bg-rose-50 dark:hover:bg-rose-950/40 active:opacity-75"
-                            >
-                              <Ico icon={Trash2} size={11} class="text-rose-600 dark:text-rose-400" />
-                              <Text class="text-[11.5px] text-rose-600 dark:text-rose-400">
-                                退订
-                              </Text>
-                            </View>
+                    <DiscoverFilterInput
+                      testID="discover-blogs-filter-input"
+                      value={blogQuery}
+                      onChange={(v) => {
+                        blogSeq++;
+                        blogQuery.set(v);
+                        blogLimit.set(80);
+                        blogFailed.set(false);
+                        blogLoading.set(true);
+                        blogItems.set([]);
+                        if (blogTimer) clearTimeout(blogTimer);
+                        blogTimer = setTimeout(() => {
+                          void loadBlogs(v, 80);
+                        }, 220);
+                      }}
+                      onSubmit={() => void loadBlogs(blogQuery(), blogLimit())}
+                      placeholder="筛选独立博客名称、作者或话题…"
+                      width={280}
+                    />
+                  </View>
+
+                  <If when={blogFailed()}>
+                    <DiscoverNoticeBar message="博客目录暂时无法加载" actionLabel="重试" actionTestID="blog-search-retry"
+                      onAction={() => void loadBlogs(blogQuery(), blogLimit())} />
+                  </If>
+                  <If
+                    when={blogItems().length > 0}
+                    else={
+                      <If when={!blogLoading() && !blogFailed()}>
+                        <View class="rounded-xl border border-border bg-card px-5 py-8 items-center">
+                          <Text class="text-[12.5px] text-muted-foreground">
+                            {blogQuery().trim() ? `未找到与「${blogQuery().trim()}」相关的独立博客` : "暂无独立博客"}
+                          </Text>
+                        </View>
+                      </If>
+                    }
+                  >
+                    <View class="flex-col gap-2.5">
+                      <Each of={chunkRows(blogItems(), 2)}>
+                        {(row) => (
+                          <View class="flex-row gap-3">
+                            <Each of={row()}>{(item) => <RssRowCard item={item()} />}</Each>
+                            <If when={row().length < 2}>
+                              <View class="flex-1" />
+                            </If>
                           </View>
                         )}
                       </Each>
-                    </If>
-                  </View>
+                    </View>
+                  </If>
 
-                  <View class="flex-col gap-2">
-                    <Text class="text-[13px] font-semibold text-[#4B4843] dark:text-[#C5C2BC]">
-                      {`视频与播客节目（${mediaShows().filter((s) => s.id !== "single").length}）`}
-                    </Text>
-                    <Each of={mediaShows().filter((s) => s.id !== "single")}>
-                      {(show) => (
-                        <View class="flex-row items-center justify-between rounded-xl border border-border bg-card px-4 py-2.5 gap-3">
-                          <View
-                            onPress={() =>
-                              void selectChannel({
-                                mode: "media",
-                                showId: show().id,
-                                label: show().title,
-                              })
-                            }
-                            role="button"
-                            style={{ cursor: "pointer" }}
-                            class="flex-1 flex-col gap-0.5 overflow-hidden active:opacity-75"
-                          >
-                            <Text class="line-clamp-1 text-[13.5px] font-medium text-foreground">
-                              {show().title}
-                            </Text>
-                            <Text class="line-clamp-1 text-[11px] text-muted-foreground">
-                              {show().feedUrl}
-                            </Text>
-                          </View>
-                          <View
-                            onPress={() => void deleteMediaShowById(show().id)}
-                            role="button"
-                            style={{ cursor: "pointer" }}
-                            class="flex-row items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-900 px-2.5 py-1 hover:bg-rose-50 dark:hover:bg-rose-950/40 active:opacity-75"
-                          >
-                            <Ico icon={Trash2} size={11} class="text-rose-600 dark:text-rose-400" />
-                            <Text class="text-[11.5px] text-rose-600 dark:text-rose-400">
-                              移除
-                            </Text>
-                          </View>
-                        </View>
-                      )}
-                    </Each>
-                  </View>
+                  <If when={!blogLoading() && !blogFailed() && !blogQuery().trim() && blogItems().length < blogTotal()}>
+                    <View class="items-center pt-1">
+                      <SipButton
+                        size="sm"
+                        variant="secondary"
+                        loading={blogLoading}
+                        label={`加载更多博客（已显示 ${blogItems().length} / ${blogTotal()}）`}
+                        onPress={() => {
+                          const next = blogLimit() + 80;
+                          blogLimit.set(next);
+                          void loadBlogs("", next);
+                        }}
+                      />
+                    </View>
+                  </If>
                 </View>
+              </If>
+
+              {/* ── TAB 7: 已订阅管理 ──────────────────────────────────────────── */}
+              <If when={(trimmedQuery() === "" || isPastedLink()) && activeTab() === "manage"}>
+                <DiscoverManageTab />
               </If>
             </View>
           </Scroll>
+
           <JikeFollowsDialog
             open={jikeFollowsOpen}
             onClose={() => jikeFollowsOpen.set(false)}

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on expect, test from "nsh/test", TextView from "nsh/base", sipApi from ../src/api/client, appStore, bookStore, and applyHighlightsToDocument
- * [OUTPUT]: verifies Batch 1-3 core reliability guarantees: book exit progress flush serialization, universal channel/lifecycle reading heartbeats without background inflation, non-blocking singleflight fulltext enrichment, stream pagination beyond 120/200 items + zero-bootstrap feed refresh, and pure sub-10ms highlight AST injection
+ * [OUTPUT]: 搜索保留当前文章，筛选内标已读不越界。验证预取不写已读，键盘到边界不重开原文。verifies Batch 1-3 core reliability guarantees: book exit progress flush serialization, universal channel/lifecycle reading heartbeats without background inflation, non-blocking singleflight fulltext enrichment, stream pagination beyond 120/200 items + zero-bootstrap feed refresh, and pure sub-10ms highlight AST injection
  * [POS]: Automated regression guard preventing silent data loss, stale progress overwrites, synchronous click stalls, and deep-archive truncation
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -18,6 +18,8 @@ import {
   loadCurrentStream,
   loadOlderArticles,
   localAgents,
+  markCurrentAllRead,
+  listedUnreadIds,
   moreArticles,
   navigateStream,
   openArticle,
@@ -26,6 +28,7 @@ import {
   reloadSettings,
   selectChannel,
   selectedArticleId,
+  searchQuery,
   socialPlatformFilter,
   toggleArticleRead,
   unifiedSettings,
@@ -41,6 +44,7 @@ import {
   extractTranslatableBlocks,
   isPredominantlyForeignArticle,
 } from "../src/utils/bilingual";
+import { clearPrefetchCache, getPrefetchedArticle } from "../src/utils/articlePrefetch";
 import { applyHighlightsToDocument } from "../src/utils/textHighlights";
 
 test("B1: 退出阅读器时的异步进度刷盘严格先于书架重读，杜绝旧页码覆盖", async () => {
@@ -244,6 +248,40 @@ test("B3: 短摘要个人 RSS 打开不阻塞且同会话后台全文补抓只�
   }
 });
 
+test("停留只预取后两篇，到首尾继续按键不重开正文", async () => {
+  const original = sipApi.getArticle;
+  const calls: string[] = [];
+  const rows: RssArticle[] = ["a", "b", "c", "d"].map((id) => ({
+    id: "prefetch-" + id, sourceId: "local", sourceName: "测试", origin: "personal",
+    title: id, summary: "", link: "", publishedTs: 1,
+    isRead: false, isBookmarked: false, hasRewrite: true, hasTranslation: false,
+    labels: [], triageStatus: "", readingMinutes: 1, highlightCount: 0, rewriteBody: "本地正文",
+  }));
+  try {
+    clearPrefetchCache();
+    activeChannel.set({ mode: "personal", label: "全部个人订阅" });
+    articles.set(rows);
+    moreArticles.set(false);
+    sipApi.getArticle = async (id, { markRead = true } = {}) => {
+      calls.push((markRead ? "打开" : "预取") + id);
+      return { article: { ...rows.find((row) => row.id === id)!, isRead: markRead }, chat: [] };
+    };
+    await openArticle(rows[0].id);
+    navigateStream(-1);
+    await new Promise((resolve) => setTimeout(resolve, 950));
+    expect(calls).toEqual(["打开prefetch-a", "预取prefetch-b", "预取prefetch-c"]);
+    expect(getPrefetchedArticle(rows[1].id)?.article.isRead).toBe(false);
+    await openArticle(rows[1].id);
+    expect(activeArticle()?.isRead).toBe(true);
+    await openArticle(rows[3].id);
+    navigateStream(1);
+    expect(calls.slice(3)).toEqual(["打开prefetch-b", "打开prefetch-d"]);
+  } finally {
+    clearPrefetchCache();
+    sipApi.getArticle = original;
+  }
+});
+
 test("B8: 收藏/文章列表支持 offset 分页突破 120/200 上限、J 键近尾预取下一页，且单源刷新零冗余 bootstrap", async () => {
   const origListArticles = sipApi.listArticles;
   const origGetArticle = sipApi.getArticle;
@@ -379,6 +417,8 @@ test("终审打磨：阅读/切未读实时同步个人源与动态源侧栏未�
   const origGetArticle = sipApi.getArticle;
   const origSetRead = sipApi.setArticleRead;
 
+  const originalBatchRead = sipApi.batchMarkArticlesRead;
+  const originalList = sipApi.listArticles;
   const posts: RssArticle[] = [
     {
       id: "soc-x-1",
@@ -489,7 +529,34 @@ test("终审打磨：阅读/切未读实时同步个人源与动态源侧栏未�
     // 3. Toggling soc-x-2 back to unread increments feed-x unreadCount (3 -> 4)
     await toggleArticleRead(activeArticle()!);
     expect(personalFeeds().find((f) => f.id === "feed-x")?.unreadCount).toBe(4);
+
+    // 菜单数量和写入范围一致，未选平台无论已读还是未读均不变。
+    let submitted: string[] = [];
+    sipApi.batchMarkArticlesRead = async (ids) => {
+      submitted = ids;
+      return { count: ids.length, personalFeeds: personalFeeds() };
+    };
+    expect(listedUnreadIds()).toEqual(["soc-x-2"]);
+    await markCurrentAllRead("listed");
+    expect(submitted).toEqual(["soc-x-2"]);
+    expect(articles().find((a) => a.id === "soc-wb-hidden")?.isRead).toBe(false);
+    expect(activeArticle()?.isRead).toBe(true);
+
+    // 搜索只更新中栏，不切篇、清空正文或标记结果第一条已读。
+    sipApi.listArticles = async () => ({ articles: [posts[0]] });
+    searchQuery.set("第一条");
+    await loadCurrentStream(false);
+    expect(selectedArticleId()).toBe("soc-x-2");
+    expect(activeArticle()?.id).toBe("soc-x-2");
+    expect(articles()[0].isRead).toBe(false);
+    sipApi.listArticles = async () => ({ articles: [] });
+    searchQuery.set("没有匹配");
+    await loadCurrentStream(false);
+    expect(activeArticle()?.id).toBe("soc-x-2");
   } finally {
+    sipApi.batchMarkArticlesRead = originalBatchRead;
+    sipApi.listArticles = originalList;
+    searchQuery.set("");
     socialPlatformFilter.set("all");
     sipApi.getArticle = origGetArticle;
     sipApi.setArticleRead = origSetRead;

@@ -1,5 +1,5 @@
 /**
- * [INPUT]: depends on super::{html_escape, json_id_str, normalize_zhihu_html, is_usable_zhihu_image, wk_fetch_zhihu, zhihu_get_json, ZhihuSingleTarget}, state::SipState, rss_db::RssArticle, rss_api::sha256_short, social::{expand_rsshub_url, fetch_social_rss_xml, get_secret, make_post_title, plain_social_text_to_html, proxy_if_needed, strip_tags_keep_breaks, SocialPostMeta, KEY_ZHIHU_COOKIE}, serde_json, tokio
+ * [INPUT]: depends on super::{html_escape, json_id_str, normalize_zhihu_html, is_usable_zhihu_image, wk_fetch_zhihu, zhihu_get_json, ZhihuSingleTarget}, state::SipState, rss_db::RssArticle, rss_api::sha256_short, social::{get_secret, make_post_title, plain_social_text_to_html, proxy_if_needed, strip_tags_keep_breaks, SocialPostMeta, KEY_ZHIHU_COOKIE}, serde_json, tokio
  * [OUTPUT]: exports fetch_zhihu_person (answers + articles + pins merged newest-first), fetch_zhihu_column (preserves column title & per-post author), and clip_zhihu_single_post (answer/article/pin direct API + WKWebView fallback + preview cache)
  * [POS]: Zhihu feed & single-post extraction module inside ext/sip-native/src/zhihu
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
@@ -11,7 +11,7 @@ use super::{
 use crate::rss_api::sha256_short;
 use crate::rss_db::RssArticle;
 use crate::social::{
-    expand_rsshub_url, fetch_social_rss_xml, get_secret, make_post_title, plain_social_text_to_html,
+    get_secret, make_post_title, plain_social_text_to_html,
     proxy_if_needed, strip_tags_keep_breaks, SocialPostMeta, KEY_ZHIHU_COOKIE,
 };
 use crate::state::SipState;
@@ -497,13 +497,6 @@ pub(crate) async fn fetch_zhihu_person(
         return Ok((resolved_name, resolved_avatar, referer, articles));
     }
 
-    let rh_url = expand_rsshub_url(state, &format!("zhihu/people/activities/{clean}"));
-    if let Ok((title, site, arts)) = fetch_social_rss_xml(state, feed_id, &rh_url, "zhihu", &handle, None).await {
-        if !arts.is_empty() {
-            return Ok((title, None, site.unwrap_or(referer), arts));
-        }
-    }
-
     let hint = [ans_res, art_res, pin_res]
         .into_iter()
         .find_map(|r| r.err())
@@ -573,13 +566,6 @@ pub(crate) async fn fetch_zhihu_column(
     if !articles.is_empty() {
         articles.sort_by(|a, b| b.published_ts.cmp(&a.published_ts));
         return Ok((col_title, col_avatar, site_url, articles));
-    }
-
-    let rh_url = expand_rsshub_url(state, &format!("zhihu/zhuanlan/{clean}"));
-    if let Ok((title, site, arts)) = fetch_social_rss_xml(state, feed_id, &rh_url, "zhihu", &handle, None).await {
-        if !arts.is_empty() {
-            return Ok((title, col_avatar, site.unwrap_or(site_url), arts));
-        }
     }
 
     let hint = items_res.err().map(|(st, _)| format!("HTTP {st}")).unwrap_or_else(|| "需要知乎登录态".to_string());

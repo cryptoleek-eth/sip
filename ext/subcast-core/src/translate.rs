@@ -1,5 +1,17 @@
-//! Fast multi-engine free machine translation (Microsoft Edge, Google2, Google, Yandex Free, DeepL Free,
-//! plus elon.qiaomu.ai relay fallback) with per-endpoint cooldowns and native batching.
+//! [INPUT]: 翻译引擎设置、原文及目标语言。net 提供共享客户端。
+//! [OUTPUT]: 按引擎优先级翻译单行和多行文本。导出分片和分批工具。
+//! [POS]: 免费翻译入口。独立计算各服务的请求上限，保留原文行序。
+//! [PROTOCOL]: Update this header on change, then check AGENTS.md
+//!
+//! Fast multi-engine free translation (Bilibili Index-Translate-35B-A3B, Microsoft Edge, Google2, Google,
+//! Yandex Free, DeepL Free, plus elon.qiaomu.ai relay fallback) with per-endpoint cooldowns and native batching.
+#[path = "translation_parts.rs"]
+mod parts;
+#[path = "translate_bilibili.rs"]
+mod bilibili;
+pub use parts::{LineParts, request_groups};
+pub use bilibili::{INDEX_TRANSLATE_BATCH_CHARS, INDEX_TRANSLATE_BATCH_ITEMS, translate_numbered};
+use bilibili::run_bilibili_lines;
 use crate::net;
 use anyhow::{anyhow, Result};
 use futures_util::stream::{self, StreamExt};
@@ -43,6 +55,7 @@ const COOLDOWN_TTL: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeEngine {
     Auto,
+    Bilibili,
     Microsoft,
     Google,
     Google2,
@@ -53,6 +66,7 @@ pub enum FreeEngine {
 impl FreeEngine {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "bilibili" | "bili" | "index-translate" => Self::Bilibili,
             "microsoft" | "bing" | "edge" => Self::Microsoft,
             "google" => Self::Google,
             "google2" => Self::Google2,
@@ -65,6 +79,7 @@ impl FreeEngine {
     pub fn id(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Bilibili => "bilibili",
             Self::Microsoft => "microsoft",
             Self::Google => "google",
             Self::Google2 => "google2",
@@ -397,31 +412,17 @@ async fn deepl_single(text: &str, tl: &str) -> Result<(String, String)> {
 }
 
 fn chunk_array(lines: &[String]) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur = Vec::new();
-    let mut chars = 0usize;
-    for l in lines {
-        let len = l.chars().count();
-        if !cur.is_empty() && (cur.len() >= BATCH_ARRAY_MAX_ITEMS || chars + len > BATCH_ARRAY_MAX_CHARS) {
-            out.push(std::mem::take(&mut cur));
-            chars = 0;
-        }
-        chars += len;
-        cur.push(l.clone());
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    request_groups(lines, BATCH_ARRAY_MAX_ITEMS, BATCH_ARRAY_MAX_CHARS)
+        .into_iter().map(<[String]>::to_vec).collect()
 }
 
-/// Groups lines into requests of at most `max` characters (a single longer line goes alone, cut if needed).
+// 超长单行独占一组。由实际使用的直连或中转服务按各自上限拆分。
 fn chunks(lines: &[String], max: usize) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
     let mut size = 0;
     for l in lines {
-        let l: String = l.replace('\n', " ").chars().take(max).collect();
+        let l = l.replace('\n', " ");
         let n = l.chars().count() + 1;
         if !cur.is_empty() && size + n > max {
             out.push(std::mem::take(&mut cur));
@@ -514,12 +515,18 @@ fn parse_anchored(text: &str, count: usize) -> Option<Vec<String>> {
 
 async fn translate_group_google(lines: &[String], tl: &str, use_relay: bool) -> Result<Vec<String>> {
     if lines.len() == 1 {
-        let (text, _) = if use_relay {
-            google_relay(&lines[0], tl).await?
-        } else {
-            google_direct(&lines[0], tl).await?
-        };
-        return Ok(vec![text.trim().to_string()]);
+        let limit = if use_relay { RELAY_CHUNK } else { DIRECT_CHUNK };
+        let parts = LineParts::new(lines, limit);
+        let mut out = Vec::with_capacity(parts.texts.len());
+        for fragment in &parts.texts {
+            let (text, _) = if use_relay {
+                google_relay(fragment, tl).await?
+            } else {
+                google_direct(fragment, tl).await?
+            };
+            out.push(text);
+        }
+        return parts.complete(out, tl);
     }
     let joined = lines
         .iter()
@@ -711,37 +718,50 @@ async fn run_deepl_lines(lines: &[String], tl: &str) -> Result<Vec<String>> {
 fn engine_order(engine: FreeEngine) -> &'static [FreeEngine] {
     match engine {
         FreeEngine::Auto => &[
+            FreeEngine::Bilibili,
             FreeEngine::Microsoft,
             FreeEngine::Google2,
             FreeEngine::Google,
             FreeEngine::Yandex,
             FreeEngine::Deepl,
         ],
+        FreeEngine::Bilibili => &[
+            FreeEngine::Bilibili,
+            FreeEngine::Microsoft,
+            FreeEngine::Google2,
+            FreeEngine::Google,
+            FreeEngine::Yandex,
+        ],
         FreeEngine::Microsoft => &[
             FreeEngine::Microsoft,
+            FreeEngine::Bilibili,
             FreeEngine::Google2,
             FreeEngine::Google,
             FreeEngine::Yandex,
         ],
         FreeEngine::Google => &[
             FreeEngine::Google,
+            FreeEngine::Bilibili,
             FreeEngine::Microsoft,
             FreeEngine::Google2,
             FreeEngine::Yandex,
         ],
         FreeEngine::Google2 => &[
             FreeEngine::Google2,
+            FreeEngine::Bilibili,
             FreeEngine::Microsoft,
             FreeEngine::Google,
             FreeEngine::Yandex,
         ],
         FreeEngine::Yandex => &[
             FreeEngine::Yandex,
+            FreeEngine::Bilibili,
             FreeEngine::Microsoft,
             FreeEngine::Google,
         ],
         FreeEngine::Deepl => &[
             FreeEngine::Deepl,
+            FreeEngine::Bilibili,
             FreeEngine::Microsoft,
             FreeEngine::Google,
         ],
@@ -750,6 +770,7 @@ fn engine_order(engine: FreeEngine) -> &'static [FreeEngine] {
 
 fn cooldown_key(engine: FreeEngine) -> Option<&'static str> {
     match engine {
+        FreeEngine::Bilibili => Some("bilibili"),
         FreeEngine::Microsoft => Some("microsoft"),
         FreeEngine::Google2 => Some("google2"),
         FreeEngine::Yandex => Some("yandex"),
@@ -783,6 +804,7 @@ pub async fn translate_lines_with_engine(
             }
         }
         let res = match candidate {
+            FreeEngine::Bilibili => run_bilibili_lines(lines, tl).await,
             FreeEngine::Microsoft => run_microsoft_lines(lines, tl).await,
             FreeEngine::Google2 => run_google2_lines(lines, tl).await,
             FreeEngine::Google | FreeEngine::Auto => run_google_lines(lines, tl, !explicit).await,
@@ -815,6 +837,10 @@ pub async fn translate_single_with_engine(
             }
         }
         let res = match candidate {
+            FreeEngine::Bilibili => run_bilibili_lines(&[text.to_string()], tl)
+                .await
+                .and_then(|mut lines| lines.pop().map(|t| (t, String::new()))
+                    .ok_or_else(|| anyhow!("B 站免费翻译没有返回内容"))),
             FreeEngine::Microsoft => microsoft_batch(&[text.to_string()], tl)
                 .await
                 .and_then(|mut v| v.pop().ok_or_else(|| anyhow!("微软翻译空返回"))),
@@ -852,6 +878,8 @@ mod tests {
         let c = chunks(&lines, 40);
         assert!(c.len() > 1);
         assert_eq!(c.iter().map(Vec::len).sum::<usize>(), 10);
+        let long = vec!["海".repeat(RELAY_CHUNK * 3 + 1), "尾段".into()];
+        assert_eq!(chunks(&long, RELAY_CHUNK).concat(), long);
     }
     #[test]
     fn anchored_parsing_recovers_merged_and_cjk_brackets() {
@@ -862,12 +890,21 @@ mod tests {
     }
     #[test]
     fn engine_parsing_supports_all_free_engines() {
+        assert_eq!(FreeEngine::parse("bilibili"), FreeEngine::Bilibili);
+        assert_eq!(FreeEngine::parse("bili"), FreeEngine::Bilibili);
         assert_eq!(FreeEngine::parse("microsoft"), FreeEngine::Microsoft);
         assert_eq!(FreeEngine::parse("google2"), FreeEngine::Google2);
         assert_eq!(FreeEngine::parse("google"), FreeEngine::Google);
         assert_eq!(FreeEngine::parse("yandex"), FreeEngine::Yandex);
         assert_eq!(FreeEngine::parse("deepl"), FreeEngine::Deepl);
         assert_eq!(FreeEngine::parse("auto"), FreeEngine::Auto);
+        assert_eq!(engine_order(FreeEngine::Auto)[0], FreeEngine::Bilibili);
+        let parsed = bilibili::parse_bilibili_translations_json(
+            "```json\n{\"translations\": [\"松鼠会做而大语言模型不会的事\"]}\n```",
+            1,
+        )
+        .expect("should parse fenced json");
+        assert_eq!(parsed, vec!["松鼠会做而大语言模型不会的事"]);
         let k = google2_key();
         assert_eq!(k.len(), 39);
         assert!(k.as_bytes().starts_with(&[0x41, 0x49, 0x7a, 0x61]));

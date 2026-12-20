@@ -1,25 +1,55 @@
 /**
- * [INPUT]: depends on dom_smoothie, dom_query, htmd, flate2, reqwest, regex, chrono, serde_json, state::SipState, wk_cookies::fetch_page_via_wkwebview_with_script
- * [OUTPUT]: exports ExtractedArticle, extract_from_html, fetch_and_extract_article, html_to_markdown, and build_obsidian_clipper_markdown
- * [POS]: Unified 3-layer web content extraction engine in ext/sip-native (Layer 0 site-specific extractors -> Layer 1 pure-Rust HTML5 dom_smoothie -> Layer 2 macOS offscreen WKWebView + embedded Defuddle) shared by RSS fulltext, HN original reader, social clip-url, X bookmark link archiver, and right-click link clipper
+ * [INPUT]: depends on dom_smoothie, dom_query, htmd, flate2, reqwest, regex, chrono, parking_lot, serde_json, state::SipState, wk_cookies::fetch_page_via_wkwebview_with_script
+ * [OUTPUT]: exports ExtractedArticle, extract_from_html, fetch_and_extract_article, html_to_markdown, build_obsidian_clipper_markdown, google_doc_mobilebasic_url, is_google_doc_editor_shell, detect_x_short_link_post, and wayback_page_url
+ * [POS]: Unified 3-layer web content extraction engine in ext/sip-native (Layer 0 site-specific extractors -> Layer 1 pure-Rust HTML5 dom_smoothie -> Layer 2 macOS offscreen WKWebView + embedded Defuddle -> polite Wayback fallback) with Pandoc/footnote/MathML protection, Google Docs /mobilebasic, and X short-post auto-expansion
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::state::SipState;
 use crate::wk_cookies::fetch_page_via_wkwebview_with_script;
 use anyhow::{anyhow, Result};
+use chrono::{DateTime, Utc};
 use dom_query::Document;
 use dom_smoothie::{Config, Readability};
 use flate2::read::GzDecoder;
 use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use regex::Regex;
 use reqwest::Url;
 use std::io::Read;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const DEFUDDLE_JS_GZ: &[u8] = include_bytes!("../assets/sip-defuddle.js.gz");
 static DEFUDDLE_JS: OnceLock<String> = OnceLock::new();
 
 const DESKTOP_SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
+const WAYBACK_UA: &str = "Sip/1.0 (+https://sip.qiaomu.ai)";
+const MATH_PLACEHOLDER: &str = "\u{E000}";
+const SIP_ANCHOR_PREFIX: &str = "#sip-anchor:";
+const X_SHORT_POST_MAX_WORDS: usize = 80;
+const WAYBACK_MIN_INTERVAL: Duration = Duration::from_secs(12);
+const WAYBACK_MAX_PER_MIN: u32 = 5;
+
+#[derive(Default)]
+struct WaybackState {
+    last_request_at: Option<Instant>,
+    window_minute: i64,
+    window_count: u32,
+    paused_until: Option<Instant>,
+    paused_reason: Option<&'static str>,
+}
+
+static WAYBACK_GATE: Lazy<Mutex<WaybackState>> = Lazy::new(|| Mutex::new(WaybackState::default()));
+
+#[derive(Clone, Debug)]
+pub struct XShortLinkPost {
+    pub quote_html: String,
+    pub quote_markdown: String,
+    pub shared_url: String,
+    pub fallback_post_html: String,
+    pub title: String,
+    pub byline: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct ExtractedArticle {
@@ -90,8 +120,75 @@ fn is_placeholder_src(src: &str) -> bool {
 }
 
 /// Normalizes a parsed DOM in place: hydrates lazy images, resolves relative URLs,
-/// removes script/style/chrome noise, and strips analytics attributes.
+/// protects Pandoc table headers, footnote anchors, and MathML formulas, removes chrome images & noise.
 fn preprocess_document(doc: &Document, base: Option<&Url>) {
+    static CHROME_IMG_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)\b(icon|logo|avatar|emoji|badge|toggle|share|social|sprite)\b").unwrap()
+    });
+    static MW_ALIGN_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"mwe-math-columnalign-([lrc])\b").unwrap());
+
+    // 0a. Strip non-<figure> site chrome images (logos, avatars, theme toggles, share buttons)
+    for node in doc.select("img, picture").iter() {
+        if node.ancestors(None).is("figure") {
+            continue;
+        }
+        let cls = node.attr("class").map(|v| v.to_string()).unwrap_or_default();
+        let parent_cls = node
+            .parent()
+            .attr("class")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let alt = node.attr("alt").map(|v| v.to_string()).unwrap_or_default();
+        let combined = format!("{cls} {parent_cls} {alt}");
+        if CHROME_IMG_RE.is_match(&combined) {
+            node.remove();
+        }
+    }
+
+    // 0b. Preserve legacy <a name="..."> footnote targets through extractors
+    for a in doc.select("a[name]:not([href])").iter() {
+        if let Some(name) = a.attr("name") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                a.set_attr("href", &format!("{SIP_ANCHOR_PREFIX}{trimmed}"));
+            }
+        }
+    }
+
+    // 0c. Protect Pandoc / academic table header rows from extractors stripping `.header`
+    for cell in doc
+        .select("table thead.header, table tr.header, table th.header, table td.header")
+        .iter()
+    {
+        cell.remove_class("header");
+    }
+
+    // 0d. Protect Wikipedia MathML column alignment and empty formula spacer elements
+    for mtd in doc.select("mtd[class*=\"mwe-math-columnalign-\"]").iter() {
+        if let Some(cls) = mtd.attr("class") {
+            if let Some(cap) = MW_ALIGN_RE.captures(&cls) {
+                let side = match cap.get(1).map(|m| m.as_str()) {
+                    Some("l") => "left",
+                    Some("r") => "right",
+                    Some("c") => "center",
+                    _ => "",
+                };
+                if !side.is_empty() {
+                    mtd.set_attr("columnalign", side);
+                }
+            }
+        }
+    }
+    for el in doc.select("math *").iter() {
+        if el.ancestors(None).is("annotation, annotation-xml") {
+            continue;
+        }
+        if el.children().is_empty() && el.text().trim().is_empty() {
+            el.set_text(MATH_PLACEHOLDER);
+        }
+    }
+
     // 1. Hydrate lazy-loaded images before Readability / site extractors run
     for img in doc.select("img").iter() {
         let current = img.attr("src").map(|v| v.to_string()).unwrap_or_default();
@@ -122,7 +219,11 @@ fn preprocess_document(doc: &Document, base: Option<&Url>) {
     // 2. Resolve relative href on links
     for a in doc.select("a[href]").iter() {
         if let Some(href) = a.attr("href") {
-            let resolved = resolve_url(base, &href);
+            let raw = href.to_string();
+            if raw.starts_with(SIP_ANCHOR_PREFIX) {
+                continue;
+            }
+            let resolved = resolve_url(base, &raw);
             if !resolved.is_empty() {
                 a.set_attr("href", &resolved);
             }
@@ -148,9 +249,119 @@ fn preprocess_document(doc: &Document, base: Option<&Url>) {
     }
 }
 
-/// Cleans extracted fragment HTML: resolves URLs, removes empty containers and noisy data-* attrs.
+fn escape_html_attr(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Cleans extracted fragment HTML: resolves URLs, restores footnote anchors, tidies layout tables
+/// and duplicate captions, sanitizes MathML to presentation MathML, and wraps wide formulas.
 fn postprocess_fragment_html(fragment: &str, base: Option<&Url>) -> String {
-    let doc = Document::from(fragment);
+    let cleaned_placeholder = fragment.replace(MATH_PLACEHOLDER, "");
+    let doc = Document::from(cleaned_placeholder.as_str());
+
+    // Restore preserved <a href="#sip-anchor:foo"> back into <a id="foo">
+    for a in doc.select("a[href^=\"#sip-anchor:\"]").iter() {
+        if let Some(href) = a.attr("href") {
+            if let Some(anchor_name) = href.strip_prefix(SIP_ANCHOR_PREFIX) {
+                let clean = anchor_name.trim();
+                if !clean.is_empty() {
+                    a.set_attr("id", clean);
+                    a.remove_attr("href");
+                }
+            }
+        }
+    }
+
+    // Collapse single-row presentation layout tables into plain block divs
+    for table in doc.select("table[role=\"presentation\"]").iter() {
+        let rows = table.select("tr");
+        if rows.length() == 1 {
+            let mut blocks = String::new();
+            for cell in table.select("td, th").iter() {
+                let inner = cell.inner_html().to_string();
+                if !inner.trim().is_empty() {
+                    blocks.push_str(&format!("<div>{inner}</div>"));
+                }
+            }
+            if !blocks.is_empty() {
+                table.replace_with_html(blocks);
+            }
+        }
+    }
+
+    // Remove <p> immediately following <figure> if it repeats the <figcaption> text
+    for fig in doc.select("figure").iter() {
+        let cap_text = plain_text_from_html(&fig.select("figcaption").inner_html());
+        if cap_text.is_empty() {
+            continue;
+        }
+        if let Some(node) = fig.nodes().first() {
+            let mut sib = node.next_sibling();
+            while let Some(s) = sib {
+                if s.is_element() {
+                    let s_sel = dom_query::Selection::from(s);
+                    if s_sel.is("p") {
+                        let p_text = plain_text_from_html(&s_sel.inner_html());
+                        if !p_text.is_empty() && p_text == cap_text {
+                            s_sel.remove();
+                        }
+                    }
+                    break;
+                }
+                sib = s.next_sibling();
+            }
+        }
+    }
+
+    // Remove <li> holding only a single tiny unlabelled icon <img>
+    for li in doc.select("li").iter() {
+        if !li.text().trim().is_empty() {
+            continue;
+        }
+        let imgs = li.select("img");
+        if imgs.length() == 1 {
+            let alt = imgs.attr("alt").map(|v| v.trim().to_string()).unwrap_or_default();
+            let w = imgs.attr("width").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+            let h = imgs.attr("height").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+            if alt.is_empty() && ((w > 0 && w <= 32) || (h > 0 && h <= 32)) {
+                li.remove();
+            }
+        }
+    }
+
+    // Sanitize MathML to presentation MathML and wrap block / long inline formulas for scrolling
+    doc.select("math annotation-xml, math mglyph, math maction, math script, math a").remove();
+    for el in doc.select("math *").iter() {
+        el.remove_attrs(&["id", "style", "class"]);
+        let on_attrs: Vec<String> = el
+            .attrs()
+            .into_iter()
+            .map(|a| a.name.local.to_string())
+            .filter(|n| n.to_ascii_lowercase().starts_with("on"))
+            .collect();
+        for name in on_attrs {
+            el.remove_attr(&name);
+        }
+    }
+    for math in doc.select("math").iter() {
+        if math.ancestors(None).is("span[data-formula]") {
+            continue;
+        }
+        math.remove_attrs(&["id", "style", "class"]);
+        let is_block = math
+            .attr("display")
+            .map(|v| v.trim().eq_ignore_ascii_case("block"))
+            .unwrap_or(false);
+        let text_len = math.text().trim().chars().count();
+        if is_block || text_len > 40 {
+            let outer = math.html().to_string();
+            math.replace_with_html(format!("<span data-formula=\"true\">{outer}</span>"));
+        }
+    }
+
     for img in doc.select("img").iter() {
         if let Some(src) = img.attr("src") {
             let resolved = resolve_url(base, &src);
@@ -176,6 +387,212 @@ fn postprocess_fragment_html(fragment: &str, base: Option<&Url>) -> String {
     } else {
         doc.html().to_string().trim().to_string()
     }
+}
+
+/// Maps a Google Docs editor/share URL to its plain HTML `/mobilebasic` endpoint.
+pub fn google_doc_mobilebasic_url(url: &str) -> Option<String> {
+    static RE_GDOC: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"^https://docs\.google\.com/document/(?:u/\d+/)?d/([\w-]{25,})").unwrap()
+    });
+    let caps = RE_GDOC.captures(url.trim())?;
+    let doc_id = caps.get(1)?.as_str();
+    Some(format!("https://docs.google.com/document/d/{doc_id}/mobilebasic"))
+}
+
+/// Detects the Google Docs canvas editor shell (`kix-appview`) which holds no readable body text.
+pub fn is_google_doc_editor_shell(html: &str) -> bool {
+    html.contains("kix-appview")
+}
+
+/// Builds a Wayback Machine `id_` (unrewritten original) snapshot URL.
+pub fn wayback_page_url(url: &str, ts: DateTime<Utc>) -> String {
+    format!("https://web.archive.org/web/{}id_/{url}", ts.format("%Y%m%d%H%M%S"))
+}
+
+fn is_private_or_local_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return true;
+    };
+    match parsed.host_str().map(|h| h.to_ascii_lowercase()) {
+        None => true,
+        Some(h) if h == "localhost" || h.ends_with(".local") || h == "127.0.0.1" || h == "::1" => true,
+        Some(h) => {
+            if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+                ip.is_private() || ip.is_loopback() || ip.is_link_local()
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn try_reserve_wayback_slot() -> Result<Duration, &'static str> {
+    let now = Instant::now();
+    let minute = Utc::now().timestamp() / 60;
+    let mut gate = WAYBACK_GATE.lock();
+    if let Some(until) = gate.paused_until {
+        if now < until {
+            return Err(gate.paused_reason.unwrap_or("Wayback Machine 冷却中"));
+        }
+        gate.paused_until = None;
+        gate.paused_reason = None;
+    }
+    if gate.window_minute != minute {
+        gate.window_minute = minute;
+        gate.window_count = 0;
+    }
+    if gate.window_count >= WAYBACK_MAX_PER_MIN {
+        return Err("Wayback Machine 请求频率已达上限");
+    }
+    let wait = gate
+        .last_request_at
+        .map(|last| WAYBACK_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(last)))
+        .unwrap_or(Duration::ZERO);
+    gate.window_count += 1;
+    gate.last_request_at = Some(now + wait);
+    Ok(wait)
+}
+
+fn record_wayback_pause(blocked: bool) {
+    let mut gate = WAYBACK_GATE.lock();
+    let dur = if blocked {
+        Duration::from_secs(60 * 60)
+    } else {
+        Duration::from_secs(2 * 60)
+    };
+    gate.paused_until = Some(Instant::now() + dur);
+    gate.paused_reason = Some(if blocked {
+        "Wayback Machine 连接被拒绝，已暂停 1 小时"
+    } else {
+        "Wayback Machine 返回 429，已暂停 2 分钟"
+    });
+}
+
+fn is_x_status_url(url: &str) -> bool {
+    static RE_STATUS: Lazy<Regex> = Lazy::new(|| Regex::new(r"^/\w+/status(?:es)?/\d+").unwrap());
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let on_x = host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com");
+    on_x && RE_STATUS.is_match(parsed.path())
+}
+
+fn is_internal_x_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return true;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com")
+        || host == "t.co"
+        || host.ends_with(".t.co")
+        || host == "pic.x.com"
+}
+
+/// Detects a short X/Twitter post (<= 80 words outside links) that shares exactly one external link.
+pub fn detect_x_short_link_post(raw_html: &str, url: &str) -> Option<XShortLinkPost> {
+    if !is_x_status_url(url) {
+        return None;
+    }
+    let doc = Document::from(raw_html);
+    let mut target_text_node = None;
+    let mut target_article = None;
+    for art in doc.select("article").iter() {
+        let has_permalink = art
+            .select("a[aria-current=\"page\"][href*=\"/status/\"]")
+            .exists();
+        if has_permalink {
+            let text_el = art.select("div[dir=\"auto\"][lang]");
+            if text_el.exists() {
+                target_text_node = Some(text_el);
+                target_article = Some(art);
+                break;
+            }
+        }
+    }
+    let text_sel = target_text_node?;
+    let article_sel = target_article?;
+
+    let mut external_links: Vec<String> = Vec::new();
+    let mut link_words = 0usize;
+    for a in text_sel.select("a[href]").iter() {
+        let title_attr = a.attr("title").map(|v| v.trim().to_string()).unwrap_or_default();
+        let href_attr = a.attr("href").map(|v| v.trim().to_string()).unwrap_or_default();
+        let real = if title_attr.starts_with("http://") || title_attr.starts_with("https://") {
+            title_attr
+        } else {
+            href_attr
+        };
+        link_words += a.text().split_whitespace().count();
+        if real.starts_with("http://") || real.starts_with("https://") {
+            if !is_internal_x_url(&real) && !external_links.contains(&real) {
+                external_links.push(real);
+            }
+        }
+    }
+    if external_links.len() != 1 {
+        return None;
+    }
+    let post_text = text_sel.text().to_string();
+    let total_words = post_text.split_whitespace().count();
+    if total_words.saturating_sub(link_words) > X_SHORT_POST_MAX_WORDS {
+        return None;
+    }
+
+    let handle = article_sel
+        .select("a[aria-current=\"page\"][href*=\"/status/\"]")
+        .attr("href")
+        .and_then(|h| h.split('/').nth(1).map(ToString::to_string))
+        .or_else(|| {
+            Url::parse(url)
+                .ok()
+                .and_then(|u| u.path().split('/').nth(1).map(ToString::to_string))
+        })
+        .unwrap_or_default();
+    let byline = if handle.is_empty() {
+        None
+    } else {
+        Some(format!("@{handle}"))
+    };
+    let clean_text = post_text.trim().to_string();
+    let esc_text = escape_html_attr(&clean_text);
+    let esc_url = escape_html_attr(url);
+    let footer = if handle.is_empty() {
+        format!("<a href=\"{esc_url}\">原推文 on X</a>")
+    } else {
+        format!("<a href=\"{esc_url}\">@{handle} on X</a>", handle = escape_html_attr(&handle))
+    };
+    let quote_html = format!("<blockquote><p>{esc_text}</p><footer>{footer}</footer></blockquote><hr/>");
+    let quote_markdown = format!("> {clean_text}\n>\n> — [{label}]({url})\n\n---\n\n", label = byline.as_deref().unwrap_or("X"));
+
+    let mut fallback_post_html = format!("<p>{esc_text}</p>");
+    for img in article_sel.select("img[src]").iter() {
+        if let Some(src) = img.attr("src") {
+            let s = src.to_string();
+            if s.starts_with("http") && !s.contains("profile_images") {
+                fallback_post_html.push_str(&format!("<figure><img src=\"{}\" alt=\"\"/></figure>", escape_html_attr(&s)));
+            }
+        }
+    }
+    let title = byline
+        .as_deref()
+        .map(|h| format!("Post by {h}"))
+        .unwrap_or_else(|| "X Post".to_string());
+
+    Some(XShortLinkPost {
+        quote_html,
+        quote_markdown,
+        shared_url: external_links.remove(0),
+        fallback_post_html,
+        title,
+        byline,
+    })
 }
 
 fn plain_text_from_html(html: &str) -> String {
@@ -304,9 +721,45 @@ pub fn html_to_markdown(html: &str) -> String {
 
 /// Pure-Rust HTML5 DOM extraction (Layer 0 site-specific -> Layer 1 dom_smoothie).
 pub fn extract_from_html(raw_html: &str, url: &str) -> Result<ExtractedArticle> {
+    if is_google_doc_editor_shell(raw_html) {
+        return Err(anyhow!(
+            "检测到 Google Docs 画布编辑壳，无法直接提取正文；请使用公开分享链接（/mobilebasic）或通过浏览器扩展剪藏"
+        ));
+    }
     let base = Url::parse(url).ok();
     let doc = Document::from(raw_html);
     preprocess_document(&doc, base.as_ref());
+
+    // Special path: Google Docs /mobilebasic plain HTML
+    if url.contains("docs.google.com/document/") && raw_html.contains("doc-content") {
+        let node = doc.select(".doc-content, #contents");
+        if node.exists() {
+            let content_html = postprocess_fragment_html(&node.inner_html(), base.as_ref());
+            let text_content = plain_text_from_html(&content_html);
+            if text_content.chars().count() >= 10 {
+                let raw_title = doc.select("title").text().to_string();
+                let title = raw_title
+                    .trim()
+                    .strip_suffix(" - Google Docs")
+                    .unwrap_or(raw_title.trim())
+                    .to_string();
+                let content_markdown = html_to_markdown(&content_html);
+                return Ok(ExtractedArticle {
+                    url: url.to_string(),
+                    title: if title.is_empty() { url.to_string() } else { title },
+                    byline: None,
+                    site_name: Some("Google Docs".to_string()),
+                    excerpt: None,
+                    published_time: None,
+                    lead_image: None,
+                    content_html,
+                    content_markdown,
+                    text_content,
+                    engine: "google-doc".to_string(),
+                });
+            }
+        }
+    }
 
     // Layer 0: Site-specific extractor
     if let Some(extracted) = try_site_specific_extractor(&doc, url, base.as_ref()) {
@@ -453,16 +906,94 @@ async fn extract_via_wkwebview_defuddle(url: &str) -> Result<ExtractedArticle> {
     })
 }
 
+async fn fetch_via_wayback(state: &SipState, url: &str) -> Result<ExtractedArticle> {
+    if is_private_or_local_url(url) || google_doc_mobilebasic_url(url).is_some() {
+        return Err(anyhow!("跳过 Wayback 回源"));
+    }
+    let wait = try_reserve_wayback_slot().map_err(|r| anyhow!("{r}"))?;
+    if !wait.is_zero() && wait <= Duration::from_secs(15) {
+        tokio::time::sleep(wait).await;
+    } else if wait > Duration::from_secs(15) {
+        return Err(anyhow!("Wayback Machine 队列繁忙，请稍后再试"));
+    }
+    let wb_url = wayback_page_url(url, Utc::now());
+    let resp = match state
+        .http()
+        .get(&wb_url)
+        .header("User-Agent", WAYBACK_UA)
+        .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if e.is_connect() {
+                record_wayback_pause(true);
+            }
+            return Err(anyhow!("Wayback 请求失败：{e}"));
+        }
+    };
+    if resp.status().as_u16() == 429 {
+        record_wayback_pause(false);
+        return Err(anyhow!("Wayback Machine 返回 429，已暂停"));
+    }
+    if !resp.status().is_success() {
+        return Err(anyhow!("Wayback 快照不可用（HTTP {}）", resp.status().as_u16()));
+    }
+    let bytes = resp.bytes().await?;
+    if bytes.len() > 6 * 1024 * 1024 {
+        return Err(anyhow!("Wayback 页面过大"));
+    }
+    let html = String::from_utf8_lossy(&bytes).into_owned();
+    let mut art = extract_from_html(&html, url)?;
+    art.engine = format!("wayback-{}", art.engine);
+    Ok(art)
+}
+
 /// Full 3-layer extraction pipeline:
-/// HTTP fetch -> Layer 0 (site-specific) / Layer 1 (dom_smoothie) -> Layer 2 (WKWebView + Defuddle) fallback.
+/// Google Docs `/mobilebasic` | HTTP fetch -> X short-link expansion -> Layer 0/1 -> Layer 2 (WKWebView + Defuddle) -> polite Wayback fallback.
 pub async fn fetch_and_extract_article(
     state: &SipState,
     url: &str,
     allow_wkwebview_fallback: bool,
 ) -> Result<ExtractedArticle> {
+    Box::pin(fetch_and_extract_article_inner(state, url, allow_wkwebview_fallback, 0)).await
+}
+
+async fn fetch_and_extract_article_inner(
+    state: &SipState,
+    url: &str,
+    allow_wkwebview_fallback: bool,
+    depth: u8,
+) -> Result<ExtractedArticle> {
     let trimmed = url.trim();
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err(anyhow!("无效的文章链接"));
+    }
+
+    // Dedicated Google Docs `/mobilebasic` path (never fall back to Wayback)
+    if let Some(mb_url) = google_doc_mobilebasic_url(trimmed) {
+        let resp = state
+            .http()
+            .get(&mb_url)
+            .header("User-Agent", DESKTOP_SAFARI_UA)
+            .send()
+            .await?;
+        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            return Err(anyhow!(
+                "该 Google Doc 未公开分享，请设为「知道链接的任何人可查看」或通过浏览器扩展直接剪藏当前页面"
+            ));
+        }
+        let resp = resp.error_for_status()?;
+        let html = resp.text().await?;
+        if !html.contains("doc-content") {
+            return Err(anyhow!(
+                "该 Google Doc 未公开分享，请设为「知道链接的任何人可查看」或通过浏览器扩展直接剪藏当前页面"
+            ));
+        }
+        let mut art = extract_from_html(&html, &mb_url)?;
+        art.url = trimmed.to_string();
+        return Ok(art);
     }
 
     let http_attempt: Result<ExtractedArticle> = async {
@@ -484,6 +1015,40 @@ pub async fn fetch_and_extract_article(
             return Err(anyhow!("页面内容过大"));
         }
         let html = String::from_utf8_lossy(&bytes).into_owned();
+
+        // Short X post sharing a single external article: expand & quote original post on top
+        if depth == 0 {
+            if let Some(x_post) = detect_x_short_link_post(&html, &final_url) {
+                if let Ok(mut linked) = Box::pin(fetch_and_extract_article_inner(
+                    state,
+                    &x_post.shared_url,
+                    allow_wkwebview_fallback,
+                    1,
+                ))
+                .await
+                {
+                    linked.content_html = format!("{}{}", x_post.quote_html, linked.content_html);
+                    linked.content_markdown = format!("{}{}", x_post.quote_markdown, linked.content_markdown);
+                    linked.engine = format!("x-expanded-{}", linked.engine);
+                    return Ok(linked);
+                }
+                let text_content = plain_text_from_html(&x_post.fallback_post_html);
+                return Ok(ExtractedArticle {
+                    url: final_url,
+                    title: x_post.title,
+                    byline: x_post.byline,
+                    site_name: Some("X".to_string()),
+                    excerpt: Some(text_content.chars().take(200).collect()),
+                    published_time: None,
+                    lead_image: None,
+                    content_markdown: html_to_markdown(&x_post.fallback_post_html),
+                    content_html: x_post.fallback_post_html,
+                    text_content,
+                    engine: "x-post".to_string(),
+                });
+            }
+        }
+
         extract_from_html(&html, &final_url)
     }
     .await;
@@ -503,6 +1068,11 @@ pub async fn fetch_and_extract_article(
             if allow_wkwebview_fallback {
                 if let Ok(wk_art) = extract_via_wkwebview_defuddle(trimmed).await {
                     return Ok(wk_art);
+                }
+            }
+            if depth == 0 {
+                if let Ok(wb_art) = fetch_via_wayback(state, trimmed).await {
+                    return Ok(wb_art);
                 }
             }
             Err(http_err)
@@ -628,5 +1198,81 @@ mod tests {
         assert_eq!(extracted.title, "深度实测：本地优先阅读器");
         assert_eq!(extracted.byline.as_deref(), Some("向阳乔木"));
         assert!(extracted.content_html.contains("https://mmbiz.qpic.cn/mmbiz_png/example/640?wx_fmt=png"));
+    }
+
+    #[test]
+    fn preprocess_protects_pandoc_headers_anchors_and_mathml() {
+        let html = r#"<!doctype html>
+        <html><body>
+          <article>
+            <p>Academic table test with enough body text to pass readability thresholds comfortably for extraction.</p>
+            <a name="fn1"></a>
+            <table><thead><tr class="header"><th>Metric</th><th>Score</th></tr></thead><tbody><tr><td>F1</td><td>0.92</td></tr></tbody></table>
+            <math display="block" id="eq1" style="color:red"><mtd class="mwe-math-columnalign-l"></mtd><mi>x</mi><mo>=</mo><mn>1</mn><annotation-xml><svg></svg></annotation-xml></math>
+            <figure><img src="https://example.com/fig.png" alt="Figure 1" /><figcaption>Caption text</figcaption></figure>
+            <p>Caption text</p>
+            <img class="site-logo" src="https://example.com/logo.png" alt="Logo" />
+          </article>
+        </body></html>"#;
+        let doc = Document::from(html);
+        let base = Url::parse("https://gwern.net/paper").ok();
+        preprocess_document(&doc, base.as_ref());
+        assert!(!doc.select("tr.header").exists(), "pandoc tr.header class must be removed");
+        assert!(doc.select("a[href=\"#sip-anchor:fn1\"]").exists(), "a[name] must be protected");
+        assert!(doc.select("mtd[columnalign=\"left\"]").exists(), "wikipedia math alignment must persist");
+        assert!(!doc.select("img.site-logo").exists(), "chrome logo outside figure must be stripped");
+
+        let post = postprocess_fragment_html(&doc.select("article").inner_html(), base.as_ref());
+        assert!(!post.contains(MATH_PLACEHOLDER), "placeholder must be stripped");
+        assert!(post.contains("id=\"fn1\""), "footnote anchor id must be restored");
+        assert!(post.contains("data-formula=\"true\""), "block math must be wrapped in scrollable span");
+        assert!(!post.contains("annotation-xml"), "annotation-xml must be sanitized out");
+        assert!(!post.contains("style=\"color:red\""), "math inline style must be stripped");
+        assert_eq!(post.matches("Caption text").count(), 1, "duplicate caption paragraph must be dropped");
+    }
+
+    #[test]
+    fn google_doc_helpers_and_editor_shell_detection() {
+        let mb = google_doc_mobilebasic_url("https://docs.google.com/document/u/0/d/1AbCdEfGhIjKlMnOpQrStUvWxYz12345/edit");
+        assert_eq!(mb.as_deref(), Some("https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz12345/mobilebasic"));
+        assert!(google_doc_mobilebasic_url("https://example.com/doc").is_none());
+        assert!(is_google_doc_editor_shell("<div class='kix-appview'></div>"));
+        let err = extract_from_html("<div class='kix-appview'>canvas</div>", "https://docs.google.com/document/d/12345/edit");
+        assert!(err.is_err());
+
+        let ok = extract_from_html(
+            "<html><head><title>Design Notes - Google Docs</title></head><body><div class='doc-content'><p>Readable Google Doc body content extracted cleanly from mobilebasic.</p></div></body></html>",
+            "https://docs.google.com/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz12345/mobilebasic",
+        ).unwrap();
+        assert_eq!(ok.engine, "google-doc");
+        assert_eq!(ok.title, "Design Notes");
+    }
+
+    #[test]
+    fn detects_short_x_post_with_single_external_link() {
+        let html = r#"<html><body>
+          <article>
+            <a aria-current="page" href="/vista8/status/1234567890">time</a>
+            <div dir="auto" lang="en">Great deep dive on local-first software <a href="https://t.co/xyz" title="https://inkandswitch.com/local-first/">inkandswitch.com</a></div>
+          </article>
+        </body></html>"#;
+        let post = detect_x_short_link_post(html, "https://x.com/vista8/status/1234567890").unwrap();
+        assert_eq!(post.shared_url, "https://inkandswitch.com/local-first/");
+        assert!(post.quote_html.contains("<blockquote>"));
+        assert_eq!(post.byline.as_deref(), Some("@vista8"));
+    }
+
+    #[test]
+    fn wayback_url_and_private_host_guard() {
+        let dt = chrono::DateTime::parse_from_rfc3339("2026-12-01T08:09:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            wayback_page_url("https://example.com/post", dt),
+            "https://web.archive.org/web/20261201080910id_/https://example.com/post"
+        );
+        assert!(is_private_or_local_url("http://127.0.0.1:41937/mcp"));
+        assert!(is_private_or_local_url("http://localhost:3000"));
+        assert!(!is_private_or_local_url("https://example.com/article"));
     }
 }

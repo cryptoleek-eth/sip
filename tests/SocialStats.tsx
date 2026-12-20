@@ -21,7 +21,6 @@ let sipCfg: SipSettings = {
   showVocab: true,
   showSocial: true,
   showStats: true,
-  rsshubBaseUrl: "https://rsshub.app",
   listDensity: "comfortable",
   showThumbnails: true,
   showSummary: true,
@@ -467,7 +466,6 @@ sipApi.subscribeSocial = async (input, title, group) => {
 };
 let socialCfgState = {
   showSocial: true,
-  rsshubBaseUrl: "https://rsshub.app",
   weiboCookieConfigured: false,
   weiboCookieMask: "",
   twitterApiConfigured: false,
@@ -479,12 +477,6 @@ let socialCfgState = {
   xCircuitOpen: true,
   xCircuitRemainingSecs: 2400,
   xCircuitReason: "X 触发限流（HTTP 429），已自动熔断暂停 60 分钟保护小号",
-  rsshubKeyConfigured: false,
-  rsshubKeyMask: "",
-  presets: [
-    { label: "RSSHub 官方", url: "https://rsshub.app" },
-    { label: "本地 Docker", url: "http://127.0.0.1:1200" },
-  ],
 };
 sipApi.getSocialConfig = async () => ({ ...socialCfgState });
 sipApi.saveSocialConfig = async (patch) => {
@@ -566,6 +558,9 @@ sipApi.logoutSocialCookie = async (platform) => {
   }
   return { ok: true, clearedCookies: 2, config: { ...socialCfgState } };
 };
+sipApi.clearSocialWebview = async () => ({ ok: true, clearedCookies: 0 });
+sipApi.openNativeSocialLogin = async () => ({ ok: true });
+sipApi.closeNativeSocialLogin = async () => ({ ok: true });
 sipApi.previewSocial = async (input, title) => ({
   feedUrl: input,
   title: title || "向阳乔木",

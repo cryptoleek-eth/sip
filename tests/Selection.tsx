@@ -1,9 +1,11 @@
 /**
- * [INPUT]: 选文工具栏和三类合成选文。内存替换翻译与写入。
+ * [INPUT]: 静态引入 firstTouch 和 briefingVideo 供原生测试解包。选文工具栏和三类合成选文。内存替换翻译与写入。
  * [OUTPUT]: 原生浮条、翻译弹窗和可核对的入库结果。
  * [POS]: 隔离用户收藏，供 Selection.test.tsx 验证。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import "../src/store/firstTouch";
+import "../src/store/briefingVideo";
 import {mount,Overlay,signal,Text,View} from "nsh";
 import {Window} from "nsh/desktop";
 import {sipApi} from "../src/api/client";

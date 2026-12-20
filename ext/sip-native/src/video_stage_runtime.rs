@@ -1,7 +1,7 @@
 /**
- * [INPUT]: depends on crate::video_prompt::{VideoAssetMeta, VideoDirectorPlan}, serde_json
- * [OUTPUT]: exports resolve_palette_tokens, wrap_stage_html_with_runtime, and build_fallback_stage_html
- * [POS]: Deterministic HTML5/SVG/Canvas runtime injector providing 6 curated editorial color palettes, SipStage cinematic primitives + chart/compare/flow components, film-grain overlay, and word-by-word kinetic bilingual subtitle HUD for ext/sip-native/src/video_gen.rs
+ * [INPUT]: video_prompt 提供素材绑定和取景要求。video_captions 提供双语时间窗。预检给出本稿角标配色。
+ * [OUTPUT]: 注入跨镜轨迹、配音时钟、完整取景、画布文字校正、字幕和单帧恢复。illustrate 记录补画镜号。
+ * [POS]: video_storyboard.js 补画指定镜头。未选中的镜头仍调用原作者时间轴。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::video_prompt::{VideoAssetMeta, VideoDirectorPlan};
@@ -111,17 +111,31 @@ pub fn resolve_palette_tokens(plan: &VideoDirectorPlan) -> &'static PaletteToken
     &MASTER_PALETTES[3] // noir-cinema safe default
 }
 
-/// Injects local font `@font-face`, curated palette CSS vars, film grain layer,
-/// `window.SipStage` motion + visualization components, and word-by-word kinetic subtitle HUD.
+/// 编排、复检、字幕共用同一条底部安全线。
+pub(crate) fn bottom_safe_px(w: u32, h: u32, visible: bool, bilingual: bool) -> u32 {
+    let fraction = match (visible, h > w, bilingual) {
+        (false, _, _) => 0.,
+        (true, true, true) => 0.21,
+        (true, true, false) => 0.16,
+        (true, false, true) => 0.19,
+        (true, false, false) => 0.14,
+    };
+    (h as f64 * fraction) as u32
+}
+
+/// 在作者脚本运行前安装舞台工具，画面就绪后挂载字幕和取景保护。
 pub fn wrap_stage_html_with_runtime(
     raw_html: &str,
     plan: &VideoDirectorPlan,
+    assets: &[VideoAssetMeta],
     width: u32,
     height: u32,
     total_duration: f64,
     show_subtitles: bool,
     bilingual: bool,
     has_wenkai_font: bool,
+    has_audio: bool,
+    label_inks: &[serde_json::Value],
 ) -> String {
     let is_portrait = height > width;
     let pal = resolve_palette_tokens(plan);
@@ -131,19 +145,34 @@ pub fn wrap_stage_html_with_runtime(
         ""
     };
 
-    let sub_bottom = if is_portrait {
-        (height as f64 * 0.085) as u32
-    } else {
-        (height as f64 * 0.055) as u32
-    };
+    let sub_bottom = (height as f64 * if is_portrait { 0.064 } else { 0.035 }) as u32;
+    let max_height =
+        bottom_safe_px(width, height, show_subtitles, bilingual).saturating_sub(sub_bottom + 2);
     let primary_px = if is_portrait {
-        ((width as f64) * 0.044).round().clamp(26.0, 46.0) as u32
+        ((width as f64) * 0.050).round().clamp(26.0, 54.0) as u32
     } else {
         ((height as f64) * 0.044).round().clamp(24.0, 44.0) as u32
     };
     let secondary_px = ((primary_px as f64) * 0.64).round().clamp(16.0, 28.0) as u32;
-    let cues_json = serde_json::to_string(&plan.scenes).unwrap_or_else(|_| "[]".to_string());
+    let cues_json = crate::video_captions::stage_cues(plan, has_audio, bilingual);
 
+    let full_images: std::collections::BTreeMap<_, _> = plan
+        .scenes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.keep_whole() && !s.image_refs.is_empty())
+        .filter_map(|(i, s)| {
+            let paths: Vec<_> = assets
+                .iter()
+                .filter(|a| a.local_image() && s.image_refs.contains(&a.id))
+                .map(|a| &a.rel_path)
+                .collect();
+            (!paths.is_empty()).then_some((i, paths))
+        })
+        .collect();
+    let script_data = |v: serde_json::Value| v.to_string().replace('<', r"\u003c");
+    let full_images = script_data(serde_json::json!(full_images));
+    let label_inks = script_data(serde_json::json!(label_inks));
     let head_inject = format!(
         r#"<style id="sip-video-runtime-style">
 {font_face}
@@ -164,6 +193,12 @@ html, body {{
   overflow: hidden !important;
   -webkit-font-smoothing: antialiased;
 }}
+img[data-sip-frame] {{
+  object-fit: contain !important;
+  object-position: center !important;
+  box-sizing: border-box !important;
+  padding: var(--sip-frame-y, 0px) var(--sip-frame-x, 0px) !important;
+}}
 #sip-progress-track {{
   position: fixed;
   top: 0; left: 0; width: 100%; height: 4px;
@@ -182,9 +217,10 @@ html, body {{
   gap: 6px; text-align: center; pointer-events: none; opacity: 0;
 }}
 #sip-sub-pill {{
-  max-width: 92%;
-  padding: 13px 24px;
-  border-radius: 18px;
+  box-sizing: border-box; max-width: 96%; width: max-content;
+  overflow-wrap: anywhere; text-wrap: balance; transform-origin: center bottom;
+  padding: 0.8vmin 1.8vmin;
+  border-radius: 1.1vmin;
   background: rgba(14, 15, 20, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
@@ -195,9 +231,10 @@ html, body {{
   color: #FAF9F6; letter-spacing: 0.02em;
 }}
 .sip-sw {{ display: inline; transition: none; }}
+.sip-unit {{ white-space: nowrap; }}
 .sip-sw-past {{ color: rgba(250, 249, 246, 0.96); }}
-.sip-sw-now {{ color: #FFF8E7; text-shadow: 0 0 14px rgba(245, 165, 71, 0.55); }}
-.sip-sw-next {{ color: rgba(250, 249, 246, 0.44); }}
+.sip-sw-now {{ color: #FFDA89; }}
+.sip-sw-next {{ color: rgba(250, 249, 246, 0.82); }}
 #sip-sub-secondary {{
   margin-top: 4px;
   font-family: 'SF Pro Display', 'Inter', 'PingFang SC', sans-serif;
@@ -250,6 +287,7 @@ html, body {{
 .sip-flow-text {{ font-size: 26px; font-weight: 700; line-height: 1.35; color: var(--sip-fg); }}
 .sip-flow-line {{ width: 3px; height: 22px; margin-left: 44px; background: var(--sip-accent); transform-origin: top center; }}
 </style>
+<script type="application/json" id="sip-video-cues">{cues_json}</script>
 <script id="sip-stage-primitives">
 (function() {{
   if (window.SipStage) return;
@@ -587,6 +625,7 @@ html, body {{
     }}
   }}
   window.SipStage = {{
+    ...({clock})(JSON.parse(document.getElementById('sip-video-cues').textContent)),
     palette: {{ id: '{pid}', bg: '{bg}', surface: '{surface}', fg: '{fg}', muted: '{muted}', accent: '{accent}', accent2: '{accent2}' }},
     clamp01: clamp01, progress: progress, easeOutExpo: easeOutExpo, easeOutBack: easeOutBack,
     spring: spring, stagger: stagger, counter: counter, drawPath: drawPath,
@@ -599,6 +638,7 @@ html, body {{
   }};
 }})();
 </script>"#,
+        clock = include_str!("video_stage_clock.js"),
         pid = pal.id,
         bg = pal.bg,
         surface = pal.surface,
@@ -615,115 +655,51 @@ html, body {{
 <div id="sip-sub-hud"><div id="sip-sub-pill"><div id="sip-sub-primary"></div><div id="sip-sub-secondary"></div></div></div>
 <script id="sip-video-runtime-script">
 (function() {{
-  const CUES = {cues_json};
+  const CUES = JSON.parse(document.getElementById('sip-video-cues').textContent);
   const TOTAL = {total_duration:.4};
   const SHOW_SUBS = {show_subtitles};
-  const BILINGUAL = {bilingual};
-  const userSeek = typeof window.__sipVideoSeek === 'function' ? window.__sipVideoSeek : null;
-  let lastSubText = '';
-  let subTokens = [];
-
-  function tokenizeSubtitle(text) {{
-    const out = [];
-    const re = /([A-Za-z0-9%.\-]+|[，。！？、；：,.!?;:\s]+|[\u4e00-\u9fff]{{1,2}}|.)/g;
-    let m;
-    while ((m = re.exec(text)) !== null) out.push(m[0]);
-    return out.length ? out : [text];
-  }}
-
-  function renderKineticPrimary(pEl, text, ratio) {{
-    if (!pEl) return;
-    if (text !== lastSubText) {{
-      lastSubText = text;
-      subTokens = tokenizeSubtitle(text);
-      pEl.textContent = '';
-      for (let i = 0; i < subTokens.length; i++) {{
-        const sp = document.createElement('span');
-        sp.className = 'sip-sw sip-sw-next';
-        sp.textContent = subTokens[i];
-        pEl.appendChild(sp);
-      }}
-    }}
-    const kids = pEl.childNodes;
-    const total = kids.length;
-    if (total === 0) return;
-    const activeIdx = Math.min(total - 1, Math.floor(Math.max(0, Math.min(0.999, ratio)) * total));
-    for (let i = 0; i < total; i++) {{
-      const el = kids[i];
-      if (!el || !el.className) continue;
-      if (i < activeIdx) el.className = 'sip-sw sip-sw-past';
-      else if (i === activeIdx) el.className = 'sip-sw sip-sw-now';
-      else el.className = 'sip-sw sip-sw-next';
-    }}
-  }}
-
-  function updateHud(t) {{
-    const clamped = Math.max(0, Math.min(TOTAL, Number(t) || 0));
-    const bar = document.getElementById('sip-progress-bar');
-    if (bar && TOTAL > 0) bar.style.width = ((clamped / TOTAL) * 100).toFixed(3) + '%';
-    const hud = document.getElementById('sip-sub-hud');
-    if (!hud) return;
-    if (!SHOW_SUBS || !Array.isArray(CUES) || CUES.length === 0) {{
-      hud.style.opacity = '0';
-      return;
-    }}
-    let active = null;
-    for (let i = 0; i < CUES.length; i++) {{
-      if (clamped >= CUES[i].startSec && clamped <= CUES[i].endSec + 0.05) {{ active = CUES[i]; break; }}
-    }}
-    if (!active) active = CUES[CUES.length - 1];
-    const pText = (active.subtitlePrimary || active.narration || active.headline || '').trim();
-    const sText = BILINGUAL ? (active.subtitleSecondary || '').trim() : '';
-    const pEl = document.getElementById('sip-sub-primary');
-    const sEl = document.getElementById('sip-sub-secondary');
-    const dur = Math.max(0.4, (active.endSec - active.startSec) - 0.18);
-    const local = clamped - active.startSec;
-    renderKineticPrimary(pEl, pText, Math.max(0, Math.min(1, local / dur)));
-    if (sEl) {{
-      sEl.textContent = sText;
-      sEl.style.display = sText ? 'block' : 'none';
-    }}
-    if (!pText && !sText) {{ hud.style.opacity = '0'; return; }}
-    const remain = active.endSec - clamped;
-    const fadeIn = Math.min(1, Math.max(0, local / 0.22));
-    const fadeOut = Math.min(1, Math.max(0, remain / 0.22));
-    const op = Math.min(fadeIn, fadeOut);
-    hud.style.opacity = String(op.toFixed(3));
-    hud.style.transform = 'translateY(' + ((1 - fadeIn) * 8).toFixed(1) + 'px)';
-  }}
-
+  const fitImages = ({image_script})({full_images});
+  const fitText = ({text_script});
+  const userSeek = typeof window.__sipVideoSeek === 'function' ? ({seek_script})(fitText(window.__sipVideoSeek, CUES, {label_inks}), CUES) : null;
+  window.__sipStageMissingSeek = !userSeek;
+  const maxHeight = {max_height};
+  {caption_script}
   let lastAutoFitScene = -1;
-  window.__sipVideoSeek = function(t) {{
-    if (userSeek) {{
-      try {{ userSeek(t); }} catch (e) {{ window.__sipLastSeekError = String(e && e.message || e); }}
-    }}
+  if (fitImages) window.__sipRefitImages = () => fitImages(lastAutoFitScene);
+  window.__sipVideoSeek = function(t, fps) {{
+    let adjusted = false;
+    try {{ if (userSeek) adjusted = userSeek(t, fps); }} catch (e) {{ window.__sipLastSeekError = String(e?.message || e) || '无法绘制'; }}
     updateHud(t);
     if (window.SipStage && typeof window.SipStage.autoFit === 'function') {{
       const clamped = Math.max(0, Math.min(TOTAL, Number(t) || 0));
       let sceneIdx = 0;
       if (Array.isArray(CUES)) {{
         for (let i = 0; i < CUES.length; i++) {{
-          if (clamped >= CUES[i].startSec && clamped <= CUES[i].endSec + 0.05) {{ sceneIdx = i; break; }}
+          if (clamped >= CUES[i].startSec && clamped < CUES[i].endSec) {{ sceneIdx = i; break; }}
         }}
       }}
+      if (fitImages) fitImages(sceneIdx);
       if (sceneIdx !== lastAutoFitScene) {{
         lastAutoFitScene = sceneIdx;
         try {{ window.SipStage.autoFit(); }} catch (_) {{}}
       }}
     }}
+    return adjusted;
   }};
-
   window.__sipVideoSeek(0);
 }})();
-</script>"#
+</script>"#,
+        image_script = include_str!("video_stage_media.js"),
+        text_script = include_str!("video_stage_text.js"),
+        seek_script = include_str!("video_stage_seek.js"),
+        caption_script = include_str!("video_caption_hud.js"),
     );
 
     let mut out = raw_html.to_string();
-    if let Some(pos) = out.to_ascii_lowercase().find("</head>") {
-        out.insert_str(pos, &head_inject);
-    } else {
-        out = format!("{head_inject}\n{out}");
-    }
+    let lower = out.to_ascii_lowercase();
+    let head = lower.find("</head>").unwrap_or(0);
+    let before_script = lower[..head].find("<script").unwrap_or(head);
+    out.insert_str(before_script, &head_inject);
     if let Some(pos) = out.to_ascii_lowercase().rfind("</body>") {
         out.insert_str(pos, &body_inject);
     } else {
@@ -732,100 +708,93 @@ html, body {{
     out
 }
 
-/// Deterministic fallback HTML stage if LLM returns malformed HTML, ensuring the pipeline never breaks.
+/// 仅在整片没有可用舞台时绘制所有镜头。
 pub fn build_fallback_stage_html(
     plan: &VideoDirectorPlan,
     assets: &[VideoAssetMeta],
     width: u32,
     height: u32,
 ) -> String {
-    let pal = resolve_palette_tokens(plan);
-    let scenes_json = serde_json::to_string(&plan.scenes).unwrap_or_else(|_| "[]".to_string());
-    let assets_json = serde_json::to_string(assets).unwrap_or_else(|_| "[]".to_string());
-    let title = plan.title.replace('<', "&lt;").replace('>', "&gt;");
-    let archetype = plan.archetype.replace('<', "&lt;").replace('>', "&gt;");
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<style>
-* {{ box-sizing: border-box; }}
-body {{
-  width: {width}px; height: {height}px; margin: 0; overflow: hidden;
-  background: {bg}; color: {fg};
-  font-family: 'LXGW WenKai', 'PingFang SC', sans-serif;
-}}
-#glow {{
-  position: fixed; width: 90%; height: 60%; left: -15%; top: -15%;
-  background: radial-gradient(circle, {accent}33 0%, transparent 70%);
-  pointer-events: none;
-}}
-#stage {{
-  position: relative; width: 100%; height: 100%; padding: 9% 8% 22%;
-  display: flex; flex-direction: column; justify-content: center; gap: 26px;
-}}
-#kicker {{ font-size: 22px; font-weight: 700; letter-spacing: 0.14em; color: {accent}; text-transform: uppercase; }}
-#rule {{ width: 120px; height: 3px; background: {accent}; transform-origin: left center; }}
-#headline {{ font-size: 68px; line-height: 1.18; font-weight: 800; color: {fg}; }}
-#media-frame {{
-  width: 100%; max-height: 44%; border-radius: 22px; overflow: hidden;
-  border: 2px solid {border}; box-shadow: 0 24px 60px rgba(0,0,0,0.32); display: none;
-}}
-#media-frame img {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
-#beat {{ font-size: 30px; line-height: 1.5; color: {muted}; }}
-</style>
-</head>
-<body>
-<div id="glow"></div>
-<div id="stage">
-  <div id="kicker">{archetype} · {title}</div>
-  <div id="rule"></div>
-  <div id="headline"></div>
-  <div id="media-frame"><img id="media-img" src="" alt="" /></div>
-  <div id="quote-box" style="display:none;"></div>
-  <div id="beat"></div>
-</div>
-<script>
-const SCENES = {scenes_json};
-const ASSETS = {assets_json};
-const ASSET_MAP = Object.fromEntries(ASSETS.map(a => [a.id, a]));
-window.__sipVideoSeek = function(t) {{
-  let s = SCENES[0] || {{}};
-  for (let i = 0; i < SCENES.length; i++) {{
-    if (t >= SCENES[i].startSec && t <= SCENES[i].endSec + 0.05) {{ s = SCENES[i]; break; }}
-  }}
-  const dur = Math.max(0.5, (s.endSec || 5) - (s.startSec || 0));
-  const p = Math.max(0, Math.min(1, (t - (s.startSec || 0)) / dur));
-  const enter = window.SipStage ? window.SipStage.easeOutExpo(Math.min(1, p * 3.4)) : Math.min(1, p * 4);
-  const h = document.getElementById('headline');
-  const b = document.getElementById('beat');
-  const rule = document.getElementById('rule');
-  const mf = document.getElementById('media-frame');
-  const mi = document.getElementById('media-img');
-  const qb = document.getElementById('quote-box');
-  h.textContent = s.headline || '';
-  b.textContent = s.narration || s.visualBeat || '';
-  h.style.opacity = String(enter.toFixed(3));
-  h.style.transform = 'translateY(' + ((1 - enter) * 26).toFixed(1) + 'px)';
-  if (rule) rule.style.transform = 'scaleX(' + enter.toFixed(3) + ')';
-  if (s.quoteExcerpt && window.SipStage && window.SipStage.mountPaperQuote) {{
-    window.SipStage.mountPaperQuote(qb, {{ excerpt: s.quoteExcerpt, highlight: s.highlightPhrase || '', sourceLabel: 'EXCERPT · 原文真迹' }}, p);
-  }} else if (qb) {{ qb.style.display = 'none'; }}
-  const firstRef = Array.isArray(s.imageRefs) && s.imageRefs[0] ? ASSET_MAP[s.imageRefs[0]] : null;
-  if (firstRef) {{
-    mf.style.display = 'block';
-    if (mi.getAttribute('src') !== firstRef.relPath) mi.setAttribute('src', firstRef.relPath);
-    mi.style.transform = 'scale(' + (1 + p * 0.08).toFixed(4) + ')';
-  }} else {{ mf.style.display = 'none'; }}
-}};
-</script>
-</body>
-</html>"#,
-        bg = pal.bg,
-        fg = pal.fg,
-        muted = pal.muted,
-        accent = pal.accent,
-        border = pal.border,
+    illustrate(
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>",
+        plan,
+        assets,
+        width,
+        height,
+        None,
     )
+}
+
+/// 局部补画在原稿与运行时字幕之间。其余镜头仍调用原稿的时间轴。
+pub(crate) fn illustrate(
+    raw: &str,
+    plan: &VideoDirectorPlan,
+    assets: &[VideoAssetMeta],
+    width: u32,
+    height: u32,
+    selected: Option<&[usize]>,
+) -> String {
+    let pal = if plan.palette_preset.is_empty() && plan.color_mood.contains("米白纸") {
+        &MASTER_PALETTES[0]
+    } else {
+        resolve_palette_tokens(plan)
+    };
+    let files: std::collections::BTreeMap<_, _> = assets
+        .iter()
+        .filter(|a| {
+            a.local_image()
+                && plan.scenes.iter().enumerate().any(|(i, s)| {
+                    selected.is_none_or(|indices| indices.contains(&i))
+                        && s.image_refs.contains(&a.id)
+                })
+        })
+        .map(|a| (&a.id, &a.rel_path))
+        .collect();
+    let data = serde_json::json!({
+        "width":width,"height":height,"selected":selected,"scenes":plan.scenes,"files":files,
+        "title":plan.title,
+        "palette":{"bg":pal.bg,"fg":pal.fg,"accent":pal.accent,"accent2":pal.accent2,"muted":pal.muted}
+    }).to_string().replace('<',r"\u003c");
+    let drawing = include_str!("video_storyboard.js");
+    let shots = serde_json::json!(selected);
+    let overlay = format!(
+        r#"<canvas id="sip-illustration" width="{width}" height="{height}" style="position:fixed;inset:0;display:none;z-index:99970;pointer-events:none;width:{width}px;height:{height}px"></canvas>
+<script id="sip-local-illustration" data-shots="{shots}">({drawing})({data});</script>"#
+    );
+    let mut out = raw.to_owned();
+    let pos = out
+        .to_ascii_lowercase()
+        .rfind("</body>")
+        .unwrap_or(out.len());
+    out.insert_str(pos, &overlay);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_cutaway_uses_only_bound_assets_and_escapes_script_text() {
+        let mut plan = VideoDirectorPlan::default();
+        plan.scenes.push(crate::video_prompt::VideoScene {
+            narration: "数据 </script><div>".into(),
+            image_refs: vec!["a".into(), "remote".into()],
+            ..Default::default()
+        });
+        let assets = [
+            ("a", "./assets/a.jpg"),
+            ("b", "./assets/b.jpg"),
+            ("remote", "https://example.org/topic.jpg"),
+        ]
+        .map(|(id, src)| VideoAssetMeta {
+            id: id.into(),
+            rel_path: src.into(),
+            ..Default::default()
+        });
+        let html = build_fallback_stage_html(&plan, &assets, 1080, 1920);
+        assert!(html.contains("./assets/a.jpg"));
+        assert!(!html.contains("./assets/b.jpg") && !html.contains("https://example.org"));
+        assert!(!html.contains("</script><div>"));
+        assert_eq!(html.matches("</script>").count(), 1);
+    }
 }

@@ -797,6 +797,9 @@ pub async fn fetch_uploader_show(state: &SipState, mid: &str) -> Result<(Show, V
             show_title: Some(name.clone()),
             deep: false,
             watched_override: None,
+            origin: String::new(),
+            platform: Some("bilibili".into()),
+            content_hash: None,
         });
     }
 
@@ -865,6 +868,9 @@ pub async fn fetch_single_video(state: &SipState, bvid: &str) -> Result<Episode>
         show_title: owner_name.clone(),
         deep: false,
         watched_override: None,
+        origin: "link".into(),
+        platform: Some("bilibili".into()),
+        content_hash: None,
     };
 
     let mut conn = state.subcast.db.lock();

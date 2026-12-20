@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 首次打开从书籍详情读取金句位置。Popup 承载阅读和朗读菜单。FontPicker 提供内置、已导入与本机字体选择并通过 resolveBookWebFont 注入 WKWebView。SelectionBar 复用金句、查词与翻译。传入书页位置和朗读动作。SIP_ACCENT 提供品牌橙。depends on nsh primitives (AudioPlayer, Clipboard, WebView, WebViewRef, cleanup, computed, effect, lifecycle, signal, Text, View), Input from "nsh/base", sipApi, appStore, bookStore, BookReaderInspector, Splitter, SipButton, SipArt, textHighlights, Icons
- * [OUTPUT]: 仅在前台激活态累计阅读秒数，并在切书、窗口失活与退出阅读器时强制刷盘未落库的翻页位置与末尾阅读时长后再触发 WebDAV 同步。exports BookReaderWorkspace immersive native-shell ebook reader with embedded WKWebView book canvas (Foliate/PDF.js/TextBook), Quiet HUD, 12 themes + typography popover, anchored SelectionBar, viewport-decoupled Read-Aloud TTS pill with sentence-level CFI/PDF highlight sync, and 4-tab AI/TOC/Notes/Cards Inspector
+ * [OUTPUT]: 流式电子书按章和百分比显示进度。固定版式使用原始页码。视频单独按书籍 ID、请求 ID 读取 EPUB 当前章，不覆盖问答与选文。仅在前台激活态累计阅读秒数，顶栏阅读计时器默认隐藏（可通过 `bookAppearance.showReadingTimer` 在更多菜单或阅读设置中开关，关闭后后台仍静默累计），并在切书、窗口失活与退出阅读器时强制刷盘未落库的翻页位置与末尾阅读时长后再触发 WebDAV 同步。exports BookReaderWorkspace immersive native-shell ebook reader with embedded WKWebView book canvas (Foliate/PDF.js/TextBook), Quiet HUD, 12 themes + typography popover, anchored SelectionBar, viewport-decoupled Read-Aloud TTS pill with sentence-level CFI/PDF highlight sync, and 4-tab AI/TOC/Notes/Cards Inspector
  * [POS]: Dedicated reading workspace mounted inside SipShell when activeChannel().mode === "book-reader"
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -14,9 +14,11 @@ import { sipTts } from "../utils/ttsController";
 import {
   Clipboard,
   cleanup,
+  colorScheme,
   computed,
   effect,
   lifecycle,
+  openUrl,
   Scroll,
   signal,
   Text,
@@ -28,12 +30,14 @@ import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
+  deleteHighlightById,
   escapeDismissTick,
   highlights,
   inspectorVisible,
   INSPECTOR_MIN_WIDTH,
   inspectorWidth,
   notify,
+  pendingChatFocus,
   saveHighlight,
   sidebarVisible,
   sipSettings,
@@ -163,14 +167,82 @@ export function BookReaderWorkspace() {
   } | null = null;
   let dirtyProgress = false;
   let unflushedSeconds = 0;
+  let videoChapterId = 0;
+  const pendingVideoChapters = new Map<number, { bookId: string; resolve: (text: string) => void }>();
   let pendingChapterResolver: ((text: string) => void) | null = null;
+  const pdfViewMode = signal<"original" | "split" | "reflow" | "translation">("original");
+  const layoutModelBusy = signal(false);
+  const exportingAnnotatedPdf = signal(false);
+  const highlightUndoStack = signal<string[]>([]);
+
+  function switchPdfViewMode(mode: "original" | "split" | "reflow" | "translation") {
+    pdfViewMode.set(mode);
+    postToCanvas({ type: "setPdfViewMode", mode });
+  }
+
+  async function ensurePdfLayoutModel() {
+    if (layoutModelBusy()) return;
+    layoutModelBusy.set(true);
+    notify("正在检查/下载本地深度版面模型（PP-DocLayoutV3 · 67MB）…");
+    try {
+      const res = await sipApi.pdfLayoutModelEnsure();
+      notify(`本地深度版面模型已就绪（${res.name}）`);
+    } catch (e) {
+      notify(`下载版面模型失败：${String(e)}`, "error");
+    } finally {
+      layoutModelBusy.set(false);
+    }
+  }
+
+  async function undoLastHighlight() {
+    const stack = highlightUndoStack();
+    if (!stack.length) {
+      notify("暂无可撤销的批注操作");
+      return;
+    }
+    const targetId = stack[stack.length - 1]!;
+    highlightUndoStack.set(stack.slice(0, -1));
+    try {
+      await deleteHighlightById(targetId);
+      const b = book();
+      if (b) {
+        books.update((list) =>
+          list.map((x) =>
+            x.id === b.id ? { ...x, highlightCount: Math.max(0, x.highlightCount - 1) } : x
+          )
+        );
+      }
+      notify("已撤销最近一次批注");
+    } catch (e) {
+      notify(`撤销失败：${String(e)}`, "error");
+    }
+  }
+
+  function triggerExportAnnotatedPdf() {
+    if (!isPdf() || exportingAnnotatedPdf()) return;
+    exportingAnnotatedPdf.set(true);
+    notify("正在将批注无损写入 PDF 副本…");
+    postToCanvas({ type: "exportAnnotatedPdf", requestId: `pdf-exp-${Date.now()}` });
+  }
   const BOOK_TTS_OWNER = "book-reader";
 
   // ── Core Reader State ──────────────────────────────────────────────────────
   const hudVisible = signal(true);
   const focusMode = signal(false);
   const inspectorTab = signal<"ai" | "toc" | "notes" | "cards">("ai");
+
+  effect(() => {
+    const bookId = book()?.id;
+    const focus = pendingChatFocus();
+    if (!bookId || !focus) return;
+    if (focus === `book:${bookId}`) {
+      inspectorVisible.set(true);
+      inspectorTab.set("ai");
+      pendingChatFocus.set(null);
+    }
+  });
   const isPdf = signal(false);
+  const fixedPages = signal(false);
   const pdfZoom = signal(1.0);
   const toc = signal<BookTocItem[]>([]);
   const bookmarks = signal<BookBookmark[]>([]);
@@ -197,6 +269,7 @@ export function BookReaderWorkspace() {
 
   // ── EPUB3 SMIL Media Overlays & Local Audiobook Read-Along ─────────────────
   const readAlongOpen = signal(false);
+  const requestedNavSubTab = signal<{ tab: "toc" | "bookmarks" | "search"; n: number } | null>(null);
   const smilAvailable = signal(false);
   const smilPlaying = signal(false);
   const smilRate = signal(1.0);
@@ -367,6 +440,7 @@ export function BookReaderWorkspace() {
     chats.set(d.chats);
     currentCfi.set(d.book.lastCfi || "");
     currentPage.set(d.book.lastPage || 1);
+    fixedPages.set(d.book.format === "pdf");
     totalPages.set(d.book.totalPages || 0);
     currentFraction.set(d.book.progressFraction || 0);
     currentChapter.set(d.book.currentChapter || "");
@@ -476,6 +550,10 @@ export function BookReaderWorkspace() {
     const t = escapeDismissTick();
     if (t !== lastEscTick) {
       lastEscTick = t;
+      if (focusMode()) {
+        focusMode.set(false);
+        hudVisible.set(true);
+      }
       aaPopoverOpen.set(false);
       timerPopoverOpen.set(false);
       overflowOpen.set(false);
@@ -572,8 +650,10 @@ export function BookReaderWorkspace() {
       bookAudioState.set(activeBookDetail()?.audioState ?? null);
       isPdf.set(Boolean(msg.isPdf));
       toc.set(Array.isArray(msg.toc) ? (msg.toc as BookTocItem[]) : []);
+      // Foliate 在加载事件中提供章节数，只有固定版式才可把它用作总页数。
+      fixedPages.set(Boolean(msg.isPdf || msg.isFixedLayout));
       const pc = Number(msg.pageCount || 0);
-      if (pc > 0) totalPages.set(pc);
+      if (fixedPages() && pc > 0) totalPages.set(pc);
       const b = book();
       const meta = (msg.metadata || {}) as { title?: string; author?: string; language?: string };
       if (b) {
@@ -655,6 +735,101 @@ export function BookReaderWorkspace() {
           progressTimer = null;
           flushBookReadingSession(false);
         }, 700);
+      }
+      return;
+    }
+    if (type === "undoHighlight") {
+      void undoLastHighlight();
+      return;
+    }
+    if (type === "pdfTranslateBlocks") {
+      const blocks = Array.isArray(msg.blocks)
+        ? (msg.blocks as Array<{ id: string; text: string; kind?: string }>)
+        : [];
+      if (!blocks.length) return;
+      const b = book();
+      const force = Boolean(msg.force);
+      void sipApi
+        .translateBilingualParagraphs(
+          blocks.map((x) => x.text),
+          { force, title: b?.title, author: b?.author }
+        )
+        .then((res) => {
+          const items = blocks.map((blk, idx) => ({
+            id: blk.id,
+            translation: res.translations?.[idx] ?? "",
+          }));
+          postToCanvas({ type: "applyPdfBlockTranslations", items });
+        })
+        .catch((e) => {
+          postToCanvas({
+            type: "applyPdfBlockTranslations",
+            items: blocks.map((blk) => ({ id: blk.id, translation: "" })),
+          });
+          notify(`PDF 段落翻译失败：${String(e)}`, "error");
+        });
+      return;
+    }
+    if (type === "openExternalUrl") {
+      const url = String(msg.url || "").trim();
+      if (/^https?:\/\//i.test(url)) void openUrl(url).catch(() => {});
+      return;
+    }
+    if (type === "annotatedPdfReady") {
+      exportingAnnotatedPdf.set(false);
+      if (msg.error) {
+        notify(`导出带批注 PDF 失败：${String(msg.error)}`, "error");
+        return;
+      }
+      const b = book();
+      const title = `${b?.title || "Sip"}-带批注`;
+      const exportedCount = Number(msg.exported || 0);
+      const skippedCount = Number(msg.skipped || 0);
+      void sipApi
+        .saveAnnotatedPdf(title, String(msg.base64 || ""))
+        .then((res) => {
+          const skipNote = skippedCount > 0 ? `（跳过 ${skippedCount} 条无法定位）` : "";
+          notify(`已保存带批注 PDF（写入 ${exportedCount} 条批注${skipNote}）：${res.path}`);
+        })
+        .catch((e) => {
+          notify(`保存带批注 PDF 失败：${String(e)}`, "error");
+        });
+      return;
+    }
+    if (type === "pdfRegionSelected") {
+      const page = Number(msg.page || currentPage());
+      const cfi = String(msg.cfi || `pdf-page:${page}`);
+      const label = String(msg.label || `[图表区域 · 第 ${page} 页]`);
+      const surrounding = String(msg.surrounding || "");
+      const sel: SelectionPayload = {
+        text: label,
+        sentence: surrounding || label,
+        cfi,
+        page,
+        rect: (msg.rect as SelectionPayload["rect"]) || { x: 240, y: 180, width: 120, height: 60 },
+      };
+      selection.set(sel);
+      selectionNoteOpen.set(false);
+      inlinePopoverMode.set(null);
+      held.set(false);
+      selectionBounds.set(null);
+      void canvas?.measure().then((bounds) => {
+        if (selection() !== sel || !bounds) return;
+        const { x, y, width, height } = sel.rect;
+        selectionBounds.set({
+          origin: { x: bounds.pagePosition.x + x, y: bounds.pagePosition.y + y },
+          size: { width, height },
+        });
+      });
+      if (inspectorVisible() && inspectorTab() === "ai") {
+        aiContext.set({
+          kind: "selection",
+          label: `图表区域 · 第 ${page} 页`,
+          text: `${label}\n\n【上下文】\n${surrounding}`,
+          sourceChars: surrounding.length,
+          cfi,
+          page,
+        });
       }
       return;
     }
@@ -833,6 +1008,15 @@ export function BookReaderWorkspace() {
       }
       return;
     }
+    if (type === "videoChapterReady") {
+      const id = Number(msg.requestId);
+      const request = pendingVideoChapters.get(id);
+      if (request && request.bookId === msg.bookId) {
+        pendingVideoChapters.delete(id);
+        request.resolve(String(msg.text || ""));
+      }
+      return;
+    }
     if (type === "aiContextReady") {
       const text = String(msg.text || "");
       if (pendingChapterResolver) {
@@ -896,13 +1080,17 @@ export function BookReaderWorkspace() {
   }
 
   // ── Navigation Helpers ─────────────────────────────────────────────────────
-  function jumpTo(opts: { cfi?: string; href?: string; page?: number; saveReturnPoint?: boolean }) {
+  function jumpTo(opts: { cfi?: string; href?: string; page?: number; quote?: string; saveReturnPoint?: boolean }) {
     if (opts.saveReturnPoint && !returnPoint()) {
       returnPoint.set({
         cfi: currentCfi() || undefined,
         page: currentPage(),
         label: currentChapter() || `第 ${currentPage()} 页`,
       });
+    }
+    if (isPdf() && opts.page && opts.quote) {
+      postToCanvas({ type: "flashPdfQuote", page: opts.page, quote: opts.quote });
+      return;
     }
     if (opts.href) postToCanvas({ type: "navigate", action: "gotoHref", target: opts.href });
     else if (opts.cfi) postToCanvas({ type: "navigate", action: "gotoCfi", target: opts.cfi });
@@ -920,7 +1108,12 @@ export function BookReaderWorkspace() {
   function selectedPassage(){
     const b=book()!,sel=selection()!,prefs=bookAppearance();
     return {...bookPassage(b,sel,currentChapter()),engine:prefs.translateEngine,target:prefs.translateTo,
-      onSaved:()=>books.update(list=>list.map(x=>x.id===b.id?{...x,highlightCount:x.highlightCount+1}:x))};
+      onSaved:(saved?: { id?: string })=>{
+        if (saved?.id) {
+          highlightUndoStack.update((s) => [...s.slice(-99), saved.id!]);
+        }
+        books.update(list=>list.map(x=>x.id===b.id?{...x,highlightCount:x.highlightCount+1}:x));
+      }};
   }
   function askAboutSelection(){
     const sel=selection();
@@ -937,6 +1130,8 @@ export function BookReaderWorkspace() {
   }
 
   function startReadAloud(scope: "currentPage" | "selection" = "currentPage") {
+    if (readAlongOpen()) readAlongOpen.set(false);
+    if (smilPlaying()) smilPlaying.set(false);
     ttsOpen.set(true);
     ttsSelectionScope.set(scope === "selection");
     postToCanvas({ type: "ttsExtract", scope });
@@ -949,9 +1144,21 @@ export function BookReaderWorkspace() {
     else if (it.page) postToCanvas({ type: "navigate", action: "gotoPage", target: it.page });
   }
 
-  const activeTheme = computed(
-    () => BOOK_THEMES.find((t) => t.id === bookAppearance().theme) ?? BOOK_THEMES[2]
-  );
+  const activeTheme = computed(() => {
+    const found = BOOK_THEMES.find((t) => t.id === bookAppearance().theme) ?? BOOK_THEMES[2];
+    if (found.id === "auto" && colorScheme() === "dark") {
+      return { ...found, bg: "#181A1B", text: "#E4E2DC", border: "#2E3236", dark: true };
+    }
+    return found;
+  });
+  const isDarkCanvas = () => Boolean(activeTheme().dark);
+  const hudFg = () => (isDarkCanvas() ? "#E4E2DC" : "#24231F");
+  const hudMuted = () => (isDarkCanvas() ? "#9CA3AF" : "#5F5B53");
+  const hudMutedClass = () => (isDarkCanvas() ? "text-[#9CA3AF]" : "text-[#5F5B53]");
+  const hudHoverClass = () =>
+    isDarkCanvas() ? "hover:bg-white/10 active:opacity-75" : "hover:bg-black/5 active:opacity-75";
+  const hudPillBg = () => (isDarkCanvas() ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.045)");
+  const hudPillActiveBg = () => (isDarkCanvas() ? "#2E3236" : "#FFFFFF");
 
   return (
     <View class="flex-1 flex-row overflow-hidden" style={{ backgroundColor: activeTheme().bg }}>
@@ -978,21 +1185,23 @@ export function BookReaderWorkspace() {
                 }}
                 role="button"
                 style={{ cursor: "pointer" }}
-                class="flex-row items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+                class={`flex-row items-center gap-1 rounded-lg px-2 py-1.5 ${hudHoverClass()}`}
               >
-                <Ico icon={ArrowLeft} size={14} class="text-muted-foreground" />
-                <Text class="text-[12.5px] font-medium text-muted-foreground">电子书架</Text>
+                <Ico icon={ArrowLeft} size={14} class={hudMutedClass()} />
+                <Text class="text-[12.5px] font-medium" style={{ color: hudMuted() }}>电子书架</Text>
               </View>
               <View
                 onPress={() => sidebarVisible.update((v) => !v)}
                 role="button"
+                accessibilityLabel={sidebarVisible() ? "收起侧栏" : "展开侧栏"}
+                tooltip={<SipTooltip label={() => (sidebarVisible() ? "收起侧栏" : "展开侧栏")} />}
                 style={{ cursor: "pointer" }}
-                class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+                class={`p-1.5 rounded-lg ${hudHoverClass()}`}
               >
                 <Ico
                   icon={sidebarVisible() ? PanelLeftClose : PanelLeftOpen}
                   size={14}
-                  class="text-muted-foreground"
+                  class={hudMutedClass()}
                 />
               </View>
               <Text
@@ -1002,8 +1211,8 @@ export function BookReaderWorkspace() {
                 {truncateTitle(book()?.title ?? "正在加载…", 18)}
               </Text>
               <If when={Boolean(book()?.format)}>
-                <View class="rounded bg-black/5 dark:bg-white/10 px-1.5 py-0.5">
-                  <Text class="text-[10px] font-semibold uppercase text-muted-foreground">
+                <View class="rounded px-1.5 py-0.5" style={{ backgroundColor: hudPillBg() }}>
+                  <Text class="text-[10px] font-semibold uppercase" style={{ color: hudMuted() }}>
                     {book()?.format}
                   </Text>
                 </View>
@@ -1012,9 +1221,47 @@ export function BookReaderWorkspace() {
 
             {/* Right: PDF Zoom, Timer, Search, TTS, Aa, Inspector, Overflow */}
             <View class="flex-row items-center gap-1.5">
+              {/* PDF 4-View Mode Switcher (Original / Split / Reflow / Translation) */}
+              <If when={isPdf()}>
+                <View class="flex-row items-center rounded-lg border p-0.5 h-7" style={{ borderColor: activeTheme().border, backgroundColor: hudPillBg() }}>
+                  {(
+                    [
+                      { id: "original", label: "原文" },
+                      { id: "split", label: "对照" },
+                      { id: "reflow", label: "重排" },
+                      { id: "translation", label: "译文" },
+                    ] as const
+                  ).map((item) => (
+                    <View
+                      onPress={() => switchPdfViewMode(item.id)}
+                      role="button"
+                      style={{
+                        cursor: "pointer",
+                        backgroundColor: pdfViewMode() === item.id ? hudPillActiveBg() : "transparent",
+                      }}
+                      class={
+                        pdfViewMode() === item.id
+                          ? "px-2 py-0.5 rounded-md active:opacity-75"
+                          : `px-2 py-0.5 rounded-md ${hudHoverClass()}`
+                      }
+                    >
+                      <Text
+                        class={
+                          pdfViewMode() === item.id
+                            ? "text-[11px] font-semibold"
+                            : "text-[11px]"
+                        }
+                        style={{ color: pdfViewMode() === item.id ? hudFg() : hudMuted() }}
+                      >
+                        {item.label}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              </If>
               {/* PDF Independent Zoom Controls (50% - 300%) */}
               <If when={isPdf()}>
-                <View class="flex-row items-center rounded-lg border border-border bg-black/[0.03] dark:bg-white/[0.05] px-1 h-7">
+                <View class="flex-row items-center rounded-lg border px-1 h-7" style={{ borderColor: activeTheme().border, backgroundColor: hudPillBg() }}>
                   <View
                     onPress={() => {
                       const next = Math.max(0.5, Number((pdfZoom() - 0.25).toFixed(2)));
@@ -1022,10 +1269,12 @@ export function BookReaderWorkspace() {
                       postToCanvas({ type: "setPdfZoom", zoom: next });
                     }}
                     role="button"
+                    accessibilityLabel="缩小"
+                    tooltip={<SipTooltip label="缩小" shortcut="Mod+-" />}
                     style={{ cursor: "pointer" }}
-                    class="px-1.5 py-0.5 hover:bg-black/5 rounded"
+                    class={`px-1.5 py-0.5 rounded ${hudHoverClass()}`}
                   >
-                    <Text class="text-[13px] font-semibold text-muted-foreground">−</Text>
+                    <Text class="text-[13px] font-semibold" style={{ color: hudMuted() }}>−</Text>
                   </View>
                   <View
                     onPress={() => {
@@ -1033,10 +1282,12 @@ export function BookReaderWorkspace() {
                       postToCanvas({ type: "setPdfZoom", zoom: 1.0 });
                     }}
                     role="button"
+                    accessibilityLabel="重置缩放"
+                    tooltip={<SipTooltip label="重置缩放" shortcut="Mod+0" />}
                     style={{ cursor: "pointer" }}
-                    class="px-1.5 py-0.5"
+                    class={`px-1.5 py-0.5 rounded ${hudHoverClass()}`}
                   >
-                    <Text class="text-[11px] font-medium text-muted-foreground">
+                    <Text class="text-[11px] font-medium" style={{ color: hudMuted() }}>
                       {Math.round(pdfZoom() * 100)}%
                     </Text>
                   </View>
@@ -1047,42 +1298,51 @@ export function BookReaderWorkspace() {
                       postToCanvas({ type: "setPdfZoom", zoom: next });
                     }}
                     role="button"
+                    accessibilityLabel="放大"
+                    tooltip={<SipTooltip label="放大" shortcut="Mod+=" />}
                     style={{ cursor: "pointer" }}
-                    class="px-1.5 py-0.5 hover:bg-black/5 rounded"
+                    class={`px-1.5 py-0.5 rounded ${hudHoverClass()}`}
                   >
-                    <Text class="text-[13px] font-semibold text-muted-foreground">+</Text>
+                    <Text class="text-[13px] font-semibold" style={{ color: hudMuted() }}>+</Text>
                   </View>
                 </View>
               </If>
 
-              {/* Reading Timer Pill */}
-              <View ref={timerPopoverOpenAnchor.ref}
-                onPress={() => {
-                  timerPopoverOpen.update((v) => !v);
-                  aaPopoverOpen.set(false);
-                  overflowOpen.set(false);
-                }}
-                role="button"
-                style={{ cursor: "pointer" }}
-                class="flex-row items-center gap-1 rounded-lg px-2 h-7 hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
-              >
-                <Ico icon={Clock} size={12.5} class="text-muted-foreground" />
-                <Text class="text-[11.5px] font-medium text-muted-foreground">
-                  {formatTimer(sessionSeconds())}
-                </Text>
-              </View>
+              {/* Reading Timer Pill (hidden by default to reduce visual distraction; background tracking stays active) */}
+              <If when={bookAppearance().showReadingTimer === true}>
+                <View
+                  ref={timerPopoverOpenAnchor.ref}
+                  testID="book-reading-timer-pill"
+                  onPress={() => {
+                    timerPopoverOpen.update((v) => !v);
+                    aaPopoverOpen.set(false);
+                    overflowOpen.set(false);
+                  }}
+                  role="button"
+                  style={{ cursor: "pointer" }}
+                  class="flex-row items-center gap-1 rounded-lg px-2 h-7 hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+                >
+                  <Ico icon={Clock} size={12.5} class="text-muted-foreground" />
+                  <Text class="text-[11.5px] font-medium text-muted-foreground">
+                    {formatTimer(sessionSeconds())}
+                  </Text>
+                </View>
+              </If>
 
               {/* Book Search */}
               <View
                 onPress={() => {
                   inspectorTab.set("toc");
+                  requestedNavSubTab.update((prev) => ({ tab: "search", n: (prev?.n ?? 0) + 1 }));
                   inspectorVisible.set(true);
                 }}
                 role="button"
+                accessibilityLabel="全书搜索"
+                tooltip={<SipTooltip label="全书搜索" />}
                 style={{ cursor: "pointer" }}
-                class="h-7 w-7 rounded-lg items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+                class={`h-7 w-7 rounded-lg items-center justify-center ${hudHoverClass()}`}
               >
-                <Ico icon={Search} size={14} class="text-muted-foreground" />
+                <Ico icon={Search} size={14} class={hudMutedClass()} />
               </View>
 
               {/* EPUB3 SMIL / Local Audiobook Read-Along */}
@@ -1104,8 +1364,8 @@ export function BookReaderWorkspace() {
                 style={{ cursor: "pointer" }}
                 class={
                   readAlongOpen() || smilAvailable() || bookAudioState()?.attached
-                    ? "h-7 px-2 rounded-lg bg-[#E96F1A]/10 flex-row items-center gap-1 hover:bg-sip-dot/20 active:opacity-75"
-                    : "h-7 w-7 rounded-lg items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+                    ? "h-7 px-2 rounded-lg bg-sip-dot/12 flex-row items-center gap-1 hover:bg-sip-dot/20 active:opacity-75"
+                    : "h-7 w-7 rounded-lg items-center justify-center hover:bg-accent active:opacity-75"
                 }
               >
                 <Ico
@@ -1134,8 +1394,8 @@ export function BookReaderWorkspace() {
                   style={{ cursor: "pointer" }}
                   class={
                     bilingualOn()
-                      ? "h-7 px-2 rounded-lg bg-[#E96F1A]/12 flex-row items-center gap-1 hover:bg-sip-dot/20 active:opacity-75"
-                      : "h-7 px-2 rounded-lg flex-row items-center gap-1 hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+                      ? "h-7 px-2 rounded-lg bg-sip-dot/12 flex-row items-center gap-1 hover:bg-sip-dot/20 active:opacity-75"
+                      : "h-7 px-2 rounded-lg flex-row items-center gap-1 hover:bg-accent active:opacity-75"
                   }
                 >
                   <If
@@ -1164,8 +1424,8 @@ export function BookReaderWorkspace() {
                 style={{ cursor: "pointer" }}
                 class={
                   ttsOpen()
-                    ? "h-7 px-2 rounded-lg bg-[#E96F1A]/12 flex-row items-center gap-1"
-                    : "h-7 w-7 rounded-lg items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+                    ? "h-7 px-2 rounded-lg bg-sip-dot/12 flex-row items-center gap-1"
+                    : "h-7 w-7 rounded-lg items-center justify-center hover:bg-accent active:opacity-75"
                 }
               >
                 <Ico
@@ -1499,7 +1759,7 @@ export function BookReaderWorkspace() {
           </If>
 
           {/* Popover: Reading Timer */}
-          <If when={timerPopoverOpen()}>
+          <If when={bookAppearance().showReadingTimer === true && timerPopoverOpen()}>
             <Popup anchor={timerPopoverOpenAnchor} close={()=>timerPopoverOpen.set(false)}>
             <View
               class="w-[220px] rounded-xl border border-border bg-card p-3.5 gap-2 shadow-xl"
@@ -1556,6 +1816,25 @@ export function BookReaderWorkspace() {
                 </Text>
               </View>
               <View
+                testID="book-overflow-toggle-timer"
+                onPress={() => {
+                  const next = bookAppearance().showReadingTimer !== true;
+                  overflowOpen.set(false);
+                  if (!next) timerPopoverOpen.set(false);
+                  void updateBookAppearance({ showReadingTimer: next });
+                  notify(next ? "已开启顶栏阅读计时器" : "已隐藏顶栏阅读计时器（后台仍累计时长）");
+                }}
+                role="button"
+                style={{ cursor: "pointer" }}
+                class="rounded-lg px-3 py-2 hover:bg-accent active:opacity-75"
+              >
+                <Text class="text-[12.5px] text-foreground">
+                  {bookAppearance().showReadingTimer === true
+                    ? "隐藏顶栏阅读计时器"
+                    : "显示顶栏阅读计时器"}
+                </Text>
+              </View>
+              <View
                 onPress={async () => {
                   overflowOpen.set(false);
                   const b = book();
@@ -1570,6 +1849,53 @@ export function BookReaderWorkspace() {
               >
                 <Text class="text-[12.5px] text-foreground">导出本书 Markdown 笔记</Text>
               </View>
+              <If when={isPdf()}>
+                <View
+                  onPress={() => {
+                    overflowOpen.set(false);
+                    triggerExportAnnotatedPdf();
+                  }}
+                  role="button"
+                  style={{ cursor: exportingAnnotatedPdf() ? "default" : "pointer" }}
+                  class="rounded-lg px-3 py-2 hover:bg-accent active:opacity-75"
+                >
+                  <Text class="text-[12.5px] text-foreground">
+                    {exportingAnnotatedPdf()
+                      ? "正在导出带批注 PDF…"
+                      : "导出带批注原版 PDF（兼容预览）"}
+                  </Text>
+                </View>
+                <View
+                  onPress={() => {
+                    overflowOpen.set(false);
+                    void ensurePdfLayoutModel();
+                  }}
+                  role="button"
+                  style={{ cursor: layoutModelBusy() ? "default" : "pointer" }}
+                  class="rounded-lg px-3 py-2 hover:bg-accent active:opacity-75"
+                >
+                  <Text class="text-[12.5px] text-foreground">
+                    {layoutModelBusy()
+                      ? "正在下载本地版面模型…"
+                      : "下载本地深度版面模型（67MB）"}
+                  </Text>
+                </View>
+              </If>
+              <If when={highlightUndoStack().length > 0}>
+                <View
+                  onPress={() => {
+                    overflowOpen.set(false);
+                    void undoLastHighlight();
+                  }}
+                  role="button"
+                  style={{ cursor: "pointer" }}
+                  class="rounded-lg px-3 py-2 hover:bg-accent active:opacity-75"
+                >
+                  <Text class="text-[12.5px] text-foreground">
+                    撤销最近批注（{highlightUndoStack().length}）
+                  </Text>
+                </View>
+              </If>
               <View
                 onPress={() => {
                   overflowOpen.set(false);
@@ -1642,12 +1968,13 @@ export function BookReaderWorkspace() {
             <View
               onPress={() => postToCanvas({ type: "navigate", action: "prev" })}
               role="button"
+              accessibilityLabel="上一页"
+              tooltip={<SipTooltip label="上一页" shortcut="← / ↑ / K / ⇧Space" placement="top" />}
               style={{ cursor: "pointer" }}
-              class="flex-row items-center gap-1 rounded-lg px-2.5 py-1 hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+              class={`flex-row items-center gap-1 rounded-lg px-2.5 py-1 ${hudHoverClass()}`}
             >
-              <SipTooltip label="上一页" shortcut="← / ↑ / K / ⇧Space" placement="top" />
-              <Ico icon={ChevronLeft} size={14} class="text-muted-foreground" />
-              <Text class="text-[12px] text-muted-foreground">上一页</Text>
+              <Ico icon={ChevronLeft} size={14} class={hudMutedClass()} />
+              <Text class="text-[12px]" style={{ color: hudMuted() }}>上一页</Text>
             </View>
 
             <View class="flex-row items-center gap-3">
@@ -1656,16 +1983,16 @@ export function BookReaderWorkspace() {
                   onPress={returnToOrigin}
                   role="button"
                   style={{ cursor: "pointer" }}
-                  class="rounded-md bg-[#E96F1A]/10 px-2 py-0.5 hover:bg-[#E96F1A]/20"
+                  class="rounded-md bg-[#E96F1A]/10 px-2 py-0.5 hover:bg-[#E96F1A]/20 active:opacity-75"
                 >
                   <Text class="text-[11.5px] font-medium text-sip-accent">
                     ↩ 返回原阅读点（{returnPoint()?.label}）
                   </Text>
                 </View>
               </If>
-              <Text class="text-[12px] text-muted-foreground">
+              <Text class="text-[12px]" style={{ color: hudMuted() }}>
                 {currentChapter() ? `${currentChapter().slice(0, 24)} · ` : ""}
-                {totalPages() > 0 ? `第 ${currentPage()} / ${totalPages()} 页 · ` : ""}
+                {fixedPages() && totalPages() > 0 ? `第 ${currentPage()} / ${totalPages()} 页 · ` : ""}
                 {(currentFraction() * 100).toFixed(1)}%
               </Text>
             </View>
@@ -1673,12 +2000,13 @@ export function BookReaderWorkspace() {
             <View
               onPress={() => postToCanvas({ type: "navigate", action: "next" })}
               role="button"
+              accessibilityLabel="下一页"
+              tooltip={<SipTooltip label="下一页" shortcut="→ / ↓ / J / Space" placement="top" />}
               style={{ cursor: "pointer" }}
-              class="flex-row items-center gap-1 rounded-lg px-2.5 py-1 hover:bg-black/5 dark:hover:bg-white/10 active:opacity-75"
+              class={`flex-row items-center gap-1 rounded-lg px-2.5 py-1 ${hudHoverClass()}`}
             >
-              <SipTooltip label="下一页" shortcut="→ / ↓ / J / Space" placement="top" />
-              <Text class="text-[12px] text-muted-foreground">下一页</Text>
-              <Ico icon={ChevronRight} size={14} class="text-muted-foreground" />
+              <Text class="text-[12px]" style={{ color: hudMuted() }}>下一页</Text>
+              <Ico icon={ChevronRight} size={14} class={hudMutedClass()} />
             </View>
           </View>
         </If>
@@ -1699,6 +2027,7 @@ export function BookReaderWorkspace() {
         <BookReaderInspector
           book={() => book()!}
           tab={inspectorTab}
+          requestedNavSubTab={requestedNavSubTab}
           onTabChange={(t) => inspectorTab.set(t)}
           width={() => Math.max(INSPECTOR_MIN_WIDTH, inspectorWidth())}
           toc={toc}
@@ -1726,6 +2055,18 @@ export function BookReaderWorkspace() {
           onJumpTo={jumpTo}
           onBookmarksChanged={(list) => bookmarks.set(list)}
           onChatsChanged={(list) => chats.set(list)}
+          onRequestVideoChapter={() =>
+            new Promise<string>((resolve) => {
+              const requestId = ++videoChapterId;
+              const bookId = book()?.id;
+              if (!bookId || isPdf()) return resolve("");
+              pendingVideoChapters.set(requestId, { bookId, resolve });
+              postToCanvas({ type: "extractAiContext", mode: "videoChapter", requestId });
+              setTimeout(() => {
+                if (pendingVideoChapters.delete(requestId)) resolve("");
+              }, 2500);
+            })
+          }
           onRequestChapterText={() =>
             new Promise<string>((resolve) => {
               pendingChapterResolver = resolve;

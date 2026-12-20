@@ -18,6 +18,7 @@ import {
 import { sipTts } from "../utils/ttsController";
 import { COHERE_ID, recognition } from "../store/transcription";
 import { SIP_ACCENT } from "../utils/tokens";
+import { t } from "../utils/i18n";
 import {
   WINDOWS_TTS, loadSystemVoices, systemVoiceOptions, resolveActiveTtsProfile, speechUrl, windowsVoiceId,
   persistTtsProfile,
@@ -148,7 +149,6 @@ export function SettingsAsrSection() {
           testID="asr-mode-cloud"
           onPress={() => {
             viewMode.set("cloud");
-            void saveAsrMode(selectedCloudAsr());
           }}
           role="button"
           style={{ cursor: "pointer" }}
@@ -834,8 +834,8 @@ export function SettingsVoicePanel() {
     <View class="gap-4">
       <SettingsSegmentedTabs
         tabs={[
-          { id: "asr", label: "语音识别（转写）" },
-          { id: "tts", label: "朗读与音色（TTS）" },
+          { id: "asr", label: t("settings.tabs.voiceAsr") },
+          { id: "tts", label: t("settings.tabs.voiceTts") },
         ]}
         value={activeTab}
         onChange={(id) => settingsSubTab.set(id)}

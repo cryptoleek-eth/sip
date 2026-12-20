@@ -26,7 +26,7 @@ static LOCKS: LazyLock<Vec<tokio::sync::Mutex<()>>> =
 static GENERATION: Mutex<u64> = Mutex::new(0);
 
 fn root(s: &SipState) -> PathBuf {
-    if std::env::var("SIP_DATA_DIR").is_ok_and(|v| !v.trim().is_empty()) {
+    if cfg!(test) || std::env::var("SIP_DATA_DIR").is_ok_and(|v| !v.trim().is_empty()) {
         return s.data_dir.join("cache");
     }
     dirs::cache_dir()

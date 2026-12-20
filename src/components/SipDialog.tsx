@@ -1,13 +1,103 @@
 /**
- * [INPUT]: nsh (Text, View) 与 nsh/base (Dialog)、Icons (Ico, X)
- * [OUTPUT]: SipDialog、SipDialogCloseButton、SipDialogFooter、SipDialogSize、openSipDialogCount 与 dismissTopSipDialog
+ * [INPUT]: tokens 提供主题色。nsh 提供弹窗栈信号与过渡。nsh (Text, View) 与 nsh/base (Dialog)、Icons (Ico, X)
+ * [OUTPUT]: 导出 SipToastLayer 和 activeDialogToastSlot。最上层弹窗承接提示与撤销。SipDialog、SipDialogCloseButton、SipDialogFooter、SipDialogSize、openSipDialogCount 与 dismissTopSipDialog
  * [POS]: 全局统一弹窗容器。收敛遮罩点击关闭、Esc 退出、顶部图标关闭和底栏左辅右主动作层级。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { effect, signal, Text, View, type ViewStyle } from "nsh";
+import { colorScheme, createMotion, effect, signal, Text, View, type ViewStyle } from "nsh";
 import { Dialog } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
+import { activeThemePalette } from "../utils/tokens";
 import { Ico, X } from "./Icons";
+
+export function SipToastLayer(props: {
+  toast: () => {
+    text: string;
+    tone: "info" | "error";
+    dialogEpoch: number;
+    action?: { label: string; onPress: () => void };
+  } | null;
+  bottomOffset?: number;
+  dimmed?: () => boolean;
+  onDismiss: () => void;
+  onPause: () => void;
+  onResume: () => void;
+  testID?: string;
+}) {
+  return (
+    <If when={props.toast()}>
+      {(toast) => {
+        const motion = createMotion({ enter: "fadeInUp", duration: 220 });
+        const isError = () => toast().tone === "error";
+        const pal = () => activeThemePalette(colorScheme());
+        const fgColor = () => (isError() ? "#FFFFFF" : pal().btnFg);
+        const isDimmed = () => Boolean(props.dimmed?.());
+        const actionBg = () =>
+          isError()
+            ? "rgba(255, 255, 255, 0.16)"
+            : colorScheme() === "dark"
+              ? "rgba(0, 0, 0, 0.12)"
+              : "rgba(255, 255, 255, 0.16)";
+        return (
+          <View
+            testID={props.testID ?? "sip-toast"}
+            onMouseEnter={() => {
+              if (toast().action && !isDimmed()) props.onPause();
+            }}
+            onMouseLeave={() => {
+              if (toast().action && !isDimmed()) props.onResume();
+            }}
+            class="absolute right-5 rounded-xl px-4 py-2.5 border flex-row items-center gap-2 shadow-xl"
+            style={[
+              motion.style,
+              {
+                bottom: props.bottomOffset ?? 20,
+                maxWidth: "70%",
+                opacity: isDimmed() ? 0.42 : 1,
+                pointerEvents: isDimmed()
+                  ? "none"
+                  : toast().action
+                    ? "auto"
+                    : "none",
+                backgroundColor: isError() ? "#991B1B" : pal().btnBg,
+                borderColor: isError()
+                  ? "rgba(248, 113, 113, 0.35)"
+                  : pal().border,
+              },
+            ]}
+          >
+            <Text
+              class="text-[12px] font-medium shrink leading-[18px]"
+              style={{ color: fgColor() }}
+            >
+              {toast().text}
+            </Text>
+            <If when={Boolean(toast().action)}>
+              <View
+                testID="sip-toast-action"
+                onPress={() => {
+                  const act = toast().action;
+                  props.onDismiss();
+                  act?.onPress();
+                }}
+                role="button"
+                style={{ cursor: "pointer", backgroundColor: actionBg() }}
+                class="ml-1 rounded-md px-2.5 py-1 hover:opacity-85 active:opacity-70"
+              >
+                <Text
+                  class="text-[11.5px] font-semibold"
+                  style={{ color: fgColor() }}
+                >
+                  {toast().action?.label}
+                </Text>
+              </View>
+            </If>
+          </View>
+        );
+      }}
+    </If>
+  );
+}
 
 interface ActiveDialogEntry {
   canEscape: () => boolean;
@@ -17,6 +107,8 @@ const activeSipDialogs: ActiveDialogEntry[] = [];
 let dialogEpochCounter = 0;
 export const openSipDialogCount = signal(0);
 export const sipDialogEpoch = signal(0);
+export const activeDialogToastSlot = signal<(() => JSX.Element) | null>(null);
+const topDialogEntry = signal<ActiveDialogEntry | null>(null);
 
 export function dismissTopSipDialog(): boolean {
   const top = activeSipDialogs[activeSipDialogs.length - 1];
@@ -35,9 +127,9 @@ const SIZE_WIDTH: Record<SipDialogSize, number> = {
 };
 
 const BACKDROP_TONE = {
-  light: "rgba(20,19,17,0.24)",
-  default: "rgba(20,19,17,0.30)",
-  dark: "rgba(18,17,15,0.42)",
+  light: "rgba(0,0,0,0.24)",
+  default: "rgba(0,0,0,0.32)",
+  dark: "rgba(0,0,0,0.46)",
 } as const;
 
 export interface SipDialogCloseButtonProps {
@@ -142,20 +234,24 @@ export function SipDialog(props: SipDialogProps) {
   const canBackdropClose = () => !isLocked() && resolveBool(props.dismissOnBackdrop, true);
   const canEscapeClose = () => !isLocked() && resolveBool(props.dismissOnEscape, true);
 
+  const myEntry: ActiveDialogEntry = {
+    canEscape: canEscapeClose,
+    close: () => props.onClose(),
+  };
+  const isTopDialog = () => topDialogEntry() === myEntry;
+
   effect(() => {
     if (!isOpen()) return;
-    const entry: ActiveDialogEntry = {
-      canEscape: canEscapeClose,
-      close: () => props.onClose(),
-    };
-    activeSipDialogs.push(entry);
+    activeSipDialogs.push(myEntry);
     openSipDialogCount.set(activeSipDialogs.length);
+    topDialogEntry.set(myEntry);
     dialogEpochCounter += 1;
     sipDialogEpoch.set(dialogEpochCounter);
     return () => {
-      const idx = activeSipDialogs.lastIndexOf(entry);
+      const idx = activeSipDialogs.lastIndexOf(myEntry);
       if (idx >= 0) activeSipDialogs.splice(idx, 1);
       openSipDialogCount.set(activeSipDialogs.length);
+      topDialogEntry.set(activeSipDialogs[activeSipDialogs.length - 1] ?? null);
     };
   });
 
@@ -178,7 +274,7 @@ export function SipDialog(props: SipDialogProps) {
       role={props.role ?? "dialog"}
       accessibilityLabel={resolvedTitle() || closeLabel()}
       closeOnBackdropPress={false}
-      closeOnEscape={canEscapeClose()}
+      closeOnEscape={false}
       onOpenChange={(e) => {
         if (!e.open && canEscapeClose()) props.onClose();
       }}
@@ -189,6 +285,7 @@ export function SipDialog(props: SipDialogProps) {
       <View
         testID={backdropId()}
         role="button"
+        focusable={false}
         accessibilityLabel={closeLabel()}
         class="absolute inset-0"
         onPress={() => {
@@ -197,6 +294,7 @@ export function SipDialog(props: SipDialogProps) {
       />
       <View
         testID={props.testID}
+        focusable={false}
         onPress={() => {}}
         style={{
           width: cardWidth(),
@@ -204,7 +302,7 @@ export function SipDialog(props: SipDialogProps) {
           maxHeight: props.maxHeight ?? "90%",
           ...(props.height ? { height: props.height } : {}),
         }}
-        class="bg-card border border-border rounded-2xl shadow-2xl overflow-hidden"
+        class="bg-popover border border-border rounded-2xl shadow-2xl overflow-hidden"
       >
         <If when={hasHeader()}>
           <View
@@ -239,7 +337,7 @@ export function SipDialog(props: SipDialogProps) {
             </If>
             <If when={props.showClose !== false}>
               <If when={Boolean(props.headerExtra)}>
-                <View class="w-px h-3.5 bg-black/[0.09] dark:bg-white/[0.12]" />
+                <View class="w-px h-3.5 bg-border" />
               </If>
               <SipDialogCloseButton
                 testID={props.closeTestID}
@@ -271,6 +369,9 @@ export function SipDialog(props: SipDialogProps) {
           <SipDialogFooter left={props.footerLeft} right={props.footerRight} />
         </If>
       </View>
+      <If when={Boolean(activeDialogToastSlot()) && isTopDialog()}>
+        {() => activeDialogToastSlot()?.()}
+      </If>
     </Dialog>
   );
 }

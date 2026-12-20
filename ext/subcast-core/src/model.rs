@@ -19,6 +19,11 @@ pub struct Show {
     pub new_count: i64,
 }
 
+pub const SINGLE_SHOW_ID: &str = "single";
+pub const ORIGIN_SUBSCRIBED: &str = "";
+pub const ORIGIN_LINK: &str = "link";
+pub const ORIGIN_LOCAL: &str = "local";
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Episode {
@@ -47,6 +52,15 @@ pub struct Episode {
     /// User/ended override for watched state: "done" | "unseen" | None (auto from progress).
     #[serde(default)]
     pub watched_override: Option<String>,
+    /// "" (subscribed show) | "link" (standalone link import) | "local" (local file import).
+    #[serde(default)]
+    pub origin: String,
+    /// Source platform key, e.g. "youtube" | "bilibili" | "xiaoyuzhou" | "local" | "vimeo" | "twitter" | "generic".
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Fast content fingerprint for local file deduplication (size + head/tail BLAKE3).
+    #[serde(default)]
+    pub content_hash: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

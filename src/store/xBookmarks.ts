@@ -4,7 +4,7 @@
  * [POS]: Dedicated X Bookmarks state and orchestration module in src/store
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { lifecycle, signal } from "nsh";
+import { effect, lifecycle, signal } from "nsh";
 import { sipApi } from "../api/client";
 import type { RssArticle, XBookmarksStatus, XTombstone } from "../types";
 
@@ -46,17 +46,37 @@ export async function loadXTombstones(): Promise<XTombstone[]> {
 
 export function startXBookmarksWatcher(onCountChanged?: () => void) {
   if (watcherTimer) return;
-  watcherTimer = setInterval(() => {
-    if (lifecycle() !== "active") return;
-    void (async () => {
+  let inFlight = false;
+  let idleTick = 0;
+  let lastKnownSyncedAt = 0;
+  const checkNow = async (force = false) => {
+    if (inFlight) return;
+    const isActive = lifecycle() === "active";
+    if (!force && !isActive) {
+      idleTick++;
+      if (idleTick % 2 !== 0) return; // Poll every 8s when side-by-side with Chrome
+    } else {
+      idleTick = 0;
+    }
+    inFlight = true;
+    try {
       const prev = xBookmarkCount();
       const st = await refreshXStatus(false);
       if (!st) return;
-      if (st.total !== prev && onCountChanged) {
+      const maxSyncedAt = (st.accounts ?? []).reduce(
+        (max, acc) => Math.max(max, Number(acc?.lastSyncedAt || 0)),
+        0
+      );
+      const changed =
+        st.total !== prev || (lastKnownSyncedAt > 0 && maxSyncedAt !== lastKnownSyncedAt);
+      if (maxSyncedAt > 0) {
+        lastKnownSyncedAt = maxSyncedAt;
+      }
+      if (changed && onCountChanged) {
         onCountChanged();
       }
-      // Optional background Official X API v2 incremental sync
-      if (st.apiConnected && st.settings.apiAutoSync && !xSyncing()) {
+      // Optional background Official X API v2 incremental sync (only while active)
+      if (isActive && st.apiConnected && st.settings.apiAutoSync && !xSyncing()) {
         const intervalMs = Math.max(5, st.settings.apiSyncIntervalMin || 30) * 60_000;
         if (Date.now() - lastApiAutoSyncAt >= intervalMs) {
           lastApiAutoSyncAt = Date.now();
@@ -74,6 +94,16 @@ export function startXBookmarksWatcher(onCountChanged?: () => void) {
           }
         }
       }
-    })();
-  }, 20_000);
+    } finally {
+      inFlight = false;
+    }
+  };
+  effect(() => {
+    if (lifecycle() === "active") {
+      void checkNow(true);
+    }
+  });
+  watcherTimer = setInterval(() => {
+    void checkNow(false);
+  }, 4_000);
 }

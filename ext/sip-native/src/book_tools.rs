@@ -767,12 +767,10 @@ Promise.resolve(fn(src)).then(out => { fs.writeFileSync(process.argv[3], Buffer.
     Ok((src_path.to_path_buf(), false))
 }
 
-pub fn kindle_send_book(state: &SipState, book_id: &str) -> Result<Value> {
-    let book = state
-        .book_db
-        .lock()
-        .get_book(book_id)?
-        .ok_or_else(|| anyhow!("书籍不存在"))?;
+pub fn kindle_send_file_path(state: &SipState, file_path: &Path, title: &str) -> Result<Value> {
+    if !file_path.is_file() {
+        return Err(anyhow!("待发送的文件不存在：{}", file_path.display()));
+    }
     let cfg = kindle_get_config(state);
     let host = cfg
         .get("host")
@@ -791,15 +789,19 @@ pub fn kindle_send_book(state: &SipState, book_id: &str) -> Result<Value> {
 
     let (priv_path, _) = ensure_kindle_ssh_key(state)?;
     let (send_path, converted) = if mode == "native" {
-        convert_epub_to_azw3_if_needed(state, Path::new(&book.file_path), &book.title)?
+        convert_epub_to_azw3_if_needed(state, file_path, title)?
     } else {
-        (PathBuf::from(&book.file_path), false)
+        (file_path.to_path_buf(), false)
     };
 
+    let fallback_name = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("book.epub");
     let dest_name = send_path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(&book.file_name);
+        .unwrap_or(fallback_name);
     let remote_target = format!("root@{host}:{remote_dir}/{dest_name}");
 
     let out = Command::new("scp")
@@ -856,6 +858,15 @@ pub fn kindle_send_book(state: &SipState, book_id: &str) -> Result<Value> {
         "fileName": dest_name,
         "scanRequested": scan_requested,
     }))
+}
+
+pub fn kindle_send_book(state: &SipState, book_id: &str) -> Result<Value> {
+    let book = state
+        .book_db
+        .lock()
+        .get_book(book_id)?
+        .ok_or_else(|| anyhow!("书籍不存在"))?;
+    kindle_send_file_path(state, Path::new(&book.file_path), &book.title)
 }
 
 // ── 4. Enhanced TTS: macOS Native Voices + Unified Segment Synthesis ─────────

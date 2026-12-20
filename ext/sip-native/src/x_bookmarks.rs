@@ -461,10 +461,14 @@ pub fn render_x_bookmark_html(item: &XBookmarkInput) -> String {
     out.push_str("</p>\n");
 
     // X Article full body if available
+    let has_article_html = item
+        .article_html
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty());
     if let Some(ref art_html) = item.article_html {
         if !art_html.trim().is_empty() {
             if let Some(ref t) = item.article_title {
-                if !t.trim().is_empty() {
+                if !t.trim().is_empty() && !art_html.contains("x-article-body") {
                     out.push_str(&format!("<h2>{}</h2>\n", html_escape(t.trim())));
                 }
             }
@@ -473,8 +477,14 @@ pub fn render_x_bookmark_html(item: &XBookmarkInput) -> String {
         }
     }
 
-    // Tweet text body
-    if !item.text.trim().is_empty() {
+    // Tweet text body (skip redundant bare x.com/i/article/<id> stub when full X Article body is rendered)
+    let text_trimmed = item.text.trim();
+    let is_redundant_article_stub = has_article_html
+        && (text_trimmed.to_ascii_lowercase().contains("x.com/i/article/")
+            || text_trimmed.to_ascii_lowercase().contains("twitter.com/i/article/"))
+        && !text_trimmed.contains('\n')
+        && text_trimmed.split_whitespace().count() <= 2;
+    if !text_trimmed.is_empty() && !is_redundant_article_stub {
         out.push_str(&linkify_text_to_html(&item.text, &item.external_urls));
         out.push('\n');
     }

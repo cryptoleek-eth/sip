@@ -1,196 +1,182 @@
 /**
- * [INPUT]: SIP_ACCENT from "../utils/tokens", nsh primitives, Input from "nsh/base", videoArtifacts presets (VIDEO_ASPECT_RATIOS, VIDEO_DURATION_PRESETS, VIDEO_CREATIVE_STYLES, VideoGenOptions), Icons, SipButton
- * [OUTPUT]: exports VideoGenPopover (compact inline configuration panel for AI chat video generation) and VideoGenProgressBar (live rendering progress bar with cancel)
+ * [INPUT]: VideoChoices 选择或改写风格。videoArtifacts 提供制作选项。原生播放器读取本地首镜。
+ * [OUTPUT]: 导出视频配置、进度和重试面板。联网授权和检索词随本次弹层销毁。
  * [POS]: Shared frontend quick-config popover and progress bar mounted above AI chat composers in ArticleReader, MediaCompanionPanel, and BookReaderInspector
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { Text, View } from "nsh";
+import { cleanup, Scroll, signal, Text, Video, View } from "nsh";
 import { Input } from "nsh/base";
 import { SIP_ACCENT } from "../utils/tokens";
 import {
   VIDEO_ASPECT_RATIOS,
-  VIDEO_CREATIVE_STYLES,
+  PRODUCTION_MODES,
+  EXPLORATION_MODES,
+  type VideoAction,
+  type ResearchMode,
   VIDEO_DURATION_PRESETS,
   type VideoGenOptions,
 } from "../utils/videoArtifacts";
-import { Clapperboard, Ico, Play, X } from "./Icons";
+import { Check, Clapperboard, Ico, Play, X } from "./Icons";
+import { VideoChoice, VideoLanguages, VideoStylePicker } from "./VideoChoices";
 import { SipButton } from "./SipButton";
 
 export interface VideoGenPopoverProps {
   options: () => VideoGenOptions;
   onChange: (patch: Partial<VideoGenOptions>) => void;
-  onGenerate: () => void;
+  onGenerate: (action: VideoAction) => void;
+  registerSubmit?: (submit: () => void) => () => void;
   onClose: () => void;
   busy?: () => boolean;
+  sourceLabel?: () => string;
+  suggestedQuery?: () => string;
 }
 
+const RESEARCH = [
+  { id: "off", label: "仅原文" },
+  { id: "auto", label: "联网补充" },
+  { id: "deep", label: "深度研究" },
+] as const;
+const CAPTIONS = [
+  { id: "off", label: "关闭" },
+  { id: "single", label: "单语" },
+  { id: "both", label: "双语" },
+] as const;
+const DURATIONS = VIDEO_DURATION_PRESETS.map((d) => ({ id: String(d.sec), label: d.label }));
+
 export function VideoGenPopover(props: VideoGenPopoverProps) {
+  const opts = props.options;
+  const mode = signal<ResearchMode>("off");
+  const query = signal("");
+  const useSourceImages = signal(false);
+  const advanced = signal(false);
+  const missingQuery = () => mode() !== "off" && !query().trim();
+  const preview = () => opts().productionMode === "preview";
+  function submit() {
+    if (missingQuery()) advanced.set(false);
+    if (missingQuery() || props.busy?.()) return;
+    props.onGenerate({ mode: "create", researchMode: mode(), researchQuery: query().trim(), useSourceImages: useSourceImages() });
+  }
+  if (props.registerSubmit) cleanup(props.registerSubmit(submit));
   return (
-    <View class="mx-3 mb-1 rounded-xl border border-border bg-card p-3 gap-2.5 shadow-sm">
-      <View class="flex-row items-center justify-between gap-2">
-        <View class="flex-row items-center gap-1.5">
-          <Ico icon={Clapperboard} size={13} class={SIP_ACCENT.icon} />
-          <Text class="text-[12px] font-semibold text-foreground">生成讲解视频（快速配置）</Text>
-        </View>
+    <View class="mx-3 mb-1 rounded-xl border border-border bg-card p-3 gap-2 shadow-sm">
+      <View class="flex-row items-center gap-2">
+        <Ico icon={Clapperboard} size={13} class={SIP_ACCENT.icon} />
+        <Text class="flex-1 text-[12px] font-semibold text-foreground">讲解视频</Text>
+        <SipButton
+          size="xs" variant="ghost" label={() => advanced() ? "返回创作" : "配音与画面"}
+          onPress={() => advanced.set(!advanced())}
+        />
         <View
-          role="button"
-          style={{ cursor: "pointer" }}
-          class="p-1 rounded-md hover:bg-secondary/70 active:opacity-75"
+          role="button" accessibilityLabel="关闭视频配置"
+          style={{ cursor: "pointer" }} class="p-1 rounded-md hover:bg-secondary/70 active:opacity-75"
           onPress={() => props.onClose()}
         >
           <Ico icon={X} size={13} class="text-muted-foreground" />
         </View>
       </View>
-
-      {/* 画幅比例 */}
-      <View class="gap-1">
-        <Text class="text-[11px] text-muted-foreground">画幅比例</Text>
-        <View class="flex-row flex-wrap gap-1">
-          {VIDEO_ASPECT_RATIOS.map((r) => (
-            <View
-              role="button"
-              style={{ cursor: "pointer" }}
-              class={
-                props.options().aspectRatio === r.id
-                  ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-                  : "px-2 py-1 rounded-md border border-border/70 bg-secondary/30 hover:bg-secondary/60 active:opacity-75"
-              }
-              onPress={() => props.onChange({ aspectRatio: r.id })}
-            >
-              <Text class="text-[11px] font-medium text-foreground">{r.label}</Text>
+      <Scroll style={{ height: advanced() || (opts().primaryLang !== "zh" && opts().enableTts) ? 212 : 172 }}>
+        <If when={!advanced()}>
+          <View class="gap-2">
+            <View class="flex-row gap-2">
+              <VideoChoice label="制作" testID="video-mode" items={PRODUCTION_MODES} above
+                selected={() => opts().productionMode} onSelect={(productionMode) => props.onChange({ productionMode })} />
+              <VideoChoice label="创意" items={EXPLORATION_MODES} above
+                selected={() => opts().exploration} onSelect={(exploration) => props.onChange({ exploration })} />
             </View>
-          ))}
-        </View>
-      </View>
-
-      {/* 时长 + 配音/双语开关 */}
-      <View class="flex-row flex-wrap items-center gap-1.5">
-        {VIDEO_DURATION_PRESETS.map((d) => (
-          <View
-            role="button"
-            style={{ cursor: "pointer" }}
-            class={
-              props.options().durationSec === d.sec
-                ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-                : "px-2 py-1 rounded-md border border-border/70 bg-secondary/30 hover:bg-secondary/60 active:opacity-75"
-            }
-            onPress={() => props.onChange({ durationSec: d.sec })}
-          >
-            <Text class="text-[11px] font-medium text-foreground">{d.label}</Text>
+            <Text class="text-[11px] text-muted-foreground">
+              {PRODUCTION_MODES.find((item) => item.id === opts().productionMode)?.hint}
+            </Text>
+            <View class="flex-row gap-2">
+              <VideoChoice label="画幅" items={VIDEO_ASPECT_RATIOS} above
+                selected={() => opts().aspectRatio} onSelect={(aspectRatio) => props.onChange({ aspectRatio })} />
+              <VideoChoice label="时长" items={DURATIONS} above
+                selected={() => String(opts().durationSec)} onSelect={(value) => props.onChange({ durationSec: Number(value) })} />
+            </View>
+            <VideoLanguages
+              primary={() => opts().primaryLang} secondary={() => opts().secondaryLang} above
+              bilingual={() => opts().showSubtitles && opts().bilingualSubtitles}
+              voice={() => opts().enableTts} onChange={props.onChange}
+            />
+            <View class="flex-row gap-2">
+              <VideoChoice label="资料" testID="video-research" items={RESEARCH} above selected={mode}
+                onSelect={(value) => { mode.set(value); if (value === "off") query.set(""); }} />
+              <If when={mode() !== "off"}>
+                <View class="flex-1 min-w-0 flex-row items-center gap-1">
+                  <View class="flex-1 min-w-0 rounded-md border border-border bg-background px-2 justify-center">
+                    <Input testID="video-query" value={query()} placeholder="公开关键词（必填）"
+                      onChange={(e) => query.set(e.value)}
+                      class="text-[11px] text-foreground" />
+                  </View>
+                  <If when={!query().trim() && Boolean(props.suggestedQuery?.()?.trim())}>
+                    <SipButton size="xs" variant="secondary" label="填入主题"
+                      onPress={() => {
+                        const hint = props.suggestedQuery?.()?.trim();
+                        if (hint) query.set(hint);
+                      }} />
+                  </If>
+                </View>
+              </If>
+            </View>
           </View>
-        ))}
-        <View
-          role="button"
-          style={{ cursor: "pointer" }}
-          class={
-            props.options().enableTts
-              ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-              : "px-2 py-1 rounded-md border border-border/70 bg-secondary/30 hover:bg-secondary/60 active:opacity-75"
-          }
-          onPress={() => props.onChange({ enableTts: !props.options().enableTts })}
-        >
-          <Text class="text-[11px] font-medium text-foreground">
-            {props.options().enableTts ? "✓ 配音" : "静音"}
-          </Text>
-        </View>
-        <View
-          role="button"
-          style={{ cursor: "pointer" }}
-          class={
-            props.options().bilingualSubtitles
-              ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-              : "px-2 py-1 rounded-md border border-border/70 bg-secondary/30 hover:bg-secondary/60 active:opacity-75"
-          }
-          onPress={() =>
-            props.onChange({
-              showSubtitles: true,
-              bilingualSubtitles: !props.options().bilingualSubtitles,
-            })
-          }
-        >
-          <Text class="text-[11px] font-medium text-foreground">
-            {props.options().bilingualSubtitles ? "✓ 双语字幕" : "单语字幕"}
-          </Text>
-        </View>
-        <View
-          role="button"
-          style={{ cursor: "pointer" }}
-          class={
-            (props.options().enableKeyArt ?? true)
-              ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-              : "px-2 py-1 rounded-md border border-border/70 bg-secondary/30 hover:bg-secondary/60 active:opacity-75"
-          }
-          onPress={() =>
-            props.onChange({
-              enableKeyArt: !(props.options().enableKeyArt ?? true),
-            })
-          }
-        >
-          <Text class="text-[11px] font-medium text-foreground">
-            {(props.options().enableKeyArt ?? true) ? "✓ 主视觉插画" : "纯代码画布"}
-          </Text>
-        </View>
-        <View
-          role="button"
-          style={{ cursor: "pointer" }}
-          class={
-            (props.options().enableVlmCritique ?? true)
-              ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-              : "px-2 py-1 rounded-md border border-border/70 bg-secondary/30 hover:bg-secondary/60 active:opacity-75"
-          }
-          onPress={() =>
-            props.onChange({
-              enableVlmCritique: !(props.options().enableVlmCritique ?? true),
-            })
-          }
-        >
-          <Text class="text-[11px] font-medium text-foreground">
-            {(props.options().enableVlmCritique ?? true) ? "✓ 视觉审稿" : "快速直出"}
-          </Text>
-        </View>
-      </View>
-
-      {/* 创意方向 */}
-      <View class="gap-1.5">
-        <View class="flex-row flex-wrap gap-1">
-          {VIDEO_CREATIVE_STYLES.slice(0, 4).map((st) => (
-            <View
-              role="button"
-              style={{ cursor: "pointer" }}
-              class={
-                props.options().creativeHint === st.id
-                  ? "px-2 py-0.5 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-                  : "px-2 py-0.5 rounded-md border border-border/60 bg-secondary/25 hover:bg-secondary/50 active:opacity-75"
-              }
-              onPress={() => props.onChange({ creativeHint: st.id })}
-            >
-              <Text class="text-[10px] text-foreground">{st.label}</Text>
+        </If>
+        <If when={advanced()}>
+          <View class="gap-2">
+            <View class="flex-row items-center gap-2">
+              <VideoChoice label="字幕" items={CAPTIONS} above
+                selected={() => !opts().showSubtitles ? "off" : opts().bilingualSubtitles ? "both" : "single"}
+                onSelect={(value) => props.onChange({ showSubtitles: value !== "off", bilingualSubtitles: value === "both" })} />
+              <SipButton size="xs" variant="secondary"
+                label={() => opts().enableTts ? "配音已开" : "仅画面"}
+                onPress={() => props.onChange({ enableTts: !opts().enableTts })} />
             </View>
-          ))}
-        </View>
-        <View class="rounded-lg border border-border bg-background px-2.5 py-1">
-          <Input
-            value={props.options().creativeHint === "auto" ? "" : props.options().creativeHint}
-            onChange={(e) => props.onChange({ creativeHint: e.value.trim() || "auto" })}
-            placeholder="可选：一句话创意想法（留空由模型自由发挥）"
-            class="text-[11px] text-foreground"
-          />
-        </View>
-      </View>
-
-      <View class="flex-row items-center justify-between pt-0.5">
-        <Text class="text-[10px] text-muted-foreground">
-          自动融合原文事实与原图 · 输出标准 MP4
+            <VideoStylePicker above selected={() => opts().creativeHint}
+              onSelect={(creativeHint) => props.onChange({ creativeHint })} />
+            <View role="button" class="flex-row items-center gap-2 py-1 rounded-md hover:bg-secondary/50 active:opacity-75"
+              testID="video-authorize-images" style={{ cursor: "pointer" }}
+              onPress={() => useSourceImages.set(!useSourceImages())}>
+              <View class={useSourceImages() ? "w-4 h-4 items-center justify-center rounded border border-primary bg-primary" :
+                "w-4 h-4 rounded border border-border bg-background"}>
+                <If when={useSourceImages()}>
+                  <Ico icon={Check} size={12} class="text-primary-foreground" />
+                </If>
+              </View>
+              <Text class="flex-1 text-[11px] text-foreground">本次使用原文配图，我确认有权使用</Text>
+            </View>
+            <If when={!preview()}>
+              <View class="flex-row items-center gap-2">
+                <VideoChoice label="清晰度" items={[{ id: "1080p", label: "1080p" }, { id: "720p", label: "720p" }]} above
+                  selected={() => opts().quality} onSelect={(value) => props.onChange({ quality: value === "720p" ? "720p" : "1080p" })} />
+                <VideoChoice label="帧率" items={[{ id: "24", label: "24 fps" }, { id: "30", label: "30 fps" }]} above
+                  selected={() => String(opts().fps)} onSelect={(value) => props.onChange({ fps: value === "30" ? 30 : 24 })} />
+              </View>
+              <View class="flex-row flex-wrap items-center gap-2">
+                <SipButton size="xs" variant="secondary"
+                  label={() => opts().enableKeyArt ? "生成插画已开" : "不生成插画"}
+                  onPress={() => props.onChange({ enableKeyArt: !opts().enableKeyArt })} />
+                <SipButton size="xs" variant="secondary"
+                  label={() => opts().enableVlmCritique ? "视觉审稿已开" : "不做视觉审稿"}
+                  onPress={() => props.onChange({ enableVlmCritique: !opts().enableVlmCritique })} />
+              </View>
+              <Text class="text-[11px] text-muted-foreground">插画与视觉审稿会增加耗时，并调用已配置的模型。</Text>
+            </If>
+          </View>
+        </If>
+      </Scroll>
+      <If when={!advanced() || mode() !== "off"}>
+        <Text class="text-[11px] text-muted-foreground">
+          {mode() === "off"
+            ? `已选模型读取${props.sourceLabel?.() || "原文"}，不额外联网搜索。`
+            : "搜索服务仅接收本次关键词，请勿填写隐私。"}
         </Text>
-        <SipButton
-          label="开始生成"
-          loadingLabel="生成中…"
-          icon={Play}
-          variant="primary"
-          size="xs"
-          loading={() => Boolean(props.busy?.())}
-          onPress={() => props.onGenerate()}
-        />
+      </If>
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="flex-1 min-w-0 text-[11px] text-muted-foreground line-clamp-1">
+          {missingQuery() ? "请填写公开关键词" : [preview() ? "预览" : opts().quality,
+            opts().enableTts ? "配音" : "静音", RESEARCH.find((r) => r.id === mode())?.label].join(" · ")}
+        </Text>
+        <SipButton label={() => preview() ? "生成预览" : "开始生成"} loadingLabel="生成中…"
+          testID="video-submit" icon={Play} variant="primary" size="xs"
+          disabled={missingQuery} loading={() => Boolean(props.busy?.())} onPress={submit} />
       </View>
     </View>
   );
@@ -199,10 +185,13 @@ export function VideoGenPopover(props: VideoGenPopoverProps) {
 export interface VideoGenProgressBarProps {
   message: () => string;
   progress: () => number;
+  previewPath: () => string;
   onCancel: () => void;
 }
 
 export function VideoGenProgressBar(props: VideoGenProgressBarProps) {
+  const previewing = signal(false);
+  const previewUrl = () => props.previewPath().startsWith("file://") ? props.previewPath() : "file://" + props.previewPath();
   const pct = () => Math.max(4, Math.min(100, Math.round(props.progress() * 100)));
   return (
     <View class="rounded-xl border border-primary/30 bg-primary/5 px-3 py-2.5 gap-2 my-1">
@@ -234,9 +223,16 @@ export function VideoGenProgressBar(props: VideoGenProgressBarProps) {
           }}
         />
       </View>
-      <Text class="text-[10.5px] text-muted-foreground">
-        后台独立制片中，可继续提问或切换其他文章，完成后自动回写本对话
-      </Text>
+      <View class="flex-row items-center gap-1">
+        <Text class="flex-1 min-w-0 text-[11px] text-muted-foreground">成片会保存在本对话。</Text>
+        <If when={Boolean(props.previewPath())}>
+          <SipButton label={() => previewing() ? "收起预览" : "预览首镜"} icon={Play} size="xs"
+            variant="secondary" onPress={() => previewing.set(!previewing())} />
+        </If>
+      </View>
+      <If when={previewing() && Boolean(props.previewPath())}>
+        <Video src={previewUrl()} controls={true} paused={false} class="w-full" style={{ height: 172 }} />
+      </If>
     </View>
   );
 }

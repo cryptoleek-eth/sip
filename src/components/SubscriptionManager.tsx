@@ -1,10 +1,10 @@
 /**
  * [INPUT]: subscriptionManagerModel 提供纯数据建模与筛选排序。SubscriptionManagerParts 提供 FilterChip/SubscriptionRow/SubscriptionBatchDock。appStore 提供全模态订阅读写与批量操作。
- * [OUTPUT]: exports SubscriptionManager 跨模态订阅整理台（搜索、模态/平台/状态筛选、多维排序、整行勾选、全选/反选、就近结果反馈、批量移组/新建分组/标已读/静默/确认退订与一键撤销）。
+ * [OUTPUT]: 批量操作互斥，按操作显示进度。搜索变更撤销确认。仅成功项计入撤销，失败项保留勾选。exports SubscriptionManager 跨模态订阅整理台（搜索、模态/平台/状态筛选、多维排序、整行勾选、全选/反选、就近结果反馈、批量移组/新建分组/标已读/静默/确认退订与一键撤销）。
  * [POS]: 供 FeedGroupDialog（弹出工作台）与 SettingsFeedsSection（设置内嵌）共同复用的核心批量整理组件。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { Clipboard, computed, effect, List, openUrl, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, List, openUrl, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import {
@@ -40,6 +40,7 @@ import {
   FilterChip,
   SubscriptionBatchDock,
   SubscriptionRow,
+  type BatchAction,
   type DockMode,
 } from "./SubscriptionManagerParts";
 import {
@@ -48,7 +49,7 @@ import {
   computeHealthCounts,
   computeScopedBeforeHealth,
   computeSocialPlatformChips,
-  filterAndSortRows,
+  createRowSearch,
   SORT_LABELS,
   UNGROUPED_SENTINEL,
   type HealthFilterId,
@@ -78,17 +79,23 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
   const editTitle = signal("");
   const removing = signal("");
   const refreshing = signal("");
-  const batchBusy = signal(false);
+  const action = signal<BatchAction | null>(null);
   const dockMode = signal<DockMode>("idle");
   const newFolderName = signal("");
   const undoSnapshot = signal<UndoSnapshot | null>(null);
   const undoBusy = signal(false);
+  const batchBusy = () => action() !== null || undoBusy();
   const inlineFeedback = signal("");
+  const failed = signal(false);
   let feedbackTimer: ReturnType<typeof setTimeout> | undefined;
 
-  function flashFeedback(msg: string) {
+  cleanup(() => { if (feedbackTimer) clearTimeout(feedbackTimer); });
+
+  function flashFeedback(msg: string, error = false) {
+    failed.set(error);
     if (feedbackTimer) clearTimeout(feedbackTimer);
     inlineFeedback.set(msg);
+    if (error) return;
     feedbackTimer = setTimeout(() => {
       inlineFeedback.set("");
       feedbackTimer = undefined;
@@ -147,15 +154,15 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
     computeScopedBeforeHealth(subscribedRows(), unsubRows(), kindTab(), platformFilter(), groupFilter())
   );
   const healthCounts = computed(() => computeHealthCounts(scopedBeforeHealth()));
-  const filtered = computed(() =>
-    filterAndSortRows(scopedBeforeHealth(), {
+  const searchRows = computed(() =>
+    createRowSearch(scopedBeforeHealth(), {
       kind: kindTab(),
       health: healthFilter(),
-      search: search(),
       sort: sortMode(),
     })
   );
 
+  const filtered = computed(() => searchRows()(search()));
   const selectedSet = computed(() => new Set(selectedKeys()));
   const selectedRows = computed(() => filtered().filter((r) => selectedSet().has(r.key)));
   const visibleSelectedCount = computed(() => selectedRows().length);
@@ -172,6 +179,20 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
   const selectedReadableIds = computed(() =>
     selectedRows().filter((r) => r.kind !== "show" && r.subscribed).map((r) => r.id)
   );
+
+  function changeSearch(value: string) {
+    if (search() === value) return;
+    search.set(value);
+    clearSelection();
+  }
+
+  function resetFilters() {
+    search.set("");
+    groupFilter.set("");
+    platformFilter.set("");
+    healthFilter.set("all");
+    clearSelection();
+  }
 
   function toggleSelect(key: string) {
     dockMode.set("idle");
@@ -197,6 +218,9 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
   }
 
   function clearSelection() {
+    editing.set("");
+    removing.set("");
+    if (failed()) inlineFeedback.set("");
     dockMode.set("idle");
     newFolderName.set("");
     selectedKeys.set([]);
@@ -209,44 +233,51 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
     else if (r.kind === "obsidian") await moveObsidianSourceToFolder(r.id, name);
   }
 
+  // 批量接口按来源返回结果。只撤销已完成的操作，保留失败项供重试。
+  function finishBatch(rows: UnifiedSubRow[], errors: UnifiedSubRow[], success: string) {
+    const done = new Set(rows.map((r) => r.key));
+    for (const row of errors) done.delete(row.key);
+    selectedKeys.update((keys) => keys.filter((key) => !done.has(key)));
+    dockMode.set("idle");
+    newFolderName.set("");
+    if (errors.length) {
+      flashFeedback(`${done.size} 项完成，${errors.length} 项失败`, true);
+    } else {
+      flashFeedback(success);
+    }
+  }
+
   async function runBatchMove(group: string) {
     const chosen = selectedRows();
     const cleanGroup = group.trim();
     if (chosen.length === 0 || batchBusy()) return;
-    batchBusy.set(true);
+    action.set("move");
     try {
-      const qmIds = chosen.filter((r) => r.kind === "qiaomu").map((r) => r.id);
-      const pfIds = chosen.filter((r) => r.kind === "rss" || r.kind === "social").map((r) => r.id);
-      const showIds = chosen.filter((r) => r.kind === "show").map((r) => r.id);
-      const obsIds = chosen.filter((r) => r.kind === "obsidian").map((r) => r.id);
-      const multiKind =
-        [qmIds.length > 0, pfIds.length > 0, showIds.length > 0, obsIds.length > 0].filter(Boolean)
-          .length > 1;
-
-      if (qmIds.length > 0) await batchUpdateQiaomuSources(qmIds, { group: cleanGroup, silent: multiKind });
-      if (pfIds.length > 0) await batchUpdatePersonalFeeds(pfIds, { group: cleanGroup, silent: multiKind });
-      for (const id of showIds) await updateMediaShowMeta(id, { group: cleanGroup });
-      for (const id of obsIds) await moveObsidianSourceToFolder(id, cleanGroup);
-      if (multiKind) {
-        notify(cleanGroup ? `已将 ${chosen.length} 项移至「${cleanGroup}」` : `已将 ${chosen.length} 项移出分组`);
+      const qm = chosen.filter((r) => r.kind === "qiaomu");
+      const feeds = chosen.filter((r) => r.kind === "rss" || r.kind === "social");
+      const errors: UnifiedSubRow[] = [];
+      const opts = { group: cleanGroup, silent: true };
+      if (qm.length && !await batchUpdateQiaomuSources(qm.map((r) => r.id), opts)) errors.push(...qm);
+      if (feeds.length && !await batchUpdatePersonalFeeds(feeds.map((r) => r.id), opts)) errors.push(...feeds);
+      for (const r of chosen) {
+        if (r.kind === "show" && !await updateMediaShowMeta(r.id, opts)) errors.push(r);
+        if (r.kind === "obsidian" && !await moveObsidianSourceToFolder(r.id, cleanGroup)) errors.push(r);
       }
-      flashFeedback(cleanGroup ? `已移至「${cleanGroup}」` : `已移出分组 (${chosen.length})`);
-      clearSelection();
+      finishBatch(chosen, errors, cleanGroup ? `已移至「${cleanGroup}」` : `已移出分组 (${chosen.length})`);
     } finally {
-      batchBusy.set(false);
+      action.set(null);
     }
   }
 
   async function runBatchSubscribeCatalog() {
     const chosen = selectedRows().filter((r) => r.kind === "qiaomu");
     if (chosen.length === 0 || batchBusy()) return;
-    batchBusy.set(true);
+    action.set("subscribe");
     try {
       const ok = await batchUpdateQiaomuSources(chosen.map((r) => r.id), { subscribed: true });
-      if (ok) flashFeedback(`已订阅 ${chosen.length} 项`);
-      clearSelection();
+      finishBatch(chosen, ok ? [] : chosen, `已订阅 ${chosen.length} 项`);
     } finally {
-      batchBusy.set(false);
+      action.set(null);
     }
   }
 
@@ -258,32 +289,27 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
       return;
     }
 
-    const qmIds = unsub.filter((r) => r.kind === "qiaomu").map((r) => r.id);
-    const pfRows = unsub.filter((r) => r.kind === "rss" || r.kind === "social");
-    const pfIds = pfRows.map((r) => r.id);
-    const showIds = unsub.filter((r) => r.kind === "show").map((r) => r.id);
-    const personalSnap = pfRows.map((r) => r.rawPersonal).filter((f): f is PersonalFeed => Boolean(f));
-    const multiKind =
-      [qmIds.length > 0, pfIds.length > 0, showIds.length > 0].filter(Boolean).length > 1;
-
-    batchBusy.set(true);
+    const qm = unsub.filter((r) => r.kind === "qiaomu");
+    const feeds = unsub.filter((r) => r.kind === "rss" || r.kind === "social");
+    const errors: UnifiedSubRow[] = [];
+    action.set("unsubscribe");
     try {
-      if (qmIds.length > 0) await batchUpdateQiaomuSources(qmIds, { subscribed: false, silent: multiKind });
-      if (pfIds.length > 0) await batchUpdatePersonalFeeds(pfIds, { delete: true, silent: multiKind });
-      for (const id of showIds) await deleteMediaShowById(id);
-      if (multiKind) notify(`已取消 ${unsub.length} 个订阅`);
-      if (qmIds.length + personalSnap.length > 0) {
-        undoSnapshot.set({
-          count: unsub.length,
-          restorableCount: qmIds.length + personalSnap.length,
-          qiaomuIds: qmIds,
-          personalFeeds: personalSnap,
-        });
+      const qmIds = qm.map((r) => r.id);
+      const qmOk = qm.length > 0 && await batchUpdateQiaomuSources(qmIds, { subscribed: false, silent: qm.length !== unsub.length });
+      const feedsOk = feeds.length > 0 && await batchUpdatePersonalFeeds(feeds.map((r) => r.id), { delete: true, silent: true });
+      if (!qmOk) errors.push(...qm);
+      if (!feedsOk) errors.push(...feeds);
+      for (const r of unsub) {
+        if (r.kind === "show" && !await deleteMediaShowById(r.id)) errors.push(r);
       }
-      flashFeedback(`已取消 ${unsub.length} 个订阅`);
-      clearSelection();
+      const count = unsub.length - errors.length;
+      const qiaomuIds = qmOk ? qmIds : [];
+      const personalFeeds = feedsOk ? feeds.map((r) => r.rawPersonal).filter((f): f is PersonalFeed => Boolean(f)) : [];
+      const restorableCount = qiaomuIds.length + personalFeeds.length;
+      if (count) undoSnapshot.set(restorableCount ? { count, restorableCount, qiaomuIds, personalFeeds } : null);
+      finishBatch(unsub, errors, `已取消 ${count} 个订阅`);
     } finally {
-      batchBusy.set(false);
+      action.set(null);
     }
   }
 
@@ -299,21 +325,18 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
 
   async function runUndoUnsubscribe() {
     const snap = undoSnapshot();
-    if (!snap || undoBusy()) return;
+    if (!snap || batchBusy()) return;
     undoBusy.set(true);
     try {
-      let ok = true;
-      if (snap.qiaomuIds.length > 0) {
-        ok = (await batchUpdateQiaomuSources(snap.qiaomuIds, { subscribed: true, silent: true })) && ok;
-      }
-      if (snap.personalFeeds.length > 0) {
-        ok = (await restorePersonalFeedsBatch(snap.personalFeeds, true)) && ok;
-      }
-      if (ok) {
-        undoSnapshot.set(null);
-        notify(`已撤销并恢复 ${snap.restorableCount} 个订阅`);
-        flashFeedback(`已撤销恢复 ${snap.restorableCount} 项`);
-      }
+      const qiaomuIds = snap.qiaomuIds.length && !await batchUpdateQiaomuSources(
+        snap.qiaomuIds, { subscribed: true, silent: true }
+      ) ? snap.qiaomuIds : [];
+      const personalFeeds = snap.personalFeeds.length && !await restorePersonalFeedsBatch(snap.personalFeeds, true)
+        ? snap.personalFeeds : [];
+      const remaining = qiaomuIds.length + personalFeeds.length;
+      undoSnapshot.set(remaining ? { count: remaining, restorableCount: remaining, qiaomuIds, personalFeeds } : null);
+      if (remaining) flashFeedback(`${remaining} 项恢复失败，可再次撤销`, true);
+      else flashFeedback(`已撤销恢复 ${snap.restorableCount} 项`);
     } finally {
       undoBusy.set(false);
     }
@@ -323,24 +346,26 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
     const ids = selectedSocialIds();
     if (ids.length === 0 || batchBusy()) return;
     const nextMuted = !allSelectedSocialsMuted();
-    batchBusy.set(true);
+    action.set("mute");
     try {
       const ok = await batchMuteSocialFeeds(ids, nextMuted);
       if (ok) flashFeedback(nextMuted ? `已静默 ${ids.length} 项` : `已恢复 ${ids.length} 项红点`);
+      else flashFeedback("未能更新静默状态，请重试", true);
     } finally {
-      batchBusy.set(false);
+      action.set(null);
     }
   }
 
   async function runBatchMarkRead() {
     const ids = selectedReadableIds();
     if (ids.length === 0 || batchBusy()) return;
-    batchBusy.set(true);
+    action.set("read");
     try {
       const ok = await batchMarkSourcesRead(ids);
       if (ok) flashFeedback(`已标已读 ${ids.length} 项`);
+      else flashFeedback("未能标为已读，请重试", true);
     } finally {
-      batchBusy.set(false);
+      action.set(null);
     }
   }
 
@@ -421,13 +446,13 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
       else counts.set(r.group, (counts.get(r.group) ?? 0) + 1);
     }
     const items: MenuItem[] = [
-      { label: "全部分组", checked: groupFilter() === "", onSelect: () => { groupFilter.set(""); selectedKeys.set([]); } },
-      { label: `未分组 (${ungrouped})`, checked: groupFilter() === UNGROUPED_SENTINEL, onSelect: () => { groupFilter.set(UNGROUPED_SENTINEL); selectedKeys.set([]); } },
+      { label: "全部分组", checked: groupFilter() === "", onSelect: () => { groupFilter.set(""); clearSelection(); } },
+      { label: `未分组 (${ungrouped})`, checked: groupFilter() === UNGROUPED_SENTINEL, onSelect: () => { groupFilter.set(UNGROUPED_SENTINEL); clearSelection(); } },
       ...(feedFolders().length > 0 ? [{ type: "separator" as const }] : []),
       ...feedFolders().map((name) => ({
         label: `${name} (${counts.get(name) ?? 0})`,
         checked: groupFilter() === name,
-        onSelect: () => { groupFilter.set(name); selectedKeys.set([]); },
+        onSelect: () => { groupFilter.set(name); clearSelection(); },
       })),
     ];
     void Menu.popup(items);
@@ -461,9 +486,10 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
     return Array.from(gf).length > 8 ? Array.from(gf).slice(0, 7).join("") + "…" : gf;
   };
 
+  const hasFilters = () => Boolean(search().trim() || healthFilter() !== "all" || groupFilter() || platformFilter());
   const hasHealthBadges = () =>
     kindTab() !== "unsubscribed" &&
-    (healthCounts().recent > 0 || healthCounts().noisy > 0 || healthCounts().muted > 0 || healthCounts().unhealthy > 0);
+    (healthFilter() !== "all" || healthCounts().recent > 0 || healthCounts().noisy > 0 || healthCounts().muted > 0 || healthCounts().unhealthy > 0);
 
   return (
     <View class={props.mode === "dialog" ? "flex-1 min-h-0 gap-2.5" : "gap-2.5"}>
@@ -482,15 +508,11 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
               value={search()}
               placeholder="搜索名称、@账号、域名或分组…"
               class="text-[12.5px] text-foreground"
-              onChange={(e) => {
-                search.set(e.value);
-                editing.set("");
-                removing.set("");
-              }}
+              onChange={(e) => changeSearch(e.value)}
             />
           </View>
           <If when={search().length > 0}>
-            <View onPress={() => search.set("")} role="button" style={{ cursor: "pointer" }} class="rounded p-0.5 hover:bg-accent active:opacity-75">
+            <View onPress={() => changeSearch("")} role="button" accessibilityLabel="清空搜索" style={{ cursor: "pointer" }} class="rounded p-0.5 hover:bg-accent active:opacity-75">
               <Ico icon={X} size={11} class="text-muted-foreground" />
             </View>
           </If>
@@ -550,16 +572,16 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
           <If when={hasHealthBadges()}>
             <If when={socialPlatformChips().length > 0}><View class="w-px h-3.5 bg-border mx-0.5" /></If>
             <FilterChip testID="sub-health-all" active={() => healthFilter() === "all"} label="全部状态" onPress={() => { healthFilter.set("all"); clearSelection(); }} />
-            <If when={healthCounts().recent > 0}>
+            <If when={healthCounts().recent > 0 || healthFilter() === "recent"}>
               <FilterChip testID="sub-health-recent" active={() => healthFilter() === "recent"} label={`24h 新增 (${healthCounts().recent})`} onPress={() => { healthFilter.set("recent"); clearSelection(); }} />
             </If>
-            <If when={healthCounts().noisy > 0}>
+            <If when={healthCounts().noisy > 0 || healthFilter() === "noisy"}>
               <FilterChip testID="sub-health-noisy" active={() => healthFilter() === "noisy"} label={`未读 ≥10 (${healthCounts().noisy})`} onPress={() => { healthFilter.set("noisy"); clearSelection(); }} />
             </If>
-            <If when={healthCounts().muted > 0}>
+            <If when={healthCounts().muted > 0 || healthFilter() === "muted"}>
               <FilterChip testID="sub-health-muted" active={() => healthFilter() === "muted"} label={`已静默 (${healthCounts().muted})`} onPress={() => { healthFilter.set("muted"); clearSelection(); }} />
             </If>
-            <If when={healthCounts().unhealthy > 0}>
+            <If when={healthCounts().unhealthy > 0 || healthFilter() === "unhealthy"}>
               <FilterChip testID="sub-health-unhealthy" active={() => healthFilter() === "unhealthy"} label={`异常/沉寂 (${healthCounts().unhealthy})`} onPress={() => { healthFilter.set("unhealthy"); clearSelection(); }} />
             </If>
           </If>
@@ -606,7 +628,7 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
           <If when={filtered().length > 0}>
             <SipButton testID="sub-invert-select" size="xs" variant="ghost" label="反选" onPress={invertSelectVisible} />
           </If>
-          <If when={selectedKeys().length > 0}>
+          <If when={visibleSelectedCount() > 0}>
             <SipButton testID="sub-clear-select" size="xs" variant="ghost" label="清空" onPress={clearSelection} />
           </If>
         </View>
@@ -614,8 +636,9 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
           when={inlineFeedback().length > 0}
           else={<Text class="text-[11px] text-muted-foreground">点击整行快速勾选</Text>}
         >
-          <Text testID="sub-inline-feedback" class="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-            ✓ {inlineFeedback()}
+          <Text testID={failed() ? "sub-inline-error" : "sub-inline-feedback"}
+            class={failed() ? "text-[12px] text-rose-700 dark:text-rose-300" : "text-[12px] text-emerald-700 dark:text-emerald-300"}>
+            {inlineFeedback()}
           </Text>
         </If>
       </View>
@@ -624,14 +647,17 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
       <If
         when={filtered().length > 0}
         else={
-          <View class="py-10 items-center justify-center">
+          <View class={props.mode === "dialog" ? "flex-1 gap-3 items-center justify-center" : "py-10 gap-3 items-center justify-center"}>
             <Text class={groupHint}>
-              {search().trim() || healthFilter() !== "all" || groupFilter() || platformFilter()
+              {hasFilters()
                 ? "当前筛选条件下没有匹配的订阅"
                 : kindTab() === "unsubscribed"
                   ? "全部乔木精选源均已订阅"
                   : "到「探索发现」添加订阅"}
             </Text>
+            <If when={hasFilters()}>
+              <SipButton testID="sub-reset-filters" label="清除筛选" size="sm" variant="secondary" onPress={resetFilters} />
+            </If>
           </View>
         }
       >
@@ -672,6 +698,7 @@ export function SubscriptionManager(props: SubscriptionManagerProps) {
         allSelectedSocialsMuted={allSelectedSocialsMuted}
         dockMode={dockMode}
         newFolderName={newFolderName}
+        action={action}
         batchBusy={batchBusy}
         undoSnapshot={undoSnapshot}
         undoBusy={undoBusy}

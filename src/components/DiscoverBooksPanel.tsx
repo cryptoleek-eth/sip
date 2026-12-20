@@ -1,5 +1,5 @@
 /**
- * [INPUT]: depends on nsh primitives (Image, openUrl, Scroll, computed, effect, signal, Text, View), Input from "nsh/base", sipApi, appStore, bookStore, hackerBooks, Icons, SipButton
+ * [INPUT]: BookSearchState 按书源隔离查询与反馈。depends on nsh primitives (Image, openUrl, Scroll, computed, effect, signal, Text, View), Input from "nsh/base", sipApi, appStore, bookStore, hackerBooks, Icons, SipButton
  * [OUTPUT]: exports DiscoverBooksPanel uniting Hacker Books rankings/local recommendations/HN reviews, Project Gutenberg OPDS search & download, and opt-in Qiaomu Ebook Library (ebook-mcp.qiaomu.ai)
  * [POS]: 书架内的「发现好书」与全局发现页共用书源和搜索。详情在书目下展开。导航由宿主提供。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -23,6 +23,8 @@ import {
 } from "./Icons";
 import { SipSpinner } from "./SipArt";
 import { SipButton } from "./SipButton";
+import { BookSearchState, createBookSearch } from "./BookSearchState";
+import { DiscoverFilterInput } from "./DiscoverPrimitives";
 
 interface HbDetail {
   id: string;
@@ -38,15 +40,6 @@ export function DiscoverBooksPanel() {
   const sourceTab = signal<"hackerbooks" | "gutenberg" | "qiaomu">("hackerbooks");
   const sharedQuery = signal("");
 
-  effect(() => {
-    const pq = pendingDiscoverBookQuery();
-    if (pq !== null) {
-      pendingDiscoverBookQuery.set(null);
-      sourceTab.set("hackerbooks");
-      sharedQuery.set(pq);
-    }
-  });
-
   // ── 1. Hacker Books State ──────────────────────────────────────────────────
   const catalog = signal<Catalog | null>(null);
   const hbLoading = signal(true);
@@ -59,8 +52,7 @@ export function DiscoverBooksPanel() {
   const hbDetailLoading = signal(false);
 
   // ── 2. Project Gutenberg State ─────────────────────────────────────────────
-  const gutBusy = signal(false);
-  const gutResults = signal<GutenbergResult[]>([]);
+  const gut = createBookSearch(sharedQuery, sipApi.gutenbergSearch);
   const gutDownloadingId = signal<string | null>(null);
   const gutImportedMap = signal<Record<string, string>>({});
 
@@ -70,19 +62,39 @@ export function DiscoverBooksPanel() {
   const qmProfile = signal<Record<string, unknown> | null>(null);
   const qmCodeInput = signal("");
   const qmActivating = signal(false);
-  const qmBusy = signal(false);
-  const qmResults = signal<QiaomuEbookCandidate[]>([]);
+  const qm = createBookSearch(sharedQuery, sipApi.qiaomuEbookSearch);
   const qmFormatFilter = signal("all");
   const qmDownloadingId = signal<string | null>(null);
   const qmImportedMap = signal<Record<string, string>>({});
 
+  function setQuery(q: string) {
+    if (sharedQuery().trim() !== q.trim()) {
+      gut.reset();
+      qm.reset();
+      hbDetailBook.set(null);
+    }
+    sharedQuery.set(q);
+  }
+
+  effect(() => {
+    const pq = pendingDiscoverBookQuery();
+    if (pq !== null) {
+      pendingDiscoverBookQuery.set(null);
+      sourceTab.set("hackerbooks");
+      setQuery(pq);
+      hbView.set("best");
+      hbTopic.set("");
+    }
+  });
+
   async function ensureHackerBooksLoaded() {
+    hbLoading.set(true);
     try {
       const [data, lists] = await Promise.all([loadCatalog(), sipApi.hackerbooksLists()]);
       hbLists.set(lists);
       catalog.set(data);
-    } catch (e) {
-      notify(`加载 Hacker Books 书单失败：${String(e)}`, "error");
+    } catch {
+      catalog.set(null);
     } finally {
       hbLoading.set(false);
     }
@@ -104,6 +116,8 @@ export function DiscoverBooksPanel() {
   void ensureHackerBooksLoaded();
 
   const visibleHbBooks = visibleBooks(catalog, sharedQuery, hbTopic, hbView, hbLists);
+
+  const emptyList = () => hbView() === "mine" && !hbLists().want.length && !hbLists().read.length;
 
   async function openHbDetail(book: HackerBookEntry) {
     if (hbDetailBook()?.id === book.id) {
@@ -132,20 +146,6 @@ export function DiscoverBooksPanel() {
     }
   }
 
-  async function runGutenbergSearch(explicit?: string) {
-    const q = (explicit ?? sharedQuery()).trim();
-    if (!q || gutBusy()) return;
-    gutBusy.set(true);
-    try {
-      const res = await sipApi.gutenbergSearch(q);
-      gutResults.set(res.results);
-    } catch (e) {
-      notify(`Gutenberg 搜索失败：${String(e)}`, "error");
-    } finally {
-      gutBusy.set(false);
-    }
-  }
-
   async function downloadGutenberg(item: GutenbergResult) {
     if (gutDownloadingId()) return;
     gutDownloadingId.set(item.id);
@@ -158,20 +158,6 @@ export function DiscoverBooksPanel() {
       notify(`下载失败：${String(e)}`, "error");
     } finally {
       gutDownloadingId.set(null);
-    }
-  }
-
-  async function runQiaomuSearch(explicit?: string) {
-    const q = (explicit ?? sharedQuery()).trim();
-    if (!q || qmBusy()) return;
-    qmBusy.set(true);
-    try {
-      const res = await sipApi.qiaomuEbookSearch(q);
-      qmResults.set(res.results);
-    } catch (e) {
-      notify(`乔木书库搜索失败：${String(e)}`, "error");
-    } finally {
-      qmBusy.set(false);
     }
   }
 
@@ -196,13 +182,13 @@ export function DiscoverBooksPanel() {
 
   const filteredQmResults = computed(() => {
     const f = qmFormatFilter();
-    return qmResults().filter((r) => f === "all" || r.format.toLowerCase() === f);
+    return qm.results().filter((r) => f === "all" || r.format.toLowerCase() === f);
   });
 
   const inlineDetail = (item: () => HackerBookEntry) => (
       <If when={hbDetailBook()?.id === item().id ? hbDetailBook() : null}>
         {(b) => (
-          <View class="rounded-2xl border border-[#DFD9CE] dark:border-[#32302B] bg-sidebar p-5 gap-3.5">
+          <View class="rounded-2xl border border-border bg-sidebar p-5 gap-3.5">
             <View class="flex-row items-start justify-between gap-3">
               <View class="flex-1 gap-1">
                 <Text class="text-[16px] font-bold text-foreground">
@@ -223,9 +209,9 @@ export function DiscoverBooksPanel() {
                 icon={Search}
                 variant="primary"
                 onPress={() => {
-                  sharedQuery.set([b().t, b().a?.[0]].filter(Boolean).join(" "));
+                  setQuery([b().t, b().a?.[0]].filter(Boolean).join(" "));
                   sourceTab.set("gutenberg");
-                  void runGutenbergSearch([b().t, b().a?.[0]].filter(Boolean).join(" "));
+                  void gut.run();
                 }}
               />
               <SipButton
@@ -234,10 +220,10 @@ export function DiscoverBooksPanel() {
                 variant="secondary"
                 onPress={() => {
                   const q = b().tz || b().t;
-                  sharedQuery.set(q);
+                  setQuery(q);
                   sourceTab.set("qiaomu");
                   void ensureQiaomuStatus().then(() => {
-                    if (qmActivated()) void runQiaomuSearch(q);
+                    if (qmActivated() && sourceTab() === "qiaomu" && sharedQuery() === q) void qm.run();
                   });
                 }}
               />
@@ -319,7 +305,7 @@ export function DiscoverBooksPanel() {
     <View class="gap-5 relative">
       {/* Sub-navigation & Shared Search Bar */}
       <View class="flex-row items-center justify-between flex-wrap gap-3">
-        <View class="flex-row items-center gap-1.5">
+        <View class="flex-row items-center rounded-xl bg-muted p-0.5">
           {(
             [
               ["hackerbooks", "Hacker Books 榜单"],
@@ -331,22 +317,22 @@ export function DiscoverBooksPanel() {
               onPress={() => {
                 sourceTab.set(key);
                 if (key === "qiaomu") void ensureQiaomuStatus();
-                if (key === "gutenberg" && sharedQuery().trim() && gutResults().length === 0) {
-                  void runGutenbergSearch();
+                if (key === "gutenberg" && sharedQuery().trim() && gut.phase() === "idle") {
+                  void gut.run();
                 }
               }}
               role="button"
               style={{ cursor: "pointer" }}
               class={
                 sourceTab() === key
-                  ? "rounded-lg bg-primary px-3 py-1.5"
-                  : "rounded-lg bg-secondary hover:bg-muted px-3 py-1.5 active:opacity-75"
+                  ? "rounded-lg bg-card border border-border/60 px-3 py-1"
+                  : "rounded-lg hover:bg-accent px-3 py-1 active:opacity-75"
               }
             >
               <Text
                 class={
                   sourceTab() === key
-                    ? "text-[12px] font-medium text-primary-foreground"
+                    ? "text-[12px] font-medium text-foreground"
                     : "text-[12px] text-muted-foreground"
                 }
               >
@@ -357,34 +343,37 @@ export function DiscoverBooksPanel() {
         </View>
 
         <View class="flex-row items-center gap-2">
-          <View style={{ width: 260 }}>
-            <Input
-              value={sharedQuery()}
-              onChange={(e) => { const v = e.value; sharedQuery.set(v) }}
-              onSubmit={() => {
-                if (sourceTab() === "gutenberg") void runGutenbergSearch();
-                if (sourceTab() === "qiaomu" && qmActivated()) void runQiaomuSearch();
-              }}
-              placeholder="输入书名或作者（跨三源保留关键词）…"
-              class="h-8 rounded-lg border border-border bg-card px-3 text-[12.5px] text-foreground"
-            />
-          </View>
+          <DiscoverFilterInput
+            testID="discover-book-query"
+            value={sharedQuery}
+            onChange={setQuery}
+            onSubmit={() => {
+              if (sourceTab() === "gutenberg") void gut.run();
+              if (sourceTab() === "qiaomu" && qmActivated()) void qm.run();
+            }}
+            placeholder="输入书名或作者…"
+            width={260}
+          />
           <If when={sourceTab() === "gutenberg"}>
             <SipButton
+              size="sm"
               label="搜索公版书"
-              loading={() => gutBusy()}
+              loading={gut.busy}
+              disabled={() => !sharedQuery().trim()}
               icon={Search}
               variant="primary"
-              onPress={() => void runGutenbergSearch()}
+              onPress={() => void gut.run()}
             />
           </If>
           <If when={sourceTab() === "qiaomu" && qmActivated()}>
             <SipButton
+              size="sm"
               label="搜乔木书库"
-              loading={() => qmBusy()}
+              loading={qm.busy}
+              disabled={() => !sharedQuery().trim()}
               icon={Search}
               variant="primary"
-              onPress={() => void runQiaomuSearch()}
+              onPress={() => void qm.run()}
             />
           </If>
         </View>
@@ -465,8 +454,15 @@ export function DiscoverBooksPanel() {
             </View>
           </If>
 
-          {/* Clean Notion-DNA Bibliography List */}
-          <If when={!hbLoading()}>
+          <If when={!hbLoading() && visibleHbBooks().length === 0}>
+            <BookSearchState phase={() => catalog() ? "done" : "failed"} retry={ensureHackerBooksLoaded}
+              failureHint="内置书目或个人清单读取失败，请重试。"
+              title={emptyList() ? "清单里还没有书" : "未找到匹配的图书"}
+              hint={emptyList() ? "在榜单里点「想读」或「读过」，就能在这里找到它。" : "换个关键词，或查看全部主题下的推荐。"}
+              action={emptyList() ? "去看榜单" : "清除筛选"}
+              reset={() => { setQuery(""); hbTopic.set(""); hbView.set("best"); }} />
+          </If>
+          <If when={!hbLoading() && visibleHbBooks().length > 0}>
             <View class="rounded-2xl border border-border overflow-hidden bg-card">
               <Each of={visibleHbBooks()}>
                 {(item) => {
@@ -560,13 +556,16 @@ export function DiscoverBooksPanel() {
       {/* ── SOURCE 2: PROJECT GUTENBERG + EXTERNAL PUBLIC CATALOGS ─────────── */}
       <If when={sourceTab() === "gutenberg"}>
         <View class="gap-4">
-          <If when={gutResults().length === 0 && !gutBusy()}>
+          <If when={gut.results().length === 0 && gut.phase() !== "idle"}>
+            <BookSearchState phase={gut.phase} retry={gut.run} reset={() => setQuery("")} />
+          </If>
+          <If when={gut.phase() === "idle"}>
             <View class="rounded-2xl border border-border bg-muted p-6 gap-3">
               <Text class="text-[13.5px] font-semibold text-foreground">
                 免激活搜索 Project Gutenberg 70,000+ 公版电子书
               </Text>
               <Text class="text-[12px] text-muted-foreground">
-                输入英文或中文书名（如 Meditations、Pride and Prejudice、Sherlock Holmes），一键下载 EPUB 直接入架阅读。
+                输入中英文书名（如 Meditations），一键下载 EPUB 入架。
               </Text>
               <View class="flex-row flex-wrap gap-2 mt-1">
                 {[
@@ -589,9 +588,9 @@ export function DiscoverBooksPanel() {
             </View>
           </If>
 
-          <If when={gutResults().length > 0}>
+          <If when={gut.results().length > 0}>
             <View class="rounded-2xl border border-border overflow-hidden bg-card">
-              <Each of={gutResults()}>
+              <Each of={gut.results()}>
                 {(item) => {
                   const importedBookId = () => gutImportedMap()[item().id];
                   const busy = () => gutDownloadingId() === item().id;
@@ -618,6 +617,7 @@ export function DiscoverBooksPanel() {
                             label="下载并加入书架"
                             loadingLabel="下载入架中…"
                             loading={() => busy()}
+                            disabled={() => Boolean(gutDownloadingId()) && !busy()}
                             icon={Download}
                             variant="primary"
                             onPress={() => void downloadGutenberg(item())}
@@ -716,13 +716,20 @@ export function DiscoverBooksPanel() {
                     onPress={async () => {
                       await sipApi.qiaomuEbookLogout();
                       qmActivated.set(false);
-                      qmResults.set([]);
+                      qm.reset();
                       notify("已清除乔木书库凭证");
                     }}
                   />
                 </View>
               </View>
 
+              <If when={filteredQmResults().length === 0 && qm.phase() !== "idle"}>
+                <BookSearchState phase={qm.phase} retry={qm.run}
+                  title={qm.results().length ? "没有这种格式的图书" : undefined}
+                  hint={qm.results().length ? "其他格式下有匹配的图书。" : undefined}
+                  action={qm.results().length ? "显示全部格式" : undefined}
+                  reset={() => qm.results().length ? qmFormatFilter.set("all") : setQuery("")} />
+              </If>
               <If when={filteredQmResults().length > 0}>
                 <View class="rounded-2xl border border-border overflow-hidden bg-card">
                   <Each of={filteredQmResults()}>
@@ -761,6 +768,7 @@ export function DiscoverBooksPanel() {
                                 loading={() => busy()}
                                 icon={Download}
                                 variant="primary"
+                                disabled={() => Boolean(qmDownloadingId()) && !busy()}
                                 onPress={() => void downloadQiaomu(item())}
                               />
                             }

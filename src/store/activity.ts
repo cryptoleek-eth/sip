@@ -1,7 +1,7 @@
 /**
- * [INPUT]: depends on nsh (computed, signal), sipApi, ActivityHistoryRecord from ../types, activeTasks / notify / openArticleFromCommand / openEpisodeFromCommand from ./appStore, openBookReader from ./bookStore
- * [OUTPUT]: exports ActivityEntry, mergedActivities, runningActivityCount, failedActivityCount, activityCenterOpen, activityHistoryLoading, hasOutputFiles, openActivityCenter, closeActivityCenter, refreshActivityHistory, rescanActivityHistory, openActivityOutputs, upsertClientActivity, trackClientActivity, dismissCompletedActivities
- * [POS]: Unified background task and "Needs You" inbox store aggregating live Rust backend tasks, frontend async jobs, and SQLite-persisted cross-restart task/artifact history
+ * [INPUT]: depends on nsh (computed, signal), sipApi, ActivityHistoryRecord from ../types, activeTasks / notify / openArticleFromCommand / openEpisodeFromCommand / openSettingsPage / requestChatFocus from ./appStore, openBookReader from ./bookStore
+ * [OUTPUT]: exports ActivityEntry, ActivityTabId, activityCenterTab, isDeliverableActivity, cleanDeliverableTitle, formatActivityMessage, mergedActivities, runningActivityCount, failedActivityCount, activityCenterOpen, activityHistoryLoading, hasOutputFiles, openActivityCenter, closeActivityCenter, refreshActivityHistory, rescanActivityHistory, openActivityOutputs, upsertClientActivity, trackClientActivity, dismissActivityEntry, clearTaskActivities, dismissCompletedActivities
+ * [POS]: Unified background task and "生成产出" deliverable store aggregating live Rust backend tasks, frontend async jobs, and SQLite-persisted cross-restart task/artifact history with disk-enriched preview/duration/size metadata, smart tab routing, single-item dismiss, and scoped task clearing
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { computed, signal } from "nsh";
@@ -12,10 +12,13 @@ import {
   notify,
   openArticleFromCommand,
   openEpisodeFromCommand,
+  openSettingsPage,
+  requestChatFocus,
 } from "./appStore";
 import { openBookReader } from "./bookStore";
 
 export type ActivityStatus = "running" | "done" | "error";
+export type ActivityTabId = "outputs" | "tasks";
 
 export interface ActivityEntry {
   id: string;
@@ -30,20 +33,67 @@ export interface ActivityEntry {
   artifactPath?: string;
   openLabel?: string;
   revealLabel?: string;
+  previewUrl?: string;
+  fileSizeBytes?: number;
+  durationSec?: number;
+  aspectRatio?: string;
+  hasKit?: boolean;
+  fileExists?: boolean;
   onOpen?: () => void;
   onReveal?: () => void;
+  onRevealKit?: () => void;
   onCancel?: () => void;
   onRetry?: () => void;
 }
 
 export const activityCenterOpen = signal(false);
+export const activityCenterTab = signal<ActivityTabId>("outputs");
 export const activityHistoryLoading = signal(false);
 export const hasOutputFiles = signal(false);
 const clientTasks = signal<ActivityEntry[]>([]);
 const persistedHistory = signal<ActivityHistoryRecord[]>([]);
 const dismissedBackendIds = signal<Record<string, number>>({});
 
-function resolveTargetOpen(targetKey?: string | null): (() => void) | undefined {
+export function isDeliverableActivity(entry: {
+  kind: string;
+  artifactPath?: string | null;
+}): boolean {
+  return entry.kind === "video" || entry.kind === "ai" || Boolean(entry.artifactPath);
+}
+
+export function cleanDeliverableTitle(title: string, kind: string): string {
+  const trimmed = title.trim();
+  if (kind === "video" && trimmed.startsWith("讲解视频 · ")) {
+    return trimmed.slice("讲解视频 · ".length).trim() || trimmed;
+  }
+  if (kind === "ai" && trimmed.startsWith("AI 生图 · ")) {
+    return trimmed.slice("AI 生图 · ".length).trim() || trimmed;
+  }
+  return trimmed;
+}
+
+export function formatActivityMessage(
+  entry: Pick<ActivityEntry, "kind" | "status" | "message">,
+): string {
+  const raw = (entry.message ?? "").trim();
+  if (!raw) return entry.status === "error" ? "处理失败，请重试或忽略" : "";
+  if (entry.status !== "error") return raw;
+  if (/no speech detected/i.test(raw)) {
+    return "未检测到人声（可能是纯音乐或静音）";
+  }
+  const cleaned = raw
+    .replace(/^crispasr:\s*(warning|error):\s*/i, "")
+    .replace(/\s+in\s+'\/[^']*'/gi, "")
+    .replace(/'\/Users\/[^']*'/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return cleaned || raw;
+}
+
+function resolveTargetOpen(
+  targetKey?: string | null,
+  focusChat = false,
+): (() => void) | undefined {
   const raw = targetKey?.trim();
   if (!raw) return undefined;
   const colon = raw.indexOf(":");
@@ -54,32 +104,66 @@ function resolveTargetOpen(targetKey?: string | null): (() => void) | undefined 
   if (scope === "article") {
     return () => {
       closeActivityCenter();
+      if (focusChat) requestChatFocus(raw);
       void openArticleFromCommand(id);
     };
   }
   if (scope === "media") {
     return () => {
       closeActivityCenter();
+      if (focusChat) requestChatFocus(raw);
       void openEpisodeFromCommand(id);
     };
   }
   if (scope === "book") {
     return () => {
       closeActivityCenter();
+      if (focusChat) requestChatFocus(raw);
       void openBookReader(id);
     };
   }
   return undefined;
 }
 
-function resolveArtifactReveal(artifactPath?: string | null): (() => void) | undefined {
+function shouldFocusChat(kind?: string, openLabel?: string | null): boolean {
+  if (kind === "video" || kind === "ai") return true;
+  if (openLabel && openLabel.includes("对话")) return true;
+  return false;
+}
+
+function resolveArtifactReveal(
+  artifactPath?: string | null,
+  showKit = false,
+): (() => void) | undefined {
   const path = artifactPath?.trim();
   if (!path) return undefined;
   return () => {
-    void sipApi.revealChatVideo(path).catch((err) => {
+    void sipApi.revealChatVideo(path, showKit).catch((err) => {
       notify(`打开文件夹失败：${String(err)}`, "error");
     });
   };
+}
+
+function resolveFallbackOpen(
+  kind: string,
+  title: string,
+  targetKey?: string | null,
+  openLabel?: string | null,
+): { onOpen?: () => void; openLabel?: string } {
+  const direct = resolveTargetOpen(targetKey, shouldFocusChat(kind, openLabel));
+  if (direct) {
+    return { onOpen: direct, openLabel: openLabel ?? undefined };
+  }
+  if (kind === "sync" || /webdav|云同步/i.test(title)) {
+    return {
+      onOpen: () => {
+        closeActivityCenter();
+        openSettingsPage("books", "library");
+      },
+      openLabel: openLabel ?? "检查同步设置",
+    };
+  }
+  return { openLabel: openLabel ?? undefined };
 }
 
 function persistClientRecord(entry: ActivityEntry) {
@@ -95,9 +179,27 @@ function persistClientRecord(entry: ActivityEntry) {
     artifactPath: entry.artifactPath ?? null,
     revealLabel: entry.revealLabel ?? null,
     updatedAt: entry.updatedAt,
+    previewUrl: entry.previewUrl ?? null,
+    fileSizeBytes: entry.fileSizeBytes ?? null,
+    durationSec: entry.durationSec ?? null,
+    aspectRatio: entry.aspectRatio ?? null,
+    hasKit: entry.hasKit ?? null,
+    fileExists: entry.fileExists ?? null,
   };
   persistedHistory.update((list) => {
-    const rest = list.filter((it) => it.id !== record.id);
+    const rest = list.filter((it) => {
+      if (it.id === record.id) return false;
+      if (
+        record.status === "done" &&
+        record.targetKey &&
+        it.status === "error" &&
+        it.kind === record.kind &&
+        it.targetKey === record.targetKey
+      ) {
+        return false;
+      }
+      return true;
+    });
     return [record, ...rest].slice(0, 200);
   });
   if (record.artifactPath) {
@@ -158,7 +260,27 @@ export async function openActivityOutputs(kind?: "video" | "image" | "all"): Pro
   }
 }
 
-export function openActivityCenter() {
+export function openActivityCenter(preferredTab?: ActivityTabId) {
+  let chosen: ActivityTabId;
+  if (preferredTab) {
+    chosen = preferredTab;
+  } else {
+    const all = mergedActivities();
+    const outputs = all.filter(isDeliverableActivity);
+    const tasks = all.filter((it) => !isDeliverableActivity(it));
+    if (outputs.some((it) => it.status === "running")) {
+      chosen = "outputs";
+    } else if (tasks.some((it) => it.status === "running")) {
+      chosen = "tasks";
+    } else if (outputs.length > 0) {
+      chosen = "outputs";
+    } else if (tasks.length > 0) {
+      chosen = "tasks";
+    } else {
+      chosen = "outputs";
+    }
+  }
+  activityCenterTab.set(chosen);
   activityCenterOpen.set(true);
   void refreshActivityHistory();
 }
@@ -170,14 +292,39 @@ export function closeActivityCenter() {
 export function upsertClientActivity(
   entry: Omit<ActivityEntry, "source" | "updatedAt"> & { updatedAt?: number },
 ) {
+  const fallback = resolveFallbackOpen(
+    entry.kind,
+    entry.title,
+    entry.targetKey,
+    entry.openLabel,
+  );
   const next: ActivityEntry = {
     ...entry,
     source: "client",
     updatedAt: entry.updatedAt ?? Date.now(),
-    onOpen: entry.onOpen ?? resolveTargetOpen(entry.targetKey),
+    openLabel: entry.openLabel ?? fallback.openLabel,
+    onOpen: entry.onOpen ?? fallback.onOpen,
     onReveal: entry.onReveal ?? resolveArtifactReveal(entry.artifactPath),
+    onRevealKit:
+      entry.onRevealKit ??
+      (entry.kind === "video" && entry.artifactPath && entry.hasKit
+        ? resolveArtifactReveal(entry.artifactPath, true)
+        : undefined),
   };
-  const list = clientTasks().filter((it) => it.id !== next.id);
+  const list = clientTasks().filter((it) => {
+    if (it.id === next.id) return false;
+    // When a retry starts or succeeds for the same (kind, targetKey), clear stale error cards.
+    if (
+      (next.status === "running" || next.status === "done") &&
+      next.targetKey &&
+      it.status === "error" &&
+      it.kind === next.kind &&
+      it.targetKey === next.targetKey
+    ) {
+      return false;
+    }
+    return true;
+  });
   clientTasks.set([next, ...list].slice(0, 50));
   if (next.status === "done" || next.status === "error") {
     persistClientRecord(next);
@@ -236,8 +383,26 @@ export async function trackClientActivity<T>(
   }
 }
 
-export function dismissCompletedActivities() {
-  clientTasks.set(clientTasks().filter((it) => it.status === "running"));
+export function dismissActivityEntry(entry: ActivityEntry) {
+  clientTasks.update((list) => list.filter((it) => it.id !== entry.id));
+  persistedHistory.update((list) => list.filter((it) => it.id !== entry.id));
+  if (entry.source === "backend" && entry.id.startsWith("backend:")) {
+    const rawId = entry.id.slice("backend:".length);
+    if (rawId) {
+      dismissedBackendIds.update((map) => ({ ...map, [rawId]: entry.updatedAt }));
+    }
+  }
+  try {
+    void sipApi.dismissActivityHistory(entry.id).catch(() => {});
+  } catch {
+    // ignore in headless test environments
+  }
+}
+
+export function clearTaskActivities() {
+  clientTasks.update((list) =>
+    list.filter((it) => it.status === "running" || isDeliverableActivity(it)),
+  );
   const dismissed = { ...dismissedBackendIds() };
   for (const t of activeTasks()) {
     if (t.done) {
@@ -245,12 +410,16 @@ export function dismissCompletedActivities() {
     }
   }
   dismissedBackendIds.set(dismissed);
-  persistedHistory.set([]);
+  persistedHistory.update((list) => list.filter(isDeliverableActivity));
   try {
-    void sipApi.clearCompletedActivityHistory().catch(() => {});
+    void sipApi.clearCompletedActivityHistory("tasks").catch(() => {});
   } catch {
     // ignore in headless test environments
   }
+}
+
+export function dismissCompletedActivities() {
+  clearTaskActivities();
 }
 
 function backendTaskTitle(kind: string): string {
@@ -353,6 +522,13 @@ export const mergedActivities = computed<ActivityEntry[]>(() => {
     if (rec.artifactPath && seenPaths.has(rec.artifactPath)) continue;
     seenIds.add(rec.id);
     if (rec.artifactPath) seenPaths.add(rec.artifactPath);
+    const fallback = resolveFallbackOpen(
+      rec.kind,
+      rec.title,
+      rec.targetKey,
+      rec.openLabel,
+    );
+    const hasKit = rec.hasKit ?? undefined;
     historyEntries.push({
       id: rec.id,
       kind: rec.kind,
@@ -363,10 +539,20 @@ export const mergedActivities = computed<ActivityEntry[]>(() => {
       source: "history",
       targetKey: rec.targetKey ?? undefined,
       artifactPath: rec.artifactPath ?? undefined,
-      openLabel: rec.openLabel ?? undefined,
+      openLabel: fallback.openLabel,
       revealLabel: rec.revealLabel ?? undefined,
-      onOpen: resolveTargetOpen(rec.targetKey),
+      previewUrl: rec.previewUrl ?? undefined,
+      fileSizeBytes: rec.fileSizeBytes ?? undefined,
+      durationSec: rec.durationSec ?? undefined,
+      aspectRatio: rec.aspectRatio ?? undefined,
+      hasKit,
+      fileExists: rec.fileExists ?? undefined,
+      onOpen: fallback.onOpen,
       onReveal: resolveArtifactReveal(rec.artifactPath),
+      onRevealKit:
+        rec.kind === "video" && rec.artifactPath && hasKit
+          ? resolveArtifactReveal(rec.artifactPath, true)
+          : undefined,
     });
   }
 

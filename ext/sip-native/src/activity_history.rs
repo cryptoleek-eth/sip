@@ -1,7 +1,7 @@
 /**
  * [INPUT]: depends on rusqlite (Connection, params), serde, serde_json, state::{SipState, TaskStatus}, rss_db::RssDb, subcast_core::db::get_episode_resolved
- * [OUTPUT]: exports ActivityHistoryRecord and CRUD/backfill/output-folder helpers (ensure_schema, list_history, upsert_record, record_backend_task, clear_completed, rescan_disk_artifacts, open_outputs_dir)
- * [POS]: Durable SQLite-backed background task & artifact history store in ext/sip-native, bridging live backend/client jobs with persistent cross-restart history and legacy generated-videos/generated-images discovery
+ * [OUTPUT]: exports ActivityHistoryRecord (with disk-enriched previewUrl, fileSizeBytes, durationSec, aspectRatio, hasKit, fileExists) and CRUD/backfill/dismiss/scoped-clear/export/output-folder helpers
+ * [POS]: 跳过带 .pending 的未验收视频。Durable SQLite-backed background task & artifact history store in ext/sip-native, bridging live backend/client jobs with persistent cross-restart history, legacy generated-videos/generated-images discovery, single-item dismiss, scoped task clear, and Downloads export
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::rss_db::RssDb;
@@ -18,7 +18,7 @@ use std::time::UNIX_EPOCH;
 const MAX_HISTORY_ROWS: usize = 200;
 const KV_CLEARED_AT: &str = "activity_history_cleared_at";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityHistoryRecord {
     pub id: String,
@@ -35,6 +35,18 @@ pub struct ActivityHistoryRecord {
     #[serde(default)]
     pub reveal_label: Option<String>,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_kit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_exists: Option<bool>,
 }
 
 pub fn ensure_schema(conn: &Connection) -> Result<()> {
@@ -75,6 +87,17 @@ pub fn upsert_in_db(db: &RssDb, record: &ActivityHistoryRecord) -> Result<()> {
     } else {
         chrono::Utc::now().timestamp_millis()
     };
+    let clean_target = clean_opt(record.target_key.as_deref());
+    let clean_kind = record.kind.trim();
+    if status == "done" {
+        if let Some(ref tk) = clean_target {
+            let _ = conn.execute(
+                "DELETE FROM activity_history
+                 WHERE status = 'error' AND kind = ?1 AND target_key = ?2 AND id != ?3",
+                params![clean_kind, tk, id],
+            );
+        }
+    }
     conn.execute(
         "INSERT INTO activity_history(
             id, kind, title, message, status, target_key, open_label, artifact_path, reveal_label, updated_at
@@ -91,11 +114,11 @@ pub fn upsert_in_db(db: &RssDb, record: &ActivityHistoryRecord) -> Result<()> {
             updated_at = excluded.updated_at",
         params![
             id,
-            record.kind.trim(),
+            clean_kind,
             record.title.trim(),
             record.message.trim(),
             status,
-            clean_opt(record.target_key.as_deref()),
+            clean_target,
             clean_opt(record.open_label.as_deref()),
             clean_opt(record.artifact_path.as_deref()),
             clean_opt(record.reveal_label.as_deref()),
@@ -115,6 +138,21 @@ pub fn upsert_in_db(db: &RssDb, record: &ActivityHistoryRecord) -> Result<()> {
 pub fn query_in_db(db: &RssDb, limit: usize) -> Result<Vec<ActivityHistoryRecord>> {
     let conn = db.conn();
     ensure_schema(conn)?;
+    // Auto-heal legacy error rows already superseded by a newer completed run for the same target.
+    let _ = conn.execute(
+        "DELETE FROM activity_history
+         WHERE status = 'error'
+           AND target_key IS NOT NULL
+           AND target_key != ''
+           AND EXISTS (
+               SELECT 1 FROM activity_history AS newer
+               WHERE newer.status = 'done'
+                 AND newer.kind = activity_history.kind
+                 AND newer.target_key = activity_history.target_key
+                 AND newer.updated_at >= activity_history.updated_at
+           )",
+        [],
+    );
     let cap = limit.clamp(1, MAX_HISTORY_ROWS) as i64;
     let mut stmt = conn.prepare(
         "SELECT id, kind, title, message, status, target_key, open_label, artifact_path, reveal_label, updated_at
@@ -134,13 +172,42 @@ pub fn query_in_db(db: &RssDb, limit: usize) -> Result<Vec<ActivityHistoryRecord
             artifact_path: r.get(7)?,
             reveal_label: r.get(8)?,
             updated_at: r.get(9)?,
+            ..Default::default()
         })
     })?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row?);
+        let mut rec = row?;
+        enrich_disk_metadata(&mut rec);
+        out.push(rec);
     }
     Ok(out)
+}
+
+pub fn dismiss_record_in_db(db: &RssDb, id: &str) -> Result<usize> {
+    let conn = db.conn();
+    ensure_schema(conn)?;
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("activity_history id 不能为空"));
+    }
+    let deleted = conn.execute("DELETE FROM activity_history WHERE id = ?1", params![trimmed])?;
+    Ok(deleted)
+}
+
+pub fn clear_completed_scoped_in_db(db: &RssDb, now_ms: i64, scope: &str) -> Result<usize> {
+    if scope == "tasks" {
+        let conn = db.conn();
+        ensure_schema(conn)?;
+        let deleted = conn.execute(
+            "DELETE FROM activity_history
+             WHERE kind NOT IN ('video', 'ai')
+               AND (artifact_path IS NULL OR artifact_path = '')",
+            [],
+        )?;
+        return Ok(deleted);
+    }
+    clear_completed_in_db(db, now_ms)
 }
 
 pub fn clear_completed_in_db(db: &RssDb, now_ms: i64) -> Result<usize> {
@@ -189,7 +256,7 @@ pub fn sync_disk_artifacts_in_db(
                 continue;
             }
             let mp4_path = dir_path.join("video.mp4");
-            if !mp4_path.is_file() {
+            if dir_path.join(".pending").exists() || !mp4_path.is_file() {
                 continue;
             }
             let mp4_str = mp4_path.to_string_lossy().into_owned();
@@ -213,6 +280,7 @@ pub fn sync_disk_artifacts_in_db(
                 artifact_path: Some(mp4_str.clone()),
                 reveal_label: Some("打开文件夹".to_string()),
                 updated_at: mtime_ms,
+                ..Default::default()
             };
             if upsert_in_db(db, &rec).is_ok() {
                 existing_paths.insert(mp4_str);
@@ -253,6 +321,7 @@ pub fn sync_disk_artifacts_in_db(
                 artifact_path: Some(path_str.clone()),
                 reveal_label: Some("打开文件夹".to_string()),
                 updated_at: mtime_ms,
+                ..Default::default()
             };
             if upsert_in_db(db, &rec).is_ok() {
                 existing_paths.insert(path_str);
@@ -315,6 +384,7 @@ pub fn record_backend_task(state: &SipState, task: &TaskStatus) {
         artifact_path: None,
         reveal_label: None,
         updated_at: task.updated_at,
+        ..Default::default()
     };
     let db = state.rss_db.lock();
     let _ = upsert_in_db(&db, &rec);
@@ -350,11 +420,97 @@ pub fn upsert_from_payload(state: &SipState, payload: &Value) -> Result<Value> {
     Ok(json!({ "ok": true }))
 }
 
-pub fn clear_completed(state: &SipState) -> Result<Value> {
+pub fn dismiss_record(state: &SipState, payload: &Value) -> Result<Value> {
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少任务记录 id"))?;
+    let db = state.rss_db.lock();
+    let deleted = dismiss_record_in_db(&db, id)?;
+    Ok(json!({ "ok": true, "deleted": deleted }))
+}
+
+pub fn clear_completed(state: &SipState, payload: &Value) -> Result<Value> {
+    let scope = payload
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
     let now_ms = chrono::Utc::now().timestamp_millis();
     let db = state.rss_db.lock();
-    let deleted = clear_completed_in_db(&db, now_ms)?;
+    let deleted = clear_completed_scoped_in_db(&db, now_ms, scope)?;
     Ok(json!({ "ok": true, "deleted": deleted }))
+}
+
+pub fn export_artifact_to_dir(src_raw: &str, title_raw: Option<&str>, dest_dir: &Path) -> Result<PathBuf> {
+    let clean_src = src_raw.trim().strip_prefix("file://").unwrap_or(src_raw.trim());
+    let src = Path::new(clean_src);
+    if !src.is_file() {
+        return Err(anyhow!("文件不存在：{clean_src}"));
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "mp4" | "png" | "jpg" | "jpeg" | "webp"))
+        .unwrap_or_else(|| "mp4".to_string());
+    let stripped_title = title_raw
+        .map(str::trim)
+        .map(|t| {
+            t.strip_prefix("讲解视频 · ")
+                .or_else(|| t.strip_prefix("AI 生图 · "))
+                .unwrap_or(t)
+                .trim()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Sip-Output");
+    let safe_base: String = stripped_title
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            _ if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect();
+    let base = if safe_base.is_empty() {
+        "Sip-Output".to_string()
+    } else {
+        safe_base
+    };
+    std::fs::create_dir_all(dest_dir).context("创建下载目录失败")?;
+    let mut dest = dest_dir.join(format!("{base}.{ext}"));
+    if dest.exists() {
+        for n in 2..1000 {
+            let cand = dest_dir.join(format!("{base} ({n}).{ext}"));
+            if !cand.exists() {
+                dest = cand;
+                break;
+            }
+        }
+    }
+    std::fs::copy(src, &dest).context("保存文件到下载文件夹失败")?;
+    Ok(dest)
+}
+
+pub fn export_artifact_to_downloads(payload: &Value) -> Result<Value> {
+    let raw_path = payload["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("缺少产出文件路径"))?;
+    let title = payload.get("title").and_then(Value::as_str);
+    let downloads = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .ok_or_else(|| anyhow!("找不到下载文件夹"))?;
+    let dest = export_artifact_to_dir(raw_path, title, &downloads)?;
+    Ok(json!({ "ok": true, "path": dest.to_string_lossy() }))
 }
 
 pub fn open_outputs_dir(state: &SipState, kind: Option<&str>) -> Result<Value> {
@@ -429,6 +585,79 @@ fn is_supported_image(path: &Path) -> bool {
     )
 }
 
+fn path_to_file_url(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let mut encoded = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            ' ' => encoded.push_str("%20"),
+            '#' => encoded.push_str("%23"),
+            '?' => encoded.push_str("%3F"),
+            _ => encoded.push(ch),
+        }
+    }
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn enrich_disk_metadata(rec: &mut ActivityHistoryRecord) {
+    let Some(raw) = rec.artifact_path.clone() else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let clean = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let p = Path::new(clean);
+    let exists = p.is_file();
+    rec.file_exists = Some(exists);
+    if exists {
+        rec.file_size_bytes = std::fs::metadata(p).ok().map(|m| m.len());
+    }
+    let is_mp4 = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    if rec.kind == "video" || is_mp4 {
+        if let Some(dir) = p.parent() {
+            let poster = dir.join("poster.jpg");
+            let kit_dir = dir.join("kit");
+            let kit_cover = kit_dir.join("cover.jpg");
+            if poster.is_file() {
+                rec.preview_url = Some(path_to_file_url(&poster));
+            } else if kit_cover.is_file() {
+                rec.preview_url = Some(path_to_file_url(&kit_cover));
+            }
+            if kit_dir.is_dir() {
+                rec.has_kit = Some(true);
+            }
+            let meta_path = dir.join("meta.json");
+            if let Ok(raw_meta) = std::fs::read_to_string(&meta_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw_meta) {
+                    if let Some(d) = v["durationSec"].as_f64().filter(|d| *d > 0.0) {
+                        rec.duration_sec = Some(d);
+                    }
+                    if let Some(ar) = v["aspectRatio"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        rec.aspect_ratio = Some(ar.to_string());
+                    }
+                }
+            }
+        }
+    } else if rec.kind == "ai" && exists && is_supported_image(p) {
+        rec.preview_url = Some(path_to_file_url(p));
+    }
+}
+
 fn dir_has_files(dir: &Path) -> bool {
     std::fs::read_dir(dir)
         .ok()
@@ -496,6 +725,7 @@ mod tests {
                 artifact_path: Some("/tmp/a.png".into()),
                 reveal_label: Some("打开文件夹".into()),
                 updated_at: 1000,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -512,6 +742,7 @@ mod tests {
                 artifact_path: None,
                 reveal_label: None,
                 updated_at: 2000,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -565,6 +796,141 @@ mod tests {
         // Manual rescan restores them
         assert_eq!(sync_disk_artifacts_in_db(&db, &dir, true).unwrap(), 2);
         assert_eq!(query_in_db(&db, 50).unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enriches_disk_metadata_for_video_and_image() {
+        let dir = temp_dir("enrich");
+        let db = RssDb::open(&dir.join("rss.sqlite")).unwrap();
+
+        let vid_dir = dir.join("generated-videos").join("v with space");
+        let kit_dir = vid_dir.join("kit");
+        std::fs::create_dir_all(&kit_dir).unwrap();
+        std::fs::write(vid_dir.join("video.mp4"), b"0123456789").unwrap();
+        std::fs::write(vid_dir.join("poster.jpg"), b"jpg").unwrap();
+        std::fs::write(
+            vid_dir.join("meta.json"),
+            r#"{"title":"测试视频","archetype":"概念拆解","durationSec":42.5,"aspectRatio":"9:16"}"#,
+        )
+        .unwrap();
+
+        let img_dir = dir.join("generated-images");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::write(img_dir.join("diagram.png"), b"png-bytes").unwrap();
+
+        assert_eq!(sync_disk_artifacts_in_db(&db, &dir, false).unwrap(), 2);
+        let rows = query_in_db(&db, 50).unwrap();
+        let vid = rows.iter().find(|r| r.kind == "video").unwrap();
+        assert_eq!(vid.file_exists, Some(true));
+        assert_eq!(vid.file_size_bytes, Some(10));
+        assert_eq!(vid.duration_sec, Some(42.5));
+        assert_eq!(vid.aspect_ratio.as_deref(), Some("9:16"));
+        assert_eq!(vid.has_kit, Some(true));
+        assert!(vid.preview_url.as_deref().unwrap().contains("v%20with%20space/poster.jpg"));
+
+        let img = rows.iter().find(|r| r.kind == "ai").unwrap();
+        assert_eq!(img.file_exists, Some(true));
+        assert_eq!(img.file_size_bytes, Some(9));
+        assert!(img.preview_url.as_deref().unwrap().ends_with("/diagram.png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismiss_and_scoped_clear_preserve_deliverables() {
+        let dir = temp_dir("scoped");
+        let db = RssDb::open(&dir.join("rss.sqlite")).unwrap();
+
+        for rec in [
+            ActivityHistoryRecord {
+                id: "vid-1".into(),
+                kind: "video".into(),
+                title: "讲解视频 · A".into(),
+                message: "完成".into(),
+                status: "done".into(),
+                updated_at: 4000,
+                ..Default::default()
+            },
+            ActivityHistoryRecord {
+                id: "img-1".into(),
+                kind: "ai".into(),
+                title: "AI 生图 · B".into(),
+                message: "完成".into(),
+                status: "done".into(),
+                updated_at: 3000,
+                ..Default::default()
+            },
+            ActivityHistoryRecord {
+                id: "err-1".into(),
+                kind: "transcribe".into(),
+                title: "音视频转写 · C".into(),
+                message: "no speech detected".into(),
+                status: "error".into(),
+                updated_at: 2000,
+                ..Default::default()
+            },
+            ActivityHistoryRecord {
+                id: "sync-1".into(),
+                kind: "sync".into(),
+                title: "WebDAV 同步".into(),
+                message: "认证失败".into(),
+                status: "error".into(),
+                updated_at: 1000,
+                ..Default::default()
+            },
+        ] {
+            upsert_in_db(&db, &rec).unwrap();
+        }
+
+        // Single-item dismiss removes only err-1
+        assert_eq!(dismiss_record_in_db(&db, "err-1").unwrap(), 1);
+        assert_eq!(query_in_db(&db, 50).unwrap().len(), 3);
+
+        // Scoped task clear removes sync-1 but preserves vid-1 and img-1, and does not advance cleared watermark
+        assert_eq!(clear_completed_scoped_in_db(&db, 999999, "tasks").unwrap(), 1);
+        assert!(db.get_kv(KV_CLEARED_AT).is_none());
+        let left = query_in_db(&db, 50).unwrap();
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().any(|r| r.id == "vid-1"));
+        assert!(left.iter().any(|r| r.id == "img-1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_artifact_strips_prefix_and_handles_collisions() {
+        let dir = temp_dir("export");
+        let src_mp4 = dir.join("video.mp4");
+        let src_png = dir.join("image.png");
+        let downloads = dir.join("downloads");
+        std::fs::write(&src_mp4, b"mp4-data").unwrap();
+        std::fs::write(&src_png, b"png-data").unwrap();
+
+        let p1 = export_artifact_to_dir(
+            &format!("file://{}", src_mp4.to_string_lossy()),
+            Some("讲解视频 · 量子计算: 入门/进阶"),
+            &downloads,
+        )
+        .unwrap();
+        assert_eq!(p1.file_name().unwrap().to_string_lossy(), "量子计算 入门 进阶.mp4");
+
+        let p2 = export_artifact_to_dir(
+            &src_mp4.to_string_lossy(),
+            Some("讲解视频 · 量子计算: 入门/进阶"),
+            &downloads,
+        )
+        .unwrap();
+        assert_eq!(p2.file_name().unwrap().to_string_lossy(), "量子计算 入门 进阶 (2).mp4");
+
+        let p3 = export_artifact_to_dir(
+            &src_png.to_string_lossy(),
+            Some("AI 生图 · 提示词框架"),
+            &downloads,
+        )
+        .unwrap();
+        assert_eq!(p3.file_name().unwrap().to_string_lossy(), "提示词框架.png");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

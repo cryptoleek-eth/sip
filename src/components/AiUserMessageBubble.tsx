@@ -1,0 +1,251 @@
+/**
+ * [INPUT]: depends on nsh primitives (signal, Text, View), Lucide icons from ./Icons, starter prompt registries from ./AiChatEmptyIntro, and DEFAULT_QUICK_PROMPTS / readQuickPrompts from ../utils/quickPrompts
+ * [OUTPUT]: exports summarizeBuiltInPrompt (maps any built-in or saved quick prompt to a crisp short title + semantic icon) and AiUserMessageBubble (soft neutral, collapsible narrow-sidebar user message bubble)
+ * [POS]: Shared user-turn bubble reused by MediaCompanionPanel, ArticleReader, and BookReaderInspector to replace heavy dark bubbles and hide verbose internal prompt templates
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+import { signal, Text, View } from "nsh";
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  Clapperboard,
+  Code2,
+  Compass,
+  Feather,
+  GitBranch,
+  GraduationCap,
+  Ico,
+  ImageIcon,
+  Layers,
+  MessageSquare,
+  Quote,
+  Search,
+} from "./Icons";
+import { ARTICLE_PROMPTS, BOOK_PROMPTS, MEDIA_PROMPTS } from "./AiChatEmptyIntro";
+import { DEFAULT_QUICK_PROMPTS, readQuickPrompts } from "../utils/quickPrompts";
+
+export interface BuiltInPromptSummary {
+  label: string;
+  icon: string;
+}
+
+function normalizePromptText(raw: string): string {
+  return (raw || "").replace(/\s+/g, " ").trim();
+}
+
+/** Legacy starter prompts kept so existing SQLite Q&A history also displays clean short titles. */
+const LEGACY_PROMPT_PREFIXES: ReadonlyArray<{ prefix: string; label: string; icon: string }> = [
+  { prefix: "请帮我批判性地审视这篇文章", label: "拆解底层逻辑与局限", icon: Layers },
+  { prefix: "读完这篇文章，对我日常的工作", label: "给我的行动启发", icon: Compass },
+  { prefix: "请把这篇文章中提到的关键案例", label: "梳理关键案例与数据", icon: Search },
+  { prefix: "请从这篇文章里挑出 5 句", label: "摘录最值得分享的金句", icon: Quote },
+  { prefix: "请把这期节目里提到的具体案例", label: "梳理关键案例与数据", icon: Layers },
+  { prefix: "听完这期节目，有哪些反常识", label: "听完最值得带走的启发", icon: Compass },
+  { prefix: "请按时间顺序梳理这期节目", label: "按话题梳理时间线", icon: Search },
+];
+
+function pickQuickPromptIcon(id: string, body: string): string {
+  if (id.includes("quiz")) return GraduationCap;
+  if (id.includes("diagram") || body.startsWith("/画图")) return ImageIcon;
+  if (id.includes("infographic")) return Code2;
+  if (id.includes("feynman")) return MessageSquare;
+  if (id.includes("redteam") || id.includes("assumptions")) return Layers;
+  if (id.includes("action")) return Compass;
+  if (id.includes("quote")) return Quote;
+  if (id.includes("outline")) return BookOpen;
+  return Feather;
+}
+
+/**
+ * Recognizes Sip's built-in and saved quick prompts (including historical turns persisted in SQLite)
+ * so narrow Q&A sidebars display a crisp short title with an optional prompt disclosure toggle.
+ */
+export function summarizeBuiltInPrompt(raw: string): BuiltInPromptSummary | null {
+  const text = (raw || "").trim();
+  if (!text) return null;
+
+  // 1. Structural / multimodal built-in prompts (works across wording tweaks)
+  if (
+    text.includes("```artifact") &&
+    (text.includes("交互式信息图解") || text.includes("var(--sip-paper)"))
+  ) {
+    return { label: "生成交互图解", icon: Code2 };
+  }
+  if (text.includes("```mindmap") && text.includes("思维导图")) {
+    return { label: "生成思维导图", icon: GitBranch };
+  }
+  if (text.includes("```infographic") && text.includes("信息图")) {
+    return { label: "生成矢量信息图", icon: Code2 };
+  }
+  if (text.startsWith("请直接基于") && text.includes("知识讲解短视频")) {
+    return { label: "生成讲解视频", icon: Clapperboard };
+  }
+
+  const norm = normalizePromptText(text);
+
+  // 2. Exact match against all starter prompts (Article / Media / Book)
+  for (const list of [ARTICLE_PROMPTS, MEDIA_PROMPTS, BOOK_PROMPTS]) {
+    for (const item of list) {
+      if (item.action === "video") continue;
+      if (normalizePromptText(item.prompt) === norm) {
+        return { label: item.title, icon: item.icon };
+      }
+    }
+  }
+
+  // 3. Exact match against built-in + user-saved Quick Prompts (only collapse when body is notably longer than title)
+  for (const item of DEFAULT_QUICK_PROMPTS) {
+    if (normalizePromptText(item.body) === norm) {
+      return { label: item.title, icon: pickQuickPromptIcon(item.id, item.body) };
+    }
+  }
+  for (const item of readQuickPrompts()) {
+    const bodyNorm = normalizePromptText(item.body);
+    if (bodyNorm && bodyNorm === norm && bodyNorm.length > item.title.length + 12) {
+      return { label: item.title, icon: pickQuickPromptIcon(item.id, item.body) };
+    }
+  }
+
+  // 4. Legacy starter prompts persisted from earlier versions
+  for (const legacy of LEGACY_PROMPT_PREFIXES) {
+    if (norm.startsWith(legacy.prefix)) {
+      return { label: legacy.label, icon: legacy.icon };
+    }
+  }
+
+  return null;
+}
+
+/** Counts approximate visual lines / length to decide whether an ordinary user prompt should auto-collapse. */
+function isLongUserPrompt(raw: string): boolean {
+  const trimmed = (raw || "").trim();
+  if (trimmed.length > 140) return true;
+  const lineCount = trimmed.split("\n").length;
+  return lineCount > 4;
+}
+
+export function AiUserMessageBubble(props: {
+  content: () => string;
+  jumped?: () => boolean;
+  sourceQuote?: () => string | null | undefined;
+  canJumpSource?: () => boolean;
+  onJumpSource?: () => void;
+  fontSize?: () => number;
+  lineHeight?: () => number;
+}) {
+  const expanded = signal(false);
+
+  const preset = () => summarizeBuiltInPrompt(props.content());
+  const longText = () => !preset() && isLongUserPrompt(props.content());
+  const hasQuote = () => Boolean(props.sourceQuote?.());
+  const fontSize = () => props.fontSize?.() ?? 13;
+  const lineHeight = () => props.lineHeight?.() ?? Math.round(fontSize() * 1.54);
+
+  return (
+    <View
+      testID="ai-user-bubble"
+      class={
+        props.jumped?.()
+          ? hasQuote()
+            ? "self-stretch rounded-2xl bg-sip-dot/10 border border-sip-dot/60 px-3.5 py-2.5 gap-1.5"
+            : "self-end rounded-2xl bg-sip-dot/10 border border-sip-dot/60 px-3.5 py-2.5 max-w-[90%] gap-1.5"
+          : hasQuote()
+            ? "self-stretch rounded-2xl bg-secondary border border-border/70 px-3.5 py-2.5 gap-1.5"
+            : "self-end rounded-2xl bg-secondary border border-border/70 px-3.5 py-2.5 max-w-[90%] gap-1.5"
+      }
+    >
+      <If when={hasQuote()}>
+        <View class="rounded-lg bg-background/80 border border-border/70 px-2.5 py-2 gap-1">
+          <Text class="line-clamp-2 text-[11.5px] leading-[17px] text-muted-foreground">
+            “{props.sourceQuote?.()}”
+          </Text>
+          <If when={Boolean(props.canJumpSource?.() && props.onJumpSource)}>
+            <View
+              onPress={() => props.onJumpSource?.()}
+              role="button"
+              style={{ cursor: "pointer" }}
+              class="self-start active:opacity-75"
+            >
+              <Text class="text-[11px] font-medium text-sip-accent">↩ 查看原文</Text>
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <If
+        when={preset()}
+        else={
+          <View class="gap-1.5">
+            <Text
+              class={
+                longText() && !expanded()
+                  ? "text-foreground line-clamp-4"
+                  : "text-foreground"
+              }
+              style={{ fontSize: fontSize(), lineHeight: lineHeight() }}
+            >
+              {props.content()}
+            </Text>
+            <If when={longText()}>
+              <View
+                role="button"
+                onPress={() => expanded.set(!expanded())}
+                style={{ cursor: "pointer" }}
+                class="self-start flex-row items-center gap-1 rounded-md px-1.5 py-0.5 -ml-1 hover:bg-accent active:opacity-75"
+              >
+                <Ico
+                  icon={expanded() ? ChevronUp : ChevronDown}
+                  size={12}
+                  class="text-muted-foreground"
+                />
+                <Text class="text-[11px] font-medium text-muted-foreground">
+                  {expanded() ? "收起" : "展开全部"}
+                </Text>
+              </View>
+            </If>
+          </View>
+        }
+      >
+        {(info) => (
+          <View class="gap-1.5">
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+                <Ico
+                  icon={info().icon}
+                  size={13}
+                  class="text-sip-accent shrink-0"
+                />
+                <Text class="text-[13px] font-medium leading-[19px] text-foreground line-clamp-1">
+                  {info().label}
+                </Text>
+              </View>
+              <View
+                role="button"
+                onPress={() => expanded.set(!expanded())}
+                style={{ cursor: "pointer" }}
+                class="flex-row items-center gap-0.5 rounded-md px-1.5 py-0.5 hover:bg-accent active:opacity-75 shrink-0"
+              >
+                <Text class="text-[10.5px] text-muted-foreground">
+                  {expanded() ? "收起" : "提示词"}
+                </Text>
+                <Ico
+                  icon={expanded() ? ChevronUp : ChevronDown}
+                  size={11}
+                  class="text-muted-foreground"
+                />
+              </View>
+            </View>
+            <If when={expanded()}>
+              <View class="rounded-lg bg-background/70 border border-border/60 px-2.5 py-2">
+                <Text class="text-[11.5px] leading-[17px] text-muted-foreground">
+                  {props.content()}
+                </Text>
+              </View>
+            </If>
+          </View>
+        )}
+      </If>
+    </View>
+  );
+}

@@ -1,0 +1,160 @@
+# [INPUT]: 正式标签、指定提交或 release.sh 的版本与构建号。使用 NSH 0.10.1 的 runner 配置。
+# [OUTPUT]: 已启动验证的 Linux x64 压缩包和校验文件。
+# [POS]: 候选包只传到 Actions。已带桌面包的发布不重复编译。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
+name: Build Linux Release
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Version and build for release.sh, for example 0.4.3+23. Never publishes."
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: Existing stable tag. Leave blank to test the selected commit without publishing.
+        required: false
+        default: ""
+        type: string
+  release:
+    types: [published]
+permissions:
+  contents: read
+env:
+  TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+  NSH_VERSION: v0.10.1
+  # rust-cache 会设置此值。命中原生程序时也须使用同一编译环境。
+  CARGO_INCREMENTAL: "0"
+  SIP_CANDIDATE: ${{ inputs.candidate }}
+jobs:
+  build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.release.prerelease && !contains(github.event.release.tag_name, '-')
+      && !contains(github.event.release.body, '<!-- sip:desktop-bundled -->'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - if: github.event_name == 'release' || inputs.release_tag != ''
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TAG && format('refs/tags/{0}', env.TAG) || github.sha }}
+          persist-credentials: false
+      - name: Set candidate version
+        if: github.event_name == 'workflow_dispatch' && inputs.candidate != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 -B scripts/desktop_release.py stage
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        id: rust
+        with:
+          key: nsh-${{ env.NSH_VERSION }}-runner16-${{ hashFiles('nsh.lock') }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag == '' }}
+          # 仓库根目录没有 Cargo.toml。NSH 在此处的 target 编译运行时。
+          workspaces: |
+            ext/sip-native -> target
+            ext/subcast-core -> target
+          cache-directories: target
+          cache-all-crates: true
+          cache-bin: false
+      - name: Identify native inputs
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag == ''
+        id: identity
+        run: python3 -B scripts/check-build-cache.py key package
+      - name: Restore verified NSH executables
+        id: native
+        if: steps.identity.outputs.key != ''
+        uses: actions/cache@v4
+        with:
+          key: sip-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.NSH_VERSION }}-${{ steps.identity.outputs.key }}
+          path: |
+            .nsh/rust-describe/Cargo.lock
+            .nsh/rust-describe/.built
+            target/describe/nsh-app-*-describe
+            target/runner/nsh-app-*-linux-app
+      - name: Measure restored Rust libraries
+        if: inputs.release_tag == ''
+        env:
+          CACHE_HIT: ${{ steps.rust.outputs.cache-hit }}
+          NATIVE_CACHE_HIT: ${{ steps.native.outputs.cache-hit }}
+        run: python3 scripts/check-build-cache.py before package
+      - name: Install GTK and Native Shell
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev libdbus-1-dev pkg-config libudev-dev libxdo-dev libayatana-appindicator3-dev libgtk-4-dev libwebkitgtk-6.0-dev libasound2-dev libssl-dev libfontconfig-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev xvfb xauth dbus-x11 fonts-noto-cjk gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+          curl -fsSL https://nsh.dev/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Package Linux x64
+        env:
+          CARGO_PROFILE_RUNNER_LTO: 'off'
+          CARGO_PROFILE_RUNNER_CODEGEN_UNITS: '16'
+        run: |
+          TAG="${TAG:-v$(jq -r .version nsh.json)}"
+          test "v$(jq -r .version nsh.json)" = "$TAG"
+          python3 scripts/pack-hackerbooks.py --sample
+          nsh --version
+          # 老标签的 **/*.ts 也会匹配 CMake 生成的 compiler_depend.ts。
+          jq '.exclude = ((.exclude // []) + ["**/target/**", "**/node_modules/**"] | unique)' tsconfig.json > tsconfig.tmp
+          mv tsconfig.tmp tsconfig.json
+          nsh check
+          nsh package --target linux -v
+          mkdir dist
+          cp .nsh/out/Sip-*-linux-*.tar.gz "dist/Sip-${TAG#v}-linux-x86_64.tar.gz"
+          cd dist && sha256sum "Sip-${TAG#v}-linux-x86_64.tar.gz" > "Sip-${TAG#v}-linux-x86_64.tar.gz.sha256"
+      - name: Measure Rust libraries after build
+        if: inputs.release_tag == ''
+        env:
+          NATIVE_CACHE_HIT: ${{ steps.native.outputs.cache-hit }}
+          NATIVE_CHECK: ${{ steps.identity.outputs.key }}
+        run: python3 scripts/check-build-cache.py after package
+      - name: Launch packaged app and verify Clipper
+        run: |
+          mkdir probe
+          tar xzf dist/*.tar.gz -C probe
+          find probe -maxdepth 3 -type f | head -40
+          export SIP_DATA_DIR="$RUNNER_TEMP/sip" GSK_RENDERER=cairo
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' python3 - <<'PY'
+          import json, os, pathlib, subprocess, time, urllib.request
+          exe=next(p for p in pathlib.Path("probe").rglob("*") if p.is_file() and p.name.lower()=="sip")
+          cfg=pathlib.Path(os.environ["SIP_DATA_DIR"])/"mcp-server.json"
+          app=subprocess.Popen([exe.resolve()],cwd=exe.parent)
+          try:
+              for _ in range(90):
+                  assert app.poll() is None
+                  if cfg.exists(): break
+                  time.sleep(1)
+              time.sleep(5)
+              info=json.loads(cfg.read_text())
+              base=info["url"].removesuffix("/mcp")
+              assert base.startswith("http://127.0.0.1:")
+              for api in ("clip","x-bookmarks"):
+                  req=urllib.request.Request(f"{base}/api/{api}/handshake",headers={"Authorization":info["authorization"]})
+                  with urllib.request.urlopen(req, timeout=10) as r:
+                      assert json.load(r)["ok"]
+                  print(api,"OK")
+              assert app.poll() is None
+          finally:
+              if app.poll() is None: app.terminate()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.candidate && format('Sip-linux-{0}', inputs.candidate) || 'linux-x64' }}
+          path: dist/*
+  publish:
+    needs: build
+    if: github.event_name == 'release' || (inputs.release_tag != '' && inputs.candidate == '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c "Sip-${TAG#v}-linux-x86_64.tar.gz.sha256"
+          gh release upload "$TAG" "Sip-${TAG#v}-linux-x86_64.tar.gz" "Sip-${TAG#v}-linux-x86_64.tar.gz.sha256" --repo "$GITHUB_REPOSITORY"

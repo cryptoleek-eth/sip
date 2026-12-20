@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (computed, effect, Image, openUrl, Scroll, signal, Text, View), Input from "nsh/base", sipApi, appStore, bilingual, socialMeta (incl. formatDisplaySocialHandle), AdaptiveMediaGrid, SocialVideoPlayer, Icons, format, fonts, SipArt, SipButton, SipPixelFriend, SipTooltip
- * [OUTPUT]: exports SocialStreamView centered 640pt warm paper card stream for X, Weibo, Bluesky, 即刻, and RSSHub micro-posts with automatic bilingual translation, on-demand Weibo longtext/quote hydration, inline video playback, multi-link cards, unified fullscreen lightbox gallery (including quoted images), quote/poster bridge, and deep-read handoff
+ * [OUTPUT]: exports SocialStreamView centered 640pt warm paper card stream for X, Weibo, Bluesky, 即刻, 知乎, and Reddit micro-posts with automatic bilingual translation, on-demand Weibo longtext/quote hydration, inline video playback, multi-link cards, unified fullscreen lightbox gallery (including quoted images), quote/poster bridge, and deep-read handoff
  * [POS]: Full-width calm social stream workspace inside SipShell when activeChannel().mode === "social"
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -77,7 +77,7 @@ function resolveMetaOrFallback(art: RssArticle): SocialPostMeta {
   const img = art.image ? resolveSocialMediaUrl(art.image, "image") : "";
   return (
     parseSocialMeta(art.socialMetaJson) ?? {
-      platform: "rsshub",
+      platform: "web",
       author: art.sourceName,
       handle: "",
       avatar: null,
@@ -153,10 +153,13 @@ export function SocialStreamView() {
     return PLATFORM_ORDER.filter((p) => present.has(p));
   });
 
-  const filteredPosts = computed(() => {
+  const activeChannelPlatform = computed(() => {
     const ch = activeChannel();
-    const chPlat = ch.mode === "social" && !ch.feedId ? ch.platform : undefined;
-    const pf = chPlat || platformFilter();
+    return ch.mode === "social" && !ch.feedId ? ch.platform : undefined;
+  });
+
+  const filteredPosts = computed(() => {
+    const pf = activeChannelPlatform() || platformFilter();
     const originalOnly = Boolean(sipSettings().socialOriginalOnly);
     const q = localQuery().trim().toLowerCase();
     const f = streamFilter();
@@ -449,7 +452,7 @@ export function SocialStreamView() {
       {/* Filter & Quick Search Strip */}
       <View class="flex-row flex-wrap items-center justify-between gap-2.5 px-6 py-2.5 border-b border-border bg-secondary">
         <View class="flex-row flex-wrap items-center gap-1.5">
-          <If when={!activeFeed() && subscribedPlatforms().length >= 2}>
+          <If when={!activeFeed() && !activeChannelPlatform() && subscribedPlatforms().length >= 2}>
             <View
               onPress={() => platformFilter.set("all")}
               role="button"
@@ -586,8 +589,23 @@ export function SocialStreamView() {
       <Scroll class="flex-1" contentClass="px-6 py-7 items-center">
         <View class="w-full flex-col gap-4" style={{ maxWidth: 640 }}>
           <If when={Boolean(streamError())}>
-            <View class="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/25 px-4 py-3">
+            <View class="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/25 px-4 py-3 flex-col gap-2.5">
               <Text class="text-[12.5px] text-rose-700 dark:text-rose-300">{streamError()}</Text>
+              <View class="flex-row items-center gap-2">
+                <SipButton
+                  label="重试"
+                  size="xs"
+                  variant="secondary"
+                  loading={refreshing}
+                  onPress={() => void handleRefresh()}
+                />
+                <SipButton
+                  label="账号与登录设置"
+                  size="xs"
+                  variant="ghost"
+                  onPress={() => openSettingsPage("social")}
+                />
+              </View>
             </View>
           </If>
 
@@ -601,20 +619,42 @@ export function SocialStreamView() {
                 <View class="py-16 items-center gap-3">
                   <SipPixelFriend kind="read" />
                   <Text class="text-[17px] font-semibold text-foreground">
-                    {socialFeeds().length === 0 ? "还没有订阅任何 X 或微博博主" : "当前筛选下暂无动态"}
+                    {socialFeeds().length === 0 ? "还没有订阅任何社交动态源" : "当前筛选下暂无动态"}
                   </Text>
                   <Text class="text-[12.5px] text-muted-foreground text-center max-w-[380px]">
-                    支持搜索订阅 X、微博、Bluesky 博主，或粘贴主页链接与 rsshub:// 路由；动态不打扰长文未读数，可随时翻译、收金句与生成海报。
+                    支持搜索订阅 X、微博、即刻、知乎、Bluesky、Reddit 等平台博主，或直接粘贴主页与单篇链接。
                   </Text>
                   <View class="flex-row items-center gap-2.5 pt-2">
+                    <If
+                      when={
+                        socialFeeds().length > 0 &&
+                        (Boolean(localQuery().trim()) ||
+                          platformFilter() !== "all" ||
+                          streamFilter() !== "all" ||
+                          Boolean(sipSettings().socialOriginalOnly))
+                      }
+                    >
+                      <SipButton
+                        label="重置筛选"
+                        variant="primary"
+                        onPress={() => {
+                          localQuery.set("");
+                          platformFilter.set("all");
+                          streamFilter.set("all");
+                          if (sipSettings().socialOriginalOnly) {
+                            void updateSipTypography({ socialOriginalOnly: false });
+                          }
+                        }}
+                      />
+                    </If>
                     <SipButton
                       label="搜索并订阅博主"
                       icon={Plus}
-                      variant="primary"
+                      variant={socialFeeds().length === 0 ? "primary" : "secondary"}
                       onPress={() => openDiscoverPage("social")}
                     />
                     <SipButton
-                      label="配置 Cookie / API / RSSHub"
+                      label="配置平台账号与 API"
                       icon={Settings}
                       variant="secondary"
                       onPress={() => openSettingsPage("social")}
@@ -813,7 +853,7 @@ export function SocialStreamView() {
                             );
                           }
                           return style() === "paper" ? (
-                            <View class="rounded-xl bg-secondary px-3.5 py-2.5">
+                            <View class="pt-2 border-t border-border/60">
                               {textEl}
                             </View>
                           ) : textEl;

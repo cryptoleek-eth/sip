@@ -1,6 +1,6 @@
 /**
- * [INPUT]: depends on state::SipState, rss_db::{RssDb, PersonalFeed, HighlightItem, SyncedQiaomuOverride, SyncedArticleMeta}, webdav_client::SyncTransport, book_db::sha256_bytes, subcast_core::{db, model::Show, vocab}, rusqlite, serde_json, chrono
- * [OUTPUT]: exports AppSyncScopes, AppSyncReport, sync_all_domains, clear_app_sync_marks
+ * [INPUT]: rss_unsubscribe 按本机源 ID 应用远端删除时间。depends on state::SipState, rss_db::{RssDb, PersonalFeed, HighlightItem, SyncedQiaomuOverride, SyncedArticleMeta}, webdav_client::SyncTransport, book_db::sha256_bytes, subcast_core::{db, model::Show, vocab}, rusqlite, serde_json, chrono
+ * [OUTPUT]: exports AppSyncScopes, AppSyncReport, sync_all_domains, clear_app_sync_marks, synced_settings_changed
  * [POS]: Full-app multi-device synchronization engine in ext/sip-native syncing subscriptions, media shows, reading state/bookmarks, cross-modal highlights, FSRS vocabulary + known words, and AI reading memory (MEMORY.md) over zero-server SyncTransport (local cloud folder or WebDAV) with per-domain ETag fast-paths and conflict-free semantic merging
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -22,6 +22,7 @@ const PATH_READING_STATE: &str = "_sip/sync/reading_state.json";
 const PATH_HIGHLIGHTS: &str = "_sip/sync/highlights.json";
 const PATH_VOCAB: &str = "_sip/sync/vocab.json";
 const PATH_MEMORY: &str = "_sip/sync/memory.json";
+const PATH_SETTINGS: &str = "_sip/sync/settings.json";
 
 const READ_STATE_WINDOW_MS: i64 = 180 * 24 * 60 * 60 * 1000;
 const READ_STATE_MAX_ITEMS: usize = 50_000;
@@ -47,6 +48,8 @@ pub struct AppSyncScopes {
     pub vocab: bool,
     #[serde(default = "default_true")]
     pub memory: bool,
+    #[serde(default = "default_true")]
+    pub settings: bool,
 }
 
 impl Default for AppSyncScopes {
@@ -59,6 +62,7 @@ impl Default for AppSyncScopes {
             highlights: true,
             vocab: true,
             memory: true,
+            settings: true,
         }
     }
 }
@@ -72,12 +76,16 @@ pub struct AppSyncReport {
     pub highlights_synced: usize,
     pub vocab_synced: usize,
     pub memory_synced: bool,
+    #[serde(default)]
+    pub settings_synced: bool,
     pub subscriptions_changed_local: bool,
     pub media_shows_changed_local: bool,
     pub reading_state_changed_local: bool,
     pub highlights_changed_local: bool,
     pub vocab_changed_local: bool,
     pub memory_changed_local: bool,
+    #[serde(default)]
+    pub settings_changed_local: bool,
     #[serde(default)]
     pub any_pushed: bool,
 }
@@ -90,6 +98,7 @@ impl AppSyncReport {
             || self.highlights_synced > 0
             || self.vocab_synced > 0
             || self.memory_synced
+            || self.settings_synced
     }
 
     pub fn format_parts(&self) -> Vec<String> {
@@ -111,6 +120,9 @@ impl AppSyncReport {
         }
         if self.memory_synced {
             parts.push("阅读记忆已更新".to_string());
+        }
+        if self.settings_synced {
+            parts.push("阅读设置已同步".to_string());
         }
         parts
     }
@@ -194,6 +206,12 @@ pub fn local_app_dirty(state: &SipState, scopes: &AppSyncScopes) -> bool {
             return true;
         }
     }
+    if scopes.settings {
+        let v = collect_local_settings(state);
+        if check("settings", json_sig(&v)) {
+            return true;
+        }
+    }
     false
 }
 
@@ -238,7 +256,8 @@ pub async fn sync_all_domains(
         || scopes.reading_state
         || scopes.highlights
         || scopes.vocab
-        || scopes.memory;
+        || scopes.memory
+        || scopes.settings;
     if !any_enabled {
         return Ok(AppSyncReport::default());
     }
@@ -285,8 +304,15 @@ pub async fn sync_all_domains(
     if scopes.memory {
         if !dir_ensured {
             ensure_sync_dir(client).await?;
+            dir_ensured = true;
         }
         sync_memory(state, client, &mut marks, force, &mut report).await?;
+    }
+    if scopes.settings {
+        if !dir_ensured {
+            ensure_sync_dir(client).await?;
+        }
+        sync_settings(state, client, &mut marks, force, &mut report).await?;
     }
 
     save_marks(state, &marks);
@@ -319,6 +345,8 @@ struct SubscriptionsPayload {
     qiaomu_overrides: BTreeMap<String, SyncedQiaomuOverride>,
     #[serde(default)]
     feed_folders: Vec<String>,
+    #[serde(default)]
+    deleted_folders: BTreeMap<String, i64>,
     #[serde(default)]
     media_show_groups: BTreeMap<String, String>,
     #[serde(default)]
@@ -358,6 +386,8 @@ fn collect_local_subscriptions(state: &SipState) -> Result<SubscriptionsPayload>
         .map(|o| (o.id.clone(), o))
         .collect();
     let feed_folders = db.list_feed_folders();
+    let deleted_folders: BTreeMap<String, i64> =
+        db.list_sync_tombstones("folder").into_iter().collect();
     let media_show_groups = db.get_media_show_groups();
     let media_show_names = db.get_media_show_names();
     let subscription_order = db.get_subscription_order();
@@ -379,6 +409,7 @@ fn collect_local_subscriptions(state: &SipState) -> Result<SubscriptionsPayload>
         deleted_feed_urls,
         qiaomu_overrides,
         feed_folders,
+        deleted_folders,
         media_show_groups,
         media_show_names,
         subscription_order,
@@ -470,7 +501,7 @@ async fn sync_subscriptions(
             .max(del_ids.get(&winner.id).copied().unwrap_or(0));
         if del_ts > feed_ts {
             if let Some(lf) = l {
-                local_deletes.push(lf.id.clone());
+                local_deletes.push((lf.id.clone(), del_ts));
             }
             continue;
         }
@@ -526,9 +557,21 @@ async fn sync_subscriptions(
         merged_qm.insert(id, winner);
     }
 
-    // Merge folders (union preserving order) + show groups/names + subscription order
-    let mut merged_folders = local.feed_folders.clone();
-    for f in &remote.feed_folders {
+    // Merge folder tombstones so deleted/renamed folders never resurrect across devices
+    let mut del_folders = local.deleted_folders.clone();
+    for (name, ts) in &remote.deleted_folders {
+        let entry = del_folders.entry(name.clone()).or_insert(*ts);
+        if *ts > *entry {
+            *entry = *ts;
+        }
+    }
+
+    // Merge folders (union preserving order, minus deleted tombstones) + show groups/names + subscription order
+    let mut merged_folders: Vec<String> = Vec::new();
+    for f in local.feed_folders.iter().chain(remote.feed_folders.iter()) {
+        if del_folders.contains_key(f) {
+            continue;
+        }
         if !merged_folders.contains(f) {
             merged_folders.push(f.clone());
         }
@@ -562,6 +605,7 @@ async fn sync_subscriptions(
         deleted_feed_urls: del_urls.clone(),
         qiaomu_overrides: merged_qm,
         feed_folders: merged_folders.clone(),
+        deleted_folders: del_folders.clone(),
         media_show_groups: merged_show_groups.clone(),
         media_show_names: merged_show_names.clone(),
         subscription_order: merged_order.clone(),
@@ -573,8 +617,9 @@ async fn sync_subscriptions(
         let db = state.rss_db.lock();
         let _ = db.merge_sync_tombstones("feed", &del_ids.into_iter().collect());
         let _ = db.merge_sync_tombstones("feed_url", &del_urls.into_iter().collect());
-        for fid in &local_deletes {
-            let _ = db.delete_personal_feed_raw(fid);
+        let _ = db.merge_sync_tombstones("folder", &del_folders.into_iter().collect());
+        for (fid, deleted_at) in &local_deletes {
+            db.unsubscribe_synced(fid, *deleted_at)?;
         }
         for feed in &local_upserts {
             let _ = db.upsert_personal_feed_raw(feed);
@@ -1702,4 +1747,264 @@ async fn sync_memory(
         },
     );
     Ok(())
+}
+
+// ── 7. Whitelisted Reading & UI Settings ─────────────────────────────────────
+
+/// Explicit allowlist of portable SipSettings fields synced across devices.
+/// Machine-local paths (posterDirectory, clipFolderPath), private bridges,
+/// viewport pane widths, API keys, and AI memory (synced separately) are excluded.
+const SYNCED_SETTINGS_ALLOWLIST: &[&str] = &[
+    "fontFamily",
+    "englishFontFamily",
+    "englishFontSizeOffset",
+    "fontSize",
+    "lineHeight",
+    "maxWidth",
+    "showImages",
+    "showHighlights",
+    "showVocab",
+    "showSocial",
+    "showStats",
+    "showXBookmarks",
+    "socialViewMode",
+    "listDensity",
+    "showThumbnails",
+    "showSummary",
+    "subtitleMode",
+    "subtitleOrder",
+    "mediaLayout",
+    "subtitleFontSize",
+    "videoSubtitleOverlay",
+    "autoGenerateCards",
+    "autoGenerateDeep",
+    "autoGenerateGuide",
+    "autoTranslateSubtitles",
+    "autoTranslateTitles",
+    "autoBilingual",
+    "bilingualDefaultMode",
+    "bilingualOrder",
+    "bilingualStyle",
+    "bilingualTranslateStyle",
+    "englishLevel",
+    "autoFetchSubtitles",
+    "posterAutoSave",
+    "posterShowLogo",
+    "posterRatio",
+    "showRates",
+    "readRate",
+    "socialSidebarView",
+    "socialOriginalOnly",
+    "mutedSocialFeedIds",
+    "sidebarSortMode",
+    "streamSortMode",
+    "sidebarPinnedKeys",
+    "cardAspectRatio",
+    "cardTargetCount",
+    "cardBrandMode",
+    "cardBrandText",
+    "dismissedTips",
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsSyncPayload {
+    #[serde(default = "default_v1")]
+    version: u32,
+    #[serde(default)]
+    values: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+fn extract_synced_settings(settings: &crate::rss_db::SipSettings) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    let Ok(serde_json::Value::Object(map)) = serde_json::to_value(settings) else {
+        return out;
+    };
+    for &key in SYNCED_SETTINGS_ALLOWLIST {
+        if let Some(val) = map.get(key) {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    out
+}
+
+pub fn synced_settings_changed(
+    prev: &crate::rss_db::SipSettings,
+    next: &crate::rss_db::SipSettings,
+) -> bool {
+    extract_synced_settings(prev) != extract_synced_settings(next)
+}
+
+fn apply_synced_settings(
+    base: &crate::rss_db::SipSettings,
+    incoming: &BTreeMap<String, serde_json::Value>,
+) -> Option<crate::rss_db::SipSettings> {
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(base) else {
+        return None;
+    };
+    for &key in SYNCED_SETTINGS_ALLOWLIST {
+        if let Some(val) = incoming.get(key) {
+            map.insert(key.to_string(), val.clone());
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(map)).ok()
+}
+
+fn collect_local_settings(state: &SipState) -> SettingsSyncPayload {
+    let db = state.rss_db.lock();
+    let settings = db.get_sip_settings();
+    let updated_at = db
+        .get_kv("sip_settings_updated_at")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    SettingsSyncPayload {
+        version: 1,
+        values: extract_synced_settings(&settings),
+        updated_at,
+    }
+}
+
+async fn sync_settings(
+    state: &SipState,
+    client: &SyncTransport,
+    marks: &mut HashMap<String, DomainSyncMark>,
+    force: bool,
+    report: &mut AppSyncReport,
+) -> Result<()> {
+    let local = collect_local_settings(state);
+    let local_sig = json_sig(&local);
+    if fast_path_unchanged(client, PATH_SETTINGS, &local_sig, marks.get("settings"), force).await {
+        return Ok(());
+    }
+
+    let remote_opt = client.get_bytes(PATH_SETTINGS).await?;
+    let (remote, remote_etag) = match remote_opt {
+        Some((bytes, etag)) if !bytes.is_empty() => (
+            serde_json::from_slice::<SettingsSyncPayload>(&bytes).unwrap_or_default(),
+            etag.unwrap_or_default(),
+        ),
+        Some((_, etag)) => (SettingsSyncPayload::default(), etag.unwrap_or_default()),
+        None => (SettingsSyncPayload::default(), String::new()),
+    };
+    let remote_sig = json_sig(&remote);
+
+    let local_val_hash = json_sig(&local.values);
+    let remote_val_hash = json_sig(&remote.values);
+    let base_hash = marks
+        .get("settings")
+        .map(|m| m.last_hash.as_str())
+        .unwrap_or("");
+
+    let (merged_vals, merged_ts) = if local.values == remote.values {
+        (local.values.clone(), local.updated_at.max(remote.updated_at))
+    } else if remote.values.is_empty() && remote.updated_at == 0 {
+        (local.values.clone(), local.updated_at)
+    } else if !base_hash.is_empty() && local_val_hash == base_hash {
+        (remote.values.clone(), remote.updated_at)
+    } else if !base_hash.is_empty() && remote_val_hash == base_hash {
+        (local.values.clone(), local.updated_at)
+    } else if remote.updated_at > local.updated_at {
+        (remote.values.clone(), remote.updated_at)
+    } else {
+        (local.values.clone(), local.updated_at)
+    };
+
+    let local_changed = merged_vals != local.values;
+    if local_changed {
+        let db = state.rss_db.lock();
+        let current = db.get_sip_settings();
+        if let Some(updated) = apply_synced_settings(&current, &merged_vals) {
+            db.save_sip_settings(&updated)?;
+            let _ = db.set_kv("sip_settings_updated_at", &merged_ts.to_string());
+        }
+    }
+
+    let merged = SettingsSyncPayload {
+        version: 1,
+        values: merged_vals,
+        updated_at: merged_ts,
+    };
+    let merged_sig = json_sig(&merged);
+    let mut final_etag = remote_etag;
+    let mut pushed = false;
+    if merged_sig != remote_sig || final_etag.is_empty() {
+        let bytes = serde_json::to_vec(&merged)?;
+        if let Some(et) = client
+            .put_bytes(PATH_SETTINGS, bytes, "application/json")
+            .await?
+        {
+            final_etag = et;
+        }
+        pushed = true;
+        report.any_pushed = true;
+    }
+
+    if local_changed {
+        report.settings_changed_local = true;
+        report.settings_synced = true;
+    } else if pushed && !remote_sig.is_empty() && merged_sig != remote_sig {
+        report.settings_synced = true;
+    }
+
+    let post_local = collect_local_settings(state);
+    marks.insert(
+        "settings".to_string(),
+        DomainSyncMark {
+            local_sig: json_sig(&post_local),
+            remote_etag: final_etag,
+            last_hash: json_sig(&post_local.values),
+        },
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod settings_sync_tests {
+    use super::*;
+
+    #[test]
+    fn settings_allowlist_excludes_machine_local_paths_and_secrets() {
+        let mut s = crate::rss_db::SipSettings::default();
+        s.poster_directory = "/Users/secret/posters".into();
+        s.clip_folder_path = "/Users/secret/clips".into();
+        s.wechat_bridge_base_url = "http://127.0.0.1:9999".into();
+        s.theme_id = "celadon-rain".into();
+        s.color_mode = "light".into();
+        s.card_aspect_ratio = Some("4:5".into());
+        s.card_target_count = Some(6);
+
+        let exported = extract_synced_settings(&s);
+        assert!(!exported.contains_key("posterDirectory"));
+        assert!(!exported.contains_key("clipFolderPath"));
+        assert!(!exported.contains_key("wechatBridgeBaseUrl"));
+        assert!(!exported.contains_key("aiMemoryMarkdown"));
+        // 主题与深浅色属于设备本机外观偏好，不跨设备整包覆盖
+        assert!(!exported.contains_key("themeId"));
+        assert!(!exported.contains_key("colorMode"));
+        assert_eq!(exported.get("cardAspectRatio").and_then(|v| v.as_str()), Some("4:5"));
+        assert_eq!(exported.get("cardTargetCount").and_then(|v| v.as_u64()), Some(6));
+
+        let mut target = crate::rss_db::SipSettings::default();
+        target.poster_directory = "/Local/KeepMe".into();
+        target.theme_id = "frost-amber".into();
+        target.color_mode = "system".into();
+        let applied = apply_synced_settings(&target, &exported).unwrap();
+        assert_eq!(applied.poster_directory, "/Local/KeepMe");
+        assert_eq!(applied.theme_id, "frost-amber");
+        assert_eq!(applied.color_mode, "system");
+        assert_eq!(applied.card_aspect_ratio.as_deref(), Some("4:5"));
+        assert_eq!(applied.card_target_count, Some(6));
+
+        // 纯本机字段变更不应触发云同步时间戳刷新
+        let mut local_only = target.clone();
+        local_only.theme_id = "pure-ink".into();
+        local_only.color_mode = "dark".into();
+        local_only.sidebar_width = 280;
+        assert!(!synced_settings_changed(&target, &local_only));
+        let mut synced_change = local_only.clone();
+        synced_change.card_aspect_ratio = Some("16:9".into());
+        assert!(synced_settings_changed(&local_only, &synced_change));
+    }
 }

@@ -75,7 +75,7 @@ test("点开划线选色，在更多里写笔记",async()=>{
 });
 
 test("翻译弹窗点卡片不关、点外部遮罩和关闭图标可关，支持复制与切引擎",async()=>{
-  using app=await open("./Selection.tsx",{platform:"macos"});
+  using app=await open("./Selection.tsx",{platform:"macos",locale:"zh-CN"});
   await app.press("id:article");
   await app.press("id:sample-translate");
   await app.waitFor("id:selection-translation");

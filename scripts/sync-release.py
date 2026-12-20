@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """
-[INPUT]: Sip 公开 Release、已签名的本地发布产物与相邻的 sip-website。
-[OUTPUT]: 发布官网版本数据与分享图，再更新 README 的版本区。
-[POS]: release.sh 的最后一步。可独立重试，不修改 Release。
+[INPUT]: release_api 查询的 Sip 公开 Release、本地签名产物、sip-website 和 SIP_WAIT_FOR_DESKTOP。
+[OUTPUT]: 按已上传的桌面安装包发布官网版本数据与分享图，再更新 README 的版本区。
+[POS]: release.sh 的最后一步。并发核对官网五个入口。只重试 GitHub 读取。全平台发布可等齐 CI 文件再切换官网。
 [PROTOCOL]: Update this header on change, then check AGENTS.md
 """
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from release_api import DESKTOP_ARCHIVES, REPO, ROOT, github, require
+
 SITE = ROOT.parent / "sip-website"
 OUT = ROOT / ".nsh/release-out"
-REPO = "joeseesun/sip"
 BASE = "https://github.com/" + REPO + "/releases"
 WEB = "https://sip.qiaomu.ai"
 META = "src/release.json"
@@ -26,18 +28,30 @@ def run(*args, cwd=ROOT):
     return subprocess.check_output(args, cwd=cwd).decode().strip()
 
 
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def github(path):
-    return json.loads(run("gh", "api", "repos/" + REPO + "/" + path))
-
-
 def assets(release):
     require(not release["draft"] and not release["prerelease"], "只同步公开正式版")
     return {a["name"]: a for a in release["assets"] if a["state"] == "uploaded"}
+
+
+def current_release(tag, wait_for_desktop=False):
+    # 兼容旧版先发 Mac 再构建桌面包的流程。等待时保留官网旧版链接。
+    deadline = time.monotonic() + 75 * 60
+    expected = {f"Sip-{tag.removeprefix('v')}-{name}{ext}"
+                for name in DESKTOP_ARCHIVES.values() for ext in ("", ".sha256")}
+    previous = None
+    while True:
+        current = github("releases/latest")
+        require(current["tag_name"] == tag, "仅允许同步当前正式版")
+        if not wait_for_desktop or "-ota." in tag:
+            return current
+        missing = sorted(expected - assets(current).keys())
+        if not missing:
+            return current
+        if missing != previous:
+            print("保留官网现有下载，等待 CI 上传", ", ".join(missing), flush=True)
+            previous = missing
+        require(time.monotonic() < deadline, "等待超时，请检查构建后重试官网同步")
+        time.sleep(30)
 
 
 def digest(asset):
@@ -71,9 +85,19 @@ def metadata(current, full, verify_local=True):
         result[prefix + "Size"] = f"{item['size']/1e6:.1f} MB"
         result["intelSha" if prefix == "intel" else "dmgSha256"] = sha
     result["tarSha256"] = digest(files[f"Sip-{version}-macos-aarch64.tar.gz"])
+    for key, suffix in DESKTOP_ARCHIVES.items():
+        name = f"Sip-{version}-{suffix}"
+        if name in files:
+            item = files[name]
+            result[key+"Sha"] = digest(item)
+            result[key+"Size"] = f"{item['size']/1e6:.1f} MB"
     if verify_local:
         for name, asset in latest.items():
             require(Path(name).name == name, "产物名称异常")
+            # 远端 CI 生成的安装包不在本地签名目录中。
+            if name.startswith((f"Sip-{version}-windows-", f"Sip-{version}-linux-")) and not (OUT/name).exists():
+                digest(asset)
+                continue
             require(hashlib.sha256((OUT/name).read_bytes()).hexdigest() == digest(asset),
                     "本地产物与发布文件不同 " + name)
     return result
@@ -124,19 +148,19 @@ def publish(path, files, tag):
 def live(data):
     def get(path):
         return run("curl","-fsSL","--max-time","15",WEB+path)
-    def matches(prefix):
-        page = get(prefix + "download/")
-        return (BASE+"/tag/"+data["tag"]+'"' in get(prefix)
-                and data["dmgSha256"] in page and data["intelSha"] in page)
-
-    for _ in range(36):
-        try:
-            if all(matches(p) for p in ["/","/en/"]):
-                if BASE+"/tag/"+data["tag"] in get("/llms.txt"):
+    url = BASE + "/tag/" + data["tag"]
+    paths = ["/", "/en/", "/download/", "/en/download/", "/llms.txt"]
+    hashes = [data[k] for k in ("dmgSha256", "intelSha", "winSha", "linuxSha") if k in data]
+    with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+        for _ in range(36):
+            try:
+                zh, en, zh_download, en_download, llms = pool.map(get, paths)
+                if (all(url + '"' in home for home in (zh, en)) and url in llms and
+                        all(h in page for h in hashes for page in (zh_download, en_download))):
                     return
-        except subprocess.CalledProcessError:
-            pass
-        time.sleep(5)
+            except subprocess.CalledProcessError:
+                pass
+            time.sleep(5)
     raise RuntimeError("官网尚未同步，请检查 sip-website 的部署任务")
 
 
@@ -145,13 +169,16 @@ def main():
     parser.add_argument("tag")
     parser.add_argument("--check",action="store_true")
     args = parser.parse_args()
-    current = github("releases/latest")
-    require(current["tag_name"] == args.tag, "仅允许同步当前正式版")
+    wait = os.environ.get("SIP_WAIT_FOR_DESKTOP") == "1" and not args.check
+    current = current_release(args.tag, wait)
     full = github("releases/tags/"+args.tag.split("-")[0]) if "-ota." in args.tag else current
     data = metadata(current, full)
     if not args.check:
-        prepare(ROOT, REPO, "README.md")
-        prepare(SITE, "joeseesun/sip-website", ".")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reader = pool.submit(prepare, ROOT, REPO, "README.md")
+            website = pool.submit(prepare, SITE, "joeseesun/sip-website", ".")
+            reader.result()
+            website.result()
     meta = SITE/META
     old = json.loads(meta.read_text())
     require(data["build"] >= old["build"], "禁止构建号回退")

@@ -398,7 +398,7 @@ export function countSocialByPlatform(
     const pf = p.platform.toLowerCase();
     counts.set(pf, (counts.get(pf) ?? 0) + 1);
   }
-  const canonical = ["x", "weibo", "jike", "bluesky", "rsshub"];
+  const canonical = ["x", "weibo", "jike", "bluesky"];
   const ordered: Array<{ platform: string; count: number }> = [];
   for (const pf of canonical) {
     const n = counts.get(pf) ?? 0;

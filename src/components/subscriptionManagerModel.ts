@@ -1,6 +1,6 @@
 /**
  * [INPUT]: types 定义跨模态订阅结构。format 提供相对时间。socialMeta 提供平台排序与标签。FeedGroups 提供预设筛选与操作目标类型。
- * [OUTPUT]: exports UnifiedSubRow/SortMode/HealthFilterId/UndoSnapshot 及纯函数 buildSubscribedRows/buildUnsubscribedRows/computeSocialPlatformChips/computeHealthCounts/filterAndSortRows。
+ * [OUTPUT]: exports UnifiedSubRow/SortMode/HealthFilterId/UndoSnapshot 及纯函数 buildSubscribedRows/buildUnsubscribedRows/computeSocialPlatformChips/computeHealthCounts/createRowSearch。
  * [POS]: SubscriptionManager 的纯数据建模、健康分桶与排序模块，与 UI 渲染层分离。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -193,7 +193,7 @@ export function buildSubscribedRows(input: {
   const soc: UnifiedSubRow[] = input.personal
     .filter((f) => f.feedKind === "social")
     .map((f) => {
-      const pid = (f.platform || "rsshub").toLowerCase();
+      const pid = (f.platform || "web").toLowerCase();
       const badge = platformBadgeMeta(pid);
       const created = normTs(f.createdAt) || normTs(f.updatedAt);
       const latest = normTs(f.latestPublishedTs);
@@ -369,30 +369,20 @@ export function computeHealthCounts(rows: UnifiedSubRow[]): HealthCounts {
   };
 }
 
-export function filterAndSortRows(
+export function createRowSearch(
   scoped: UnifiedSubRow[],
   opts: {
     kind: SubscriptionFilterKind;
     health: HealthFilterId;
-    search: string;
     sort: SortMode;
   }
-): UnifiedSubRow[] {
+) {
   let list = scoped;
   if (opts.kind !== "unsubscribed" && opts.health !== "all") {
     if (opts.health === "recent") list = list.filter((r) => r.isRecent);
     else if (opts.health === "noisy") list = list.filter((r) => r.isNoisy);
     else if (opts.health === "muted") list = list.filter((r) => r.isMuted);
     else if (opts.health === "unhealthy") list = list.filter((r) => r.isUnhealthy);
-  }
-
-  const q = opts.search.trim().toLowerCase();
-  if (q) {
-    list = list.filter((r) =>
-      [r.title, r.handle, r.group || "未分组", r.url, r.subtitleMeta].some((s) =>
-        s.toLowerCase().includes(q)
-      )
-    );
   }
 
   const sorted = [...list];
@@ -411,5 +401,15 @@ export function filterAndSortRows(
   } else {
     sorted.sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
   }
-  return sorted;
+  // 搜索词不改变顺序。仅在实际搜索时构造索引，避免打开整理台时阻塞。
+  let fields: string[][] | undefined;
+  return (search: string) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return sorted;
+    fields ??= sorted.map((r) =>
+      [r.title, r.handle, r.group || "未分组", r.url, r.subtitleMeta].map((s) => s.toLowerCase())
+    );
+    const index = fields;
+    return sorted.filter((_, i) => index[i].some((s) => s.includes(q)));
+  };
 }

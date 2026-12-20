@@ -1,7 +1,7 @@
 /**
- * [INPUT]: depends on assets/independent-blogs.json, subcast_core::picks, serde
- * [OUTPUT]: exports unified discovery search over Featured RSS, WeChat RSS, 1,342 Independent Blogs, and SubCast Video/Podcast Picks
- * [POS]: Discovery catalog module serving Sip's unified Subscribe & Discover dialog
+ * [INPUT]: depends on assets/independent-blogs.json.gz, assets/bestblogs-wechat.json, assets/qiaomu-source-descriptions.json, subcast_core::picks, serde
+ * [OUTPUT]: exports unified discovery search over Featured RSS, BestBlogs-backed WeChat RSS (including legacy t5t6→BestBlogs resolver), 894 Independent Blogs, Qiaomu curated source descriptions, and SubCast Video/Podcast Picks
+ * [POS]: Discovery catalog module serving Sip's unified Subscribe & Discover dialog and legacy WeChat RSS migration
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
 use once_cell::sync::Lazy;
@@ -41,6 +41,8 @@ struct BlogRaw {
     site: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    description: String,
 }
 
 const BLOGS_JSON_GZ: &[u8] = include_bytes!("../assets/independent-blogs.json.gz");
@@ -56,23 +58,29 @@ static INDEPENDENT_BLOGS: Lazy<Vec<DiscoveryItem>> = Lazy::new(|| {
         .items
         .into_iter()
         .filter(|b| b.url != "https://blog.qiaomu.ai/feed.xml")
-        .map(|b| DiscoveryItem {
-            id: b.id,
-            name: b.name,
-            subtitle: "独立博客".to_string(),
-            description: if b.tags.is_empty() {
+        .map(|b| {
+            let desc = b.description.trim();
+            let description = if !desc.is_empty() {
+                desc.to_string()
+            } else if b.tags.is_empty() {
                 "中文独立博客 RSS 订阅".to_string()
             } else {
                 b.tags.join(" · ")
-            },
-            collection: "blogs".to_string(),
-            kind: "rss".to_string(),
-            url: b.url,
-            site: b.site,
-            tags: b.tags,
-            cover: None,
-            is_video: false,
-            has_deep: false,
+            };
+            DiscoveryItem {
+                id: b.id,
+                name: b.name,
+                subtitle: "独立博客".to_string(),
+                description,
+                collection: "blogs".to_string(),
+                kind: "rss".to_string(),
+                url: b.url,
+                site: b.site,
+                tags: b.tags,
+                cover: None,
+                is_video: false,
+                has_deep: false,
+            }
         })
         .collect()
 });
@@ -112,33 +120,147 @@ pub fn featured_rss() -> Vec<DiscoveryItem> {
         .collect()
 }
 
+static BESTBLOGS_WECHAT: Lazy<Vec<BestBlogsWechatRow>> = Lazy::new(|| {
+    let raw = include_str!("../assets/bestblogs-wechat.json");
+    serde_json::from_str::<Vec<BestBlogsWechatRow>>(raw).unwrap_or_default()
+});
+
+static QIAOMU_SOURCE_DESCRIPTIONS: Lazy<std::collections::HashMap<String, String>> = Lazy::new(|| {
+    let raw = include_str!("../assets/qiaomu-source-descriptions.json");
+    serde_json::from_str::<std::collections::HashMap<String, String>>(raw).unwrap_or_default()
+});
+
+#[derive(Clone, Debug, Deserialize)]
+struct BestBlogsWechatRow {
+    name: String,
+    url: String,
+    #[serde(default)]
+    description: String,
+}
+
+pub fn lookup_qiaomu_source_description(id: &str, name: &str) -> String {
+    if let Some(desc) = QIAOMU_SOURCE_DESCRIPTIONS.get(id) {
+        let trimmed = desc.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let target = norm_wechat_name(name);
+    if !target.is_empty() {
+        if let Some(row) = BESTBLOGS_WECHAT
+            .iter()
+            .find(|r| norm_wechat_name(&r.name) == target)
+        {
+            let trimmed = row.description.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn norm_wechat_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+pub fn lookup_bestblogs_wechat_by_name(name: &str) -> Option<(String, String)> {
+    let target = norm_wechat_name(name);
+    if target.is_empty() {
+        return None;
+    }
+    BESTBLOGS_WECHAT
+        .iter()
+        .find(|row| norm_wechat_name(&row.name) == target)
+        .map(|row| (row.name.clone(), row.url.clone()))
+}
+
+const LEGACY_T5T6_WECHAT_NAMES: &[(&str, &str)] = &[
+    ("3008229483", "向阳乔木推荐看"),
+    ("3903697567", "AGENT橘"),
+    ("3934419561", "赛博禅心"),
+    ("3223096120", "数字生命卡兹克"),
+    ("3572959446", "晚点LatePost"),
+    ("3271041950", "新智元"),
+];
+
+pub fn lookup_bestblogs_wechat_for_legacy_t5t6(url: &str, title: &str) -> Option<(String, String)> {
+    let lower = url.to_ascii_lowercase();
+    if let Some((_, rest)) = lower.split_once("mp_wxs_") {
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Some((_, canonical)) = LEGACY_T5T6_WECHAT_NAMES.iter().find(|(id, _)| *id == num) {
+            if let Some(hit) = lookup_bestblogs_wechat_by_name(canonical) {
+                return Some(hit);
+            }
+        }
+    }
+    lookup_bestblogs_wechat_by_name(title)
+}
+
 pub fn wechat_rss() -> Vec<DiscoveryItem> {
-    let rows = [
-        ("qiaomu", "向阳乔木推荐看", "3008229483", "AI 产品与工具实测，也聊模型进展和使用体验。"),
-        ("zangai", "葬AI", "3988614169", "从产品和文化视角，评论 AI 模型与创业话题。"),
-        ("agentju", "AGENT橘", "3903697567", "关注 AI Agent、新模型，以及技术如何改变日常工作。"),
-        ("cyberzen", "赛博禅心", "3934419561", "追踪 AI 产品、机器人与技术落地现场。"),
-        ("kazike", "数字生命卡兹克", "3223096120", "实测 AI 工具和模型，分享具体用法与体验。"),
-        ("latepost", "晚点LatePost", "3572959446", "报道科技与商业公司，观察产品和产业变化。"),
-        ("xinzhiyuan", "新智元", "3271041950", "追踪人工智能研究、模型动态与产业新闻。"),
-        ("elsewhere", "elsewhere别处发生", "3635075805", "记录 AI、艺术与科技文化的交汇。"),
+    let featured_rows = [
+        ("qiaomu", "向阳乔木推荐看", "AI 产品与工具实测，也聊模型进展和使用体验。"),
+        ("agentju", "AGENT橘", "关注 AI Agent、新模型，以及技术如何改变日常工作。"),
+        ("cyberzen", "赛博禅心", "追踪 AI 产品、机器人与技术落地现场。"),
+        ("kazike", "数字生命卡兹克", "实测 AI 工具和模型，分享具体用法与体验。"),
+        ("latepost", "晚点LatePost", "报道科技与商业公司，观察产品和产业变化。"),
+        ("xinzhiyuan", "新智元", "追踪人工智能研究、模型动态与产业新闻。"),
+        ("guizang", "歸藏的AI工具箱", "聚焦 AI 工具、设计工作流与生成式产品实践。"),
+        ("lijigang", "李继刚", "提示词工程、思维模型与人机协作深度笔记。"),
     ];
-    rows.into_iter()
-        .map(|(id, name, num, desc)| DiscoveryItem {
-            id: format!("wechat-{id}"),
-            name: name.to_string(),
-            subtitle: "微信公众号".to_string(),
-            description: desc.to_string(),
+    let mut seen = std::collections::HashSet::new();
+    let mut items: Vec<DiscoveryItem> = featured_rows
+        .into_iter()
+        .filter_map(|(id, name, desc)| {
+            let (matched_name, url) = lookup_bestblogs_wechat_by_name(name)?;
+            seen.insert(norm_wechat_name(&matched_name));
+            Some(DiscoveryItem {
+                id: format!("wechat-{id}"),
+                name: matched_name,
+                subtitle: "精选公众号 · BestBlogs".to_string(),
+                description: desc.to_string(),
+                collection: "wechat".to_string(),
+                kind: "rss".to_string(),
+                url,
+                site: None,
+                tags: vec!["微信公众号".to_string(), "BestBlogs".to_string()],
+                cover: None,
+                is_video: false,
+                has_deep: false,
+            })
+        })
+        .collect();
+
+    for (idx, row) in BESTBLOGS_WECHAT.iter().enumerate() {
+        let key = norm_wechat_name(&row.name);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let desc = row.description.trim();
+        let description = if !desc.is_empty() {
+            desc.to_string()
+        } else {
+            "BestBlogs 公开维护的免费微信公众号 RSS 源，免登录直订。".to_string()
+        };
+        items.push(DiscoveryItem {
+            id: format!("wechat-bb-{idx}"),
+            name: row.name.clone(),
+            subtitle: "BestBlogs 精选公众号".to_string(),
+            description,
             collection: "wechat".to_string(),
             kind: "rss".to_string(),
-            url: format!("https://rss.t5t6.com/weread/MP_WXS_{num}.xml"),
+            url: row.url.clone(),
             site: None,
-            tags: vec!["微信公众号".to_string()],
+            tags: vec!["微信公众号".to_string(), "BestBlogs".to_string()],
             cover: None,
             is_video: false,
             has_deep: false,
-        })
-        .collect()
+        });
+    }
+    items
 }
 
 pub fn media_picks() -> Vec<DiscoveryItem> {
@@ -205,4 +327,85 @@ pub fn query_discovery(collection: &str, query: &str, limit: usize) -> (Vec<Disc
     let total = filtered.len();
     let items = filtered.into_iter().take(limit.clamp(1, 200)).collect();
     (items, total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wechat_rss_uses_bestblogs_and_no_legacy_t5t6() {
+        let items = wechat_rss();
+        assert!(!items.is_empty());
+        assert!(
+            items.iter().all(|it| !it.url.contains("rss.t5t6.com")),
+            "wechat_rss must not expose stale rss.t5t6.com URLs"
+        );
+        for expected in [
+            "向阳乔木推荐看",
+            "AGENT橘",
+            "赛博禅心",
+            "数字生命卡兹克",
+            "晚点LatePost",
+            "新智元",
+            "歸藏的AI工具箱",
+            "李继刚",
+        ] {
+            let found = items.iter().find(|it| it.name == expected);
+            assert!(found.is_some(), "missing featured WeChat feed: {expected}");
+            assert!(
+                found.unwrap().url.starts_with("https://wechat2rss.bestblogs.dev/feed/"),
+                "featured WeChat feed {expected} should point to BestBlogs"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_t5t6_lookup_resolves_by_id_and_title() {
+        let (_, url_by_id) = lookup_bestblogs_wechat_for_legacy_t5t6(
+            "https://rss.t5t6.com/weread/MP_WXS_3903697567.xml",
+            "我重命名过的橘子",
+        )
+        .expect("should match AGENT橘 by MP_WXS id");
+        assert!(url_by_id.starts_with("https://wechat2rss.bestblogs.dev/feed/"));
+
+        let (_, url_by_title) = lookup_bestblogs_wechat_for_legacy_t5t6(
+            "https://rss.t5t6.com/weread/MP_WXS_9999999999.xml",
+            "笔记侠",
+        )
+        .expect("should match 笔记侠 by title");
+        assert!(url_by_title.starts_with("https://wechat2rss.bestblogs.dev/feed/"));
+    }
+
+    #[test]
+    fn catalogs_have_curated_descriptions() {
+        assert!(
+            QIAOMU_SOURCE_DESCRIPTIONS.len() >= 200,
+            "expected >= 200 curated Qiaomu source descriptions, got {}",
+            QIAOMU_SOURCE_DESCRIPTIONS.len()
+        );
+        assert!(
+            !lookup_qiaomu_source_description("lex-zh", "Lex Fridman · 中文精读").is_empty()
+        );
+        assert!(
+            !lookup_qiaomu_source_description("paulgraham", "Paul Graham Essays").is_empty()
+        );
+        let wechat = wechat_rss();
+        assert!(
+            wechat.iter().all(|it| !it.description.trim().is_empty()
+                && !it.description.contains("BestBlogs 公开维护的免费微信公众号")),
+            "every WeChat feed should have a curated non-boilerplate description"
+        );
+        let blogs = independent_blogs();
+        assert!(
+            blogs.len() >= 800,
+            "expected >= 800 curated independent blogs, got {}",
+            blogs.len()
+        );
+        assert!(
+            blogs.iter().all(|it| !it.description.trim().is_empty()
+                && it.description != "中文独立博客 RSS 订阅"),
+            "every independent blog should have a curated description"
+        );
+    }
 }

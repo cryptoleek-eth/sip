@@ -313,6 +313,12 @@ async fn audio(
         return Ok(saved.path.into());
     }
     if let Some(vid) = ep.video_id.as_deref() {
+        if crate::ted::strip_ted_video_id(vid).is_some() {
+            let out = work.join("audio.m4a");
+            progress(sink, id, 0.2, "正在获取 TED 演讲音频…");
+            crate::ted::download_audio_for_asr(vid, &out).await?;
+            return Ok(out);
+        }
         if let Some(saved) = offline::cached_video(&ctx.data, vid) {
             return Ok(saved.path.into());
         }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on state::SipState, rss_db::{PersonalFeed, RssArticle}, rss_api::{parse_feed_xml, sha256_short}, hn, social_filter, weibo, x_client, xiaohongshu, reqwest, regex, serde_json, chrono
- * [OUTPUT]: resolves TikTok / Douyin profiles through RSSHub, exports X / Weibo (users + SuperTopics + live search + following import + resilient longtext hydration + truncation metadata + single-post clip) / Bluesky / Jike (users + topics + live search + following import) / Xiaohongshu (delegated WKWebView search, profile notes & lazy note hydration) / RSSHub social target resolver, live person & topic search, platform connector registry, Bluesky 4-embed extractor, tiered direct/Cookie/RSSHub fetchers, credential & circuit-breaker management, connection test, and unified social AI material builder
+ * [OUTPUT]: exports X / Weibo (users + SuperTopics + live search + following import + resilient longtext hydration + truncation metadata + single-post clip) / Bluesky / Jike (users + topics + live search + following import) / Xiaohongshu (delegated WKWebView search, profile notes & lazy note hydration) social target resolver, live person & topic search, platform connector registry, Bluesky 4-embed extractor, direct/Cookie fetchers, credential & circuit-breaker management, connection test, and unified social AI material builder
  * [POS]: Native social subscription engine in ext/sip-native unifying micro-posts into Sip's local RSS/Knowledge pipeline
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -56,7 +56,7 @@ pub(crate) fn bluesky_filter_reasons(
 pub const KEY_JIKE_COOKIE: &str = "social_jike_cookie";
 pub const KEY_ZHIHU_COOKIE: &str = "social_zhihu_cookie";
 pub const KEY_XHS_COOKIE: &str = "social_xhs_cookie";
-pub const KEY_RSSHUB_KEY: &str = "social_rsshub_key";
+pub const KEY_REDDIT_COOKIE: &str = "social_reddit_cookie";
 
 pub(crate) const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
 pub(crate) const DESKTOP_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
@@ -133,7 +133,7 @@ pub struct SocialPlatformSpec {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SocialPostMeta {
-    pub platform: String, // "x" | "weibo" | "bluesky" | "jike" | "mastodon" | "rsshub"
+    pub platform: String, // "x" | "weibo" | "bluesky" | "jike" | "mastodon" | "web"
     pub author: String,
     pub handle: String,
     pub avatar: Option<String>,
@@ -168,7 +168,7 @@ pub struct SocialPostMeta {
 #[serde(rename_all = "camelCase")]
 pub struct SocialSearchPerson {
     pub id: String,
-    pub platform: String, // "x" | "weibo" | "bluesky" | "rsshub"
+    pub platform: String, // "x" | "weibo" | "bluesky" | "web"
     pub name: String,
     pub handle: String,
     pub bio: String,
@@ -195,13 +195,13 @@ pub enum SocialTarget {
     RedditUser { user: String },
     GitHubRepo { owner: String, repo: String },
     GitHubUser { user: String },
+    GitHubTrending { language: Option<String>, since: String },
     HackerNews { kind: String },
     V2ex { target: String },
     Substack { host: String },
     XiaohongshuUser { id: String },
     ThreadsUser { handle: String },
     BilibiliUser { uid: String },
-    RssHub { route: String },
     DirectFeed { url: String, platform: String, handle: String },
 }
 
@@ -223,6 +223,19 @@ impl SocialTarget {
             SocialTarget::RedditUser { user } => format!("https://www.reddit.com/user/{user}"),
             SocialTarget::GitHubRepo { owner, repo } => format!("https://github.com/{owner}/{repo}"),
             SocialTarget::GitHubUser { user } => format!("https://github.com/{user}"),
+            SocialTarget::GitHubTrending { language, since } => {
+                let base = match language {
+                    Some(lang) if !lang.trim().is_empty() => {
+                        format!("https://github.com/trending/{}", urlencoding::encode(lang.trim()))
+                    }
+                    _ => "https://github.com/trending".to_string(),
+                };
+                if since == "weekly" || since == "monthly" {
+                    format!("{base}?since={since}")
+                } else {
+                    base
+                }
+            }
             SocialTarget::HackerNews { kind } => match kind.as_str() {
                 "show" => "https://news.ycombinator.com/show".to_string(),
                 "ask" => "https://news.ycombinator.com/ask".to_string(),
@@ -248,7 +261,6 @@ impl SocialTarget {
                 format!("https://www.threads.net/@{}", handle.trim_start_matches('@'))
             }
             SocialTarget::BilibiliUser { uid } => format!("https://space.bilibili.com/{uid}"),
-            SocialTarget::RssHub { route } => format!("rsshub://{}", route.trim_start_matches('/')),
             SocialTarget::DirectFeed { url, .. } => url.clone(),
         }
     }
@@ -263,41 +275,18 @@ impl SocialTarget {
             SocialTarget::Jike { .. } | SocialTarget::JikeTopic { .. } => "jike",
             SocialTarget::ZhihuPeople { .. } | SocialTarget::ZhihuColumn { .. } => "zhihu",
             SocialTarget::RedditSub { .. } | SocialTarget::RedditUser { .. } => "reddit",
-            SocialTarget::GitHubRepo { .. } | SocialTarget::GitHubUser { .. } => "github",
+            SocialTarget::GitHubRepo { .. }
+            | SocialTarget::GitHubUser { .. }
+            | SocialTarget::GitHubTrending { .. } => "github",
             SocialTarget::HackerNews { .. } => "hn",
             SocialTarget::V2ex { .. } => "v2ex",
             SocialTarget::Substack { .. } => "substack",
             SocialTarget::XiaohongshuUser { .. } => "xiaohongshu",
             SocialTarget::ThreadsUser { .. } => "threads",
             SocialTarget::BilibiliUser { .. } => "bilibili",
-            SocialTarget::RssHub { route } => {
-                let r = route.trim_start_matches('/').to_ascii_lowercase();
-                if r.starts_with("twitter/") || r.starts_with("x/") {
-                    "x"
-                } else if r.starts_with("weibo/") {
-                    "weibo"
-                } else if r.starts_with("bsky/") || r.starts_with("bluesky/") {
-                    "bluesky"
-                } else if r.starts_with("jike/") {
-                    "jike"
-                } else if r.starts_with("zhihu/") {
-                    "zhihu"
-                } else if r.starts_with("xiaohongshu/") {
-                    "xiaohongshu"
-                } else if r.starts_with("threads/") {
-                    "threads"
-                } else if r.starts_with("bilibili/") {
-                    "bilibili"
-                } else if r.starts_with("reddit/") {
-                    "reddit"
-                } else if r.starts_with("github/") {
-                    "github"
-                } else {
-                    "rsshub"
-                }
-            }
             SocialTarget::DirectFeed { platform, .. } => match platform.as_str() {
                 "mastodon" => "mastodon",
+                "rsshub" => "rsshub",
                 "x" => "x",
                 "weibo" => "weibo",
                 "bluesky" => "bluesky",
@@ -311,7 +300,7 @@ impl SocialTarget {
                 "xiaohongshu" => "xiaohongshu",
                 "threads" => "threads",
                 "bilibili" => "bilibili",
-                _ => "rsshub",
+                _ => "web",
             },
         }
     }
@@ -340,6 +329,19 @@ impl SocialTarget {
             SocialTarget::RedditUser { user } => format!("u/{user}"),
             SocialTarget::GitHubRepo { owner, repo } => format!("{owner}/{repo}"),
             SocialTarget::GitHubUser { user } => format!("@{user}"),
+            SocialTarget::GitHubTrending { language, since } => {
+                let period = match since.as_str() {
+                    "weekly" => "每周热门",
+                    "monthly" => "每月热门",
+                    _ => "今日热门",
+                };
+                match language {
+                    Some(lang) if !lang.trim().is_empty() => {
+                        format!("GitHub Trending · {} ({})", lang.trim(), period)
+                    }
+                    _ => format!("GitHub Trending · {period}"),
+                }
+            }
             SocialTarget::HackerNews { kind } => match kind.as_str() {
                 "show" => "Show HN".to_string(),
                 "ask" => "Ask HN".to_string(),
@@ -369,7 +371,6 @@ impl SocialTarget {
             }
             SocialTarget::ThreadsUser { handle } => format!("@{}", handle.trim_start_matches('@')),
             SocialTarget::BilibiliUser { uid } => format!("B站:{uid}"),
-            SocialTarget::RssHub { route } => format!("rsshub://{}", route.trim_start_matches('/')),
             SocialTarget::DirectFeed { handle, .. } => handle.clone(),
         }
     }
@@ -386,7 +387,7 @@ fn creator_profiles_only() {
         ("https://www.tiktok.com/@Example.creator?lang=en", "tiktok/user/@Example.creator"),
         ("https://www.douyin.com/user/MS4-AbC_9/", "douyin/user/MS4-AbC_9"),
     ] {
-        assert!(matches!(resolve_social_target(url), Some(SocialTarget::RssHub { route }) if route == expected));
+        assert!(matches!(resolve_social_target(url), Some(SocialTarget::DirectFeed { url, .. }) if url == format!("rsshub://{expected}")));
     }
     assert!(!short_profile().is_match("https://www.tiktok.com/@abc/video/123"));
     assert!(!short_profile().is_match("https://fake.douyin.com/user/abc"));
@@ -406,7 +407,7 @@ pub fn resolve_social_target(raw: &str) -> Option<SocialTarget> {
         } else {
             format!("douyin/user/{}", c.get(2)?.as_str())
         };
-        return Some(SocialTarget::RssHub { route });
+        return Some(SocialTarget::DirectFeed { url: format!("rsshub://{route}"), platform: "rsshub".into(), handle: route });
     }
 
     // rsshub://twitter/user/vista8 or rsshub://weibo/user/1749127163
@@ -416,8 +417,8 @@ pub fn resolve_social_target(raw: &str) -> Option<SocialTarget> {
     {
         let route = rest.trim().trim_start_matches('/');
         if !route.is_empty() {
-            return Some(SocialTarget::RssHub {
-                route: route.to_string(),
+            return Some(SocialTarget::DirectFeed {
+                url: format!("rsshub://{route}"), platform: "rsshub".into(), handle: route.to_string(),
             });
         }
     }
@@ -489,6 +490,25 @@ pub fn resolve_social_target(raw: &str) -> Option<SocialTarget> {
     }
     if let Some(rest) = trimmed.strip_prefix("github:") {
         let clean = rest.trim().trim_matches('/');
+        let low = clean.to_ascii_lowercase();
+        if low == "trending" || low == "trending/daily" {
+            return Some(SocialTarget::GitHubTrending {
+                language: None,
+                since: "daily".to_string(),
+            });
+        }
+        if low == "trending/weekly" {
+            return Some(SocialTarget::GitHubTrending {
+                language: None,
+                since: "weekly".to_string(),
+            });
+        }
+        if low == "trending/monthly" {
+            return Some(SocialTarget::GitHubTrending {
+                language: None,
+                since: "monthly".to_string(),
+            });
+        }
         if let Some((owner, repo)) = clean.split_once('/') {
             if !owner.is_empty() && !repo.is_empty() {
                 return Some(SocialTarget::GitHubRepo {
@@ -711,6 +731,22 @@ pub fn resolve_social_target(raw: &str) -> Option<SocialTarget> {
             }
 
             if host == "github.com" || host == "www.github.com" {
+                if segs.first().map(|s| s.eq_ignore_ascii_case("trending")).unwrap_or(false) {
+                    let language = segs
+                        .get(1)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("developers"))
+                        .map(|s| s.to_string());
+                    let since = url
+                        .query_pairs()
+                        .find(|(k, _)| k == "since")
+                        .map(|(_, v)| match v.to_ascii_lowercase().as_str() {
+                            "weekly" => "weekly".to_string(),
+                            "monthly" => "monthly".to_string(),
+                            _ => "daily".to_string(),
+                        })
+                        .unwrap_or_else(|| "daily".to_string());
+                    return Some(SocialTarget::GitHubTrending { language, since });
+                }
                 let reserved = ["features", "explore", "topics", "trending", "sponsors", "login", "settings", "orgs", "marketplace", "pulls", "issues"];
                 if segs.len() >= 2 && !reserved.contains(&segs[0].to_ascii_lowercase().as_str()) {
                     return Some(SocialTarget::GitHubRepo {
@@ -795,30 +831,6 @@ pub fn resolve_social_target(raw: &str) -> Option<SocialTarget> {
                 }
             }
 
-            // RSSHub direct URL (e.g. https://rsshub.app/twitter/user/vista8 or self-hosted)
-            if segs.len() >= 2
-                && (segs[0].eq_ignore_ascii_case("twitter")
-                    || segs[0].eq_ignore_ascii_case("weibo")
-                    || segs[0].eq_ignore_ascii_case("bsky")
-                    || segs[0].eq_ignore_ascii_case("jike")
-                    || host.contains("rsshub"))
-            {
-                let platform = if segs[0].eq_ignore_ascii_case("twitter") {
-                    "x"
-                } else if segs[0].eq_ignore_ascii_case("weibo") {
-                    "weibo"
-                } else if segs[0].eq_ignore_ascii_case("jike") {
-                    "jike"
-                } else {
-                    "rsshub"
-                };
-                return Some(SocialTarget::DirectFeed {
-                    url: with_scheme,
-                    platform: platform.to_string(),
-                    handle: segs.last().copied().unwrap_or("").to_string(),
-                });
-            }
-
             // Mastodon profile URL: https://mastodon.social/@user
             if segs.len() == 1 && segs[0].starts_with('@') {
                 let rss_url = if with_scheme.ends_with(".rss") {
@@ -838,6 +850,7 @@ pub fn resolve_social_target(raw: &str) -> Option<SocialTarget> {
     None
 }
 
+pub const KEY_RSSHUB_KEY: &str = "social_rsshub_key";
 fn clean_rsshub_base(raw: &str) -> String {
     let t = raw.trim().trim_end_matches('/');
     if t.starts_with("http://") || t.starts_with("https://") {
@@ -890,6 +903,7 @@ pub fn list_platform_specs(state: &SipState) -> Vec<SocialPlatformSpec> {
     let (has_jk, jk_mask) = mask_secret(get_secret(state, KEY_JIKE_COOKIE));
     let (has_zh, zh_mask) = mask_secret(get_secret(state, KEY_ZHIHU_COOKIE));
     let (has_xhs, xhs_mask) = mask_secret(get_secret(state, KEY_XHS_COOKIE));
+    let (has_reddit, reddit_mask) = mask_secret(get_secret(state, KEY_REDDIT_COOKIE));
     vec![
         SocialPlatformSpec {
             id: "x".to_string(),
@@ -961,11 +975,11 @@ pub fn list_platform_specs(state: &SipState) -> Vec<SocialPlatformSpec> {
             id: "reddit".to_string(),
             name: "Reddit".to_string(),
             short_label: "Reddit".to_string(),
-            auth_kind: "rsshub".to_string(),
-            login_url: None,
+            auth_kind: "webkit_login".to_string(),
+            login_url: Some("https://www.reddit.com/login/".to_string()),
             placeholder: "https://reddit.com/r/LocalLLaMA".to_string(),
-            connected: false,
-            account_mask: "需自建 RSSHub".to_string(),
+            connected: has_reddit,
+            account_mask: reddit_mask,
             supports_search: false,
         },
         SocialPlatformSpec {
@@ -990,17 +1004,6 @@ pub fn list_platform_specs(state: &SipState) -> Vec<SocialPlatformSpec> {
             account_mask: "免登录直连".to_string(),
             supports_search: false,
         },
-        SocialPlatformSpec {
-            id: "rsshub".to_string(),
-            name: "RSSHub 万能路由".to_string(),
-            short_label: "RSSHub".to_string(),
-            auth_kind: "rsshub".to_string(),
-            login_url: None,
-            placeholder: "rsshub://route/... 或任意实例链接".to_string(),
-            connected: true,
-            account_mask: String::new(),
-            supports_search: false,
-        },
     ]
 }
 
@@ -1012,7 +1015,17 @@ pub fn get_social_config(state: &SipState) -> Value {
     let (has_jk, jk_mask) = mask_secret(get_secret(state, KEY_JIKE_COOKIE));
     let (has_zh, zh_mask) = mask_secret(get_secret(state, KEY_ZHIHU_COOKIE));
     let (has_xhs, xhs_mask) = mask_secret(get_secret(state, KEY_XHS_COOKIE));
-    let (has_rh, rh_mask) = mask_secret(get_secret(state, KEY_RSSHUB_KEY));
+    let (has_reddit, reddit_mask) = mask_secret(get_secret(state, KEY_REDDIT_COOKIE));
+    let (has_wx_cookie, wx_mask) =
+        mask_secret(get_secret(state, crate::wechat_mp::KEY_WECHAT_MP_COOKIE));
+    let (has_wx_token, _) = mask_secret(get_secret(state, crate::wechat_mp::KEY_WECHAT_MP_TOKEN));
+    let (has_dajiala, dajiala_mask) =
+        mask_secret(get_secret(state, crate::wechat_mp::KEY_WECHAT_DAJIALA_KEY));
+    let (has_dajiala_vc, _) = mask_secret(get_secret(
+        state,
+        crate::wechat_mp::KEY_WECHAT_DAJIALA_VERIFYCODE,
+    ));
+    let (wx_circuit_rem, wx_circuit_reason) = crate::wechat_mp::wechat_circuit_status();
     let (x_circuit_open, x_circuit_rem, x_circuit_reason) = crate::x_client::circuit_status();
     let xhs_circuit = crate::xiaohongshu::is_xhs_circuit_open();
     let x_sync = crate::x_bookmarks::load_x_sync_settings(state);
@@ -1020,7 +1033,6 @@ pub fn get_social_config(state: &SipState) -> Value {
     let platforms = list_platform_specs(state);
     json!({
         "showSocial": settings.show_social,
-        "rsshubBaseUrl": clean_rsshub_base(&settings.rsshub_base_url),
         "weiboCookieConfigured": has_wb,
         "weiboCookieMask": wb_mask,
         "twitterApiConfigured": has_tw,
@@ -1036,49 +1048,47 @@ pub fn get_social_config(state: &SipState) -> Value {
         "zhihuCookieMask": zh_mask,
         "xhsCookieConfigured": has_xhs,
         "xhsCookieMask": xhs_mask,
+        "redditCookieConfigured": has_reddit,
+        "redditCookieMask": reddit_mask,
         "xhsCircuitOpen": xhs_circuit.is_some(),
         "xhsCircuitReason": xhs_circuit,
+        "wechatMpCookieConfigured": has_wx_cookie,
+        "wechatMpTokenConfigured": has_wx_token,
+        "wechatMpConfigured": has_wx_cookie && has_wx_token,
+        "wechatMpCookieMask": wx_mask,
+        "wechatDajialaConfigured": has_dajiala,
+        "wechatDajialaMask": dajiala_mask,
+        "wechatDajialaVerifycodeConfigured": has_dajiala_vc,
+        "wechatBridgeBaseUrl": crate::wechat_mp::clean_wechat_bridge_base(&settings.wechat_bridge_base_url),
+        "wechatCircuitOpen": wx_circuit_rem > 0,
+        "wechatCircuitRemainingSecs": wx_circuit_rem,
+        "wechatCircuitReason": wx_circuit_reason,
         "xCircuitOpen": x_circuit_open,
         "xCircuitRemainingSecs": x_circuit_rem,
         "xCircuitReason": x_circuit_reason,
-        "rsshubKeyConfigured": has_rh,
-        "rsshubKeyMask": rh_mask,
         "platforms": platforms,
-        "presets": [
-            { "label": "RSSHub 官方", "url": "https://rsshub.app" },
-            { "label": "RSSForever 镜像", "url": "https://rsshub.rssforever.com" },
-            { "label": "Zeabur 镜像", "url": "https://rsshub-instance.zeabur.app" },
-            { "label": "本地 Docker", "url": "http://127.0.0.1:1200" }
-        ]
     })
 }
 
 pub fn reset_x_circuit(state: &SipState) -> Value {
     crate::x_client::reset_circuit_breaker();
     crate::xiaohongshu::reset_xhs_circuit();
+    crate::wechat_mp::reset_wechat_circuit();
     get_social_config(state)
 }
 
-pub fn capture_webview_cookie(state: &SipState, platform: &str) -> Result<Value> {
-    #[cfg(all(windows, sip_windows_login))]
-    let cookies = {
-        let connect = nsh_core::SIP_LOGIN.get().ok_or_else(|| anyhow!("请等待登录窗口加载完成"))?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        connect(platform.to_owned(), tx);
-        rx.recv_timeout(std::time::Duration::from_secs(6))
-            .map_err(|_| anyhow!("登录确认未完成，请重试"))?
-            .map_err(|e| anyhow!("{e}"))?
-            .into_iter().map(|(name,value,domain)| crate::wk_cookies::WkCookieItem {
-                name, value, domain, path: "/".into(), expires: 0, http_only: true, secure: true,
-            }).collect::<Vec<_>>()
-    };
-    #[cfg(all(windows, not(sip_windows_login)))]
-    let cookies = Err::<Vec<crate::wk_cookies::WkCookieItem>,_>(anyhow!("此版本缺少 Windows 登录组件"))?;
-    #[cfg(not(windows))]
+pub fn capture_webview_cookie(
+    state: &SipState,
+    platform: &str,
+    extra_token: Option<&str>,
+) -> Result<Value> {
     let cookies = crate::wk_cookies::read_all_wk_cookies();
     let Some(extracted) = crate::wk_cookies::extract_platform_cookie(platform, &cookies) else {
         return Ok(json!({
             "captured": false,
+            "supported": crate::wk_cookies::supports_native_cookie_capture(),
+            "nativeWindowOpen": crate::wk_cookies::is_native_login_window_open(),
+            "nativeError": crate::wk_cookies::native_login_last_error(),
             "config": get_social_config(state),
         }));
     };
@@ -1101,6 +1111,33 @@ pub fn capture_webview_cookie(state: &SipState, platform: &str) -> Result<Value>
         "xiaohongshu" => {
             state.set_local_api_key(KEY_XHS_COOKIE, &extracted)?;
             crate::xiaohongshu::reset_xhs_circuit();
+        }
+        "reddit" => {
+            state.set_local_api_key(KEY_REDDIT_COOKIE, &extracted)?;
+            invalidate_reddit_following_cache();
+        }
+        "wechat" => {
+            let tok_owned = extra_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    crate::wk_cookies::native_login_current_url()
+                        .and_then(|u| crate::wk_cookies::extract_wechat_token_from_url(&u))
+                })
+                .unwrap_or_default();
+            if tok_owned.is_empty() {
+                return Ok(json!({
+                    "captured": false,
+                    "supported": crate::wk_cookies::supports_native_cookie_capture(),
+                    "nativeWindowOpen": crate::wk_cookies::is_native_login_window_open(),
+                    "nativeError": crate::wk_cookies::native_login_last_error(),
+                    "config": get_social_config(state),
+                }));
+            }
+            state.set_local_api_key(crate::wechat_mp::KEY_WECHAT_MP_COOKIE, &extracted)?;
+            state.set_local_api_key(crate::wechat_mp::KEY_WECHAT_MP_TOKEN, &tok_owned)?;
+            crate::wechat_mp::reset_wechat_circuit();
         }
         _ => return Err(anyhow!("不支持一键登录捕获的平台：{platform}")),
     }
@@ -1132,6 +1169,15 @@ pub fn logout_platform_cookie(state: &SipState, platform: &str) -> Result<Value>
             state.set_local_api_key(KEY_XHS_COOKIE, "")?;
             crate::xiaohongshu::reset_xhs_circuit();
         }
+        "reddit" => {
+            state.set_local_api_key(KEY_REDDIT_COOKIE, "")?;
+            invalidate_reddit_following_cache();
+        }
+        "wechat" => {
+            state.set_local_api_key(crate::wechat_mp::KEY_WECHAT_MP_COOKIE, "")?;
+            state.set_local_api_key(crate::wechat_mp::KEY_WECHAT_MP_TOKEN, "")?;
+            crate::wechat_mp::reset_wechat_circuit();
+        }
         _ => return Err(anyhow!("未知平台：{platform}")),
     }
     let cleared = crate::wk_cookies::clear_platform_wk_cookies(platform);
@@ -1143,9 +1189,9 @@ pub fn logout_platform_cookie(state: &SipState, platform: &str) -> Result<Value>
 }
 
 pub fn save_social_config(state: &SipState, payload: &Value) -> Result<Value> {
-    if let Some(base) = payload.get("rsshubBaseUrl").and_then(Value::as_str) {
+    if let Some(base) = payload.get("wechatBridgeBaseUrl").and_then(Value::as_str) {
         let mut settings = state.rss_db.lock().get_sip_settings();
-        settings.rsshub_base_url = clean_rsshub_base(base);
+        settings.wechat_bridge_base_url = crate::wechat_mp::clean_wechat_bridge_base(base);
         state.rss_db.lock().save_sip_settings(&settings)?;
     }
     if let Some(show) = payload.get("showSocial").and_then(Value::as_bool) {
@@ -1169,7 +1215,11 @@ pub fn save_social_config(state: &SipState, payload: &Value) -> Result<Value> {
         ("jikeCookie", KEY_JIKE_COOKIE),
         ("zhihuCookie", KEY_ZHIHU_COOKIE),
         ("xhsCookie", KEY_XHS_COOKIE),
-        ("rsshubKey", KEY_RSSHUB_KEY),
+        ("redditCookie", KEY_REDDIT_COOKIE),
+        ("wechatMpCookie", crate::wechat_mp::KEY_WECHAT_MP_COOKIE),
+        ("wechatMpToken", crate::wechat_mp::KEY_WECHAT_MP_TOKEN),
+        ("wechatDajialaKey", crate::wechat_mp::KEY_WECHAT_DAJIALA_KEY),
+        ("wechatDajialaVerifycode", crate::wechat_mp::KEY_WECHAT_DAJIALA_VERIFYCODE),
     ] {
         if let Some(v) = payload.get(field).and_then(Value::as_str) {
             let clean = v.trim();
@@ -1186,6 +1236,11 @@ pub fn save_social_config(state: &SipState, payload: &Value) -> Result<Value> {
                         "请输入有效的 TwitterAPI.io Key（不要粘贴本地文件路径或包含空格的文本）"
                     ));
                 }
+            }
+            if slot == KEY_X_COOKIE && !clean.is_empty() && crate::x_client::parse_x_cookie(clean).is_none() {
+                return Err(anyhow!(
+                    "未识别到有效的 X 登录凭证，请粘贴 auth_token 值或包含 auth_token= 的完整 Cookie"
+                ));
             }
             state.set_local_api_key(slot, clean)?;
             if slot == KEY_X_COOKIE {
@@ -1212,6 +1267,16 @@ pub fn save_social_config(state: &SipState, payload: &Value) -> Result<Value> {
                 crate::xiaohongshu::reset_xhs_circuit();
                 if clean.is_empty() {
                     crate::wk_cookies::clear_platform_wk_cookies("xiaohongshu");
+                }
+            } else if slot == KEY_REDDIT_COOKIE {
+                invalidate_reddit_following_cache();
+                if clean.is_empty() {
+                    crate::wk_cookies::clear_platform_wk_cookies("reddit");
+                }
+            } else if slot == crate::wechat_mp::KEY_WECHAT_MP_COOKIE {
+                crate::wechat_mp::reset_wechat_circuit();
+                if clean.is_empty() {
+                    crate::wk_cookies::clear_platform_wk_cookies("wechat");
                 }
             }
         }
@@ -2470,19 +2535,12 @@ async fn fetch_weibo_user(
             Ok((name, avatar, format!("https://weibo.com/u/{uid}"), articles))
         }
         direct_err => {
-            // Strategy 3: Fallback to configured RSSHub instance
-            let rh_url = expand_rsshub_url(state, &format!("weibo/user/{uid}"));
-            if let Ok((title, site, arts)) =
-                fetch_social_rss_xml(state, feed_id, &rh_url, "weibo", &format!("uid:{uid}"), None).await
-            {
-                return Ok((title, None, site.unwrap_or_else(|| format!("https://weibo.com/u/{uid}")), arts));
-            }
             match direct_err {
                 Ok((name, avatar, empty)) => return Ok((name, avatar, format!("https://weibo.com/u/{uid}"), empty)),
                 Err(e) => errs.push(e.to_string()),
             }
             Err(anyhow!(
-                "无法读取该微博动态（{}）。请在「设置 → 社交与 X 书签」点击「重新登录微博」或配置自建 RSSHub。",
+                "无法读取该微博动态（{}）。请在「设置 → 社交平台 → 微博」点击「重新登录微博」。",
                 errs.join("；")
             ))
         }
@@ -2786,30 +2844,7 @@ async fn fetch_x_user(
         }
     }
 
-    // Strategy 3: Custom self-hosted RSSHub (if configured away from default public rsshub.app)
-    let rsshub_base = clean_rsshub_base(&state.rss_db.lock().get_sip_settings().rsshub_base_url);
-    let custom_rsshub = rsshub_base != "https://rsshub.app";
-    if custom_rsshub {
-        let rh_url = expand_rsshub_url(state, &format!("twitter/user/{clean}"));
-        match fetch_social_rss_xml(state, feed_id, &rh_url, "x", &format!("@{clean}"), None).await
-        {
-            Ok((title, site, mut arts)) if !arts.is_empty() => {
-                arts.sort_by(|a, b| b.published_ts.cmp(&a.published_ts));
-                return Ok(SocialFetchOutcome {
-                    title,
-                    avatar: None,
-                    site_url: Some(site.unwrap_or(site_url)),
-                    articles: arts,
-                    fetch_mode: "rsshub",
-                    notice: None,
-                });
-            }
-            Ok(_) => errs.push("自建 RSSHub 未返回内容".to_string()),
-            Err(e) => errs.push(format!("自建 RSSHub {e}")),
-        }
-    }
-
-    // Strategy 4: X Public Syndication (__NEXT_DATA__ timeline embed — no login, popular historical snapshot sorted newest-first)
+    // Strategy 3: X Public Syndication (__NEXT_DATA__ timeline embed — no login, popular historical snapshot sorted newest-first)
     let syn_url = format!(
         "https://syndication.twitter.com/srv/timeline-profile/screen-name/{}",
         urlencoding::encode(clean)
@@ -2847,27 +2882,6 @@ async fn fetch_x_user(
         }
     }
 
-    // Strategy 5: Default RSSHub fallback (if not already tried above)
-    if !custom_rsshub {
-        let rh_url = expand_rsshub_url(state, &format!("twitter/user/{clean}"));
-        match fetch_social_rss_xml(state, feed_id, &rh_url, "x", &format!("@{clean}"), None).await
-        {
-            Ok((title, site, mut arts)) if !arts.is_empty() => {
-                arts.sort_by(|a, b| b.published_ts.cmp(&a.published_ts));
-                return Ok(SocialFetchOutcome {
-                    title,
-                    avatar: None,
-                    site_url: Some(site.unwrap_or(site_url)),
-                    articles: arts,
-                    fetch_mode: "rsshub",
-                    notice: None,
-                });
-            }
-            Ok(_) => errs.push("RSSHub 未返回内容".to_string()),
-            Err(e) => errs.push(format!("RSSHub {e}")),
-        }
-    }
-
     let detail = if errs.is_empty() {
         "公开接口受限".to_string()
     } else {
@@ -2882,7 +2896,7 @@ async fn fetch_x_user(
         ))
     } else {
         Err(anyhow!(
-            "暂未能拉取 @{clean} 的 X 动态（{detail}）。请在「设置 → 订阅与分组 → 动态与社交源」配置只读小号 X Cookie、TwitterAPI.io Key 或自建 RSSHub 实例。"
+            "暂未能拉取 @{clean} 的 X 动态（{detail}）。请在「设置 → 社交平台 → X」登录 X 账号、授权官方 X API 或配置 TwitterAPI.io Key。"
         ))
     }
 }
@@ -4263,18 +4277,8 @@ async fn fetch_jike_user(
         errs.push("m.okjike.com 请求失败".to_string());
     }
 
-    // Fallback to configured RSSHub `/jike/user/:id`
-    let rh_url = expand_rsshub_url(state, &format!("jike/user/{clean}"));
-    if let Ok((title, site, arts)) =
-        fetch_social_rss_xml(state, feed_id, &rh_url, "jike", &format!("jike:{clean}"), None).await
-    {
-        if !arts.is_empty() {
-            return Ok((title, None, site.unwrap_or(site_url), arts));
-        }
-    }
-
     Err(anyhow!(
-        "无法读取该即刻主页（{}）。可在「设置 → 订阅与社交源 → 即刻」一键登录后重试，或配置自建 RSSHub。",
+        "无法读取该即刻主页（{}）。可在「设置 → 社交平台 → 即刻」一键登录后重试。",
         if errs.is_empty() { "未返回公开动态".to_string() } else { errs.join("；") }
     ))
 }
@@ -4431,29 +4435,29 @@ async fn fetch_jike_topic(
         errs.push("m.okjike.com 请求失败".to_string());
     }
 
-    let rh_url = expand_rsshub_url(state, &format!("jike/topic/{clean}"));
-    if let Ok((title, site, arts)) =
-        fetch_social_rss_xml(state, feed_id, &rh_url, "jike", &format!("圈子:{clean}"), None).await
-    {
-        if !arts.is_empty() {
-            return Ok((title, None, site.unwrap_or(site_url), arts));
-        }
+    let logged_in = jike_auth.as_ref().and_then(|a| a.access_token.as_ref()).is_some();
+    let detail = if errs.is_empty() {
+        "未返回公开动态".to_string()
+    } else {
+        errs.join("；")
+    };
+    if logged_in && errs.iter().any(|e| e.contains("HTTP 404")) {
+        return Err(anyhow!("该即刻圈子不存在或链接 ID 无效（{detail}）。"));
     }
-
     Err(anyhow!(
-        "无法读取该即刻圈子（{}）。可在发现页或「设置 → 订阅与社交源 → 即刻」一键登录后重试，或配置自建 RSSHub。",
-        if errs.is_empty() { "未返回公开动态".to_string() } else { errs.join("；") }
+        "无法读取该即刻圈子（{detail}）。{}",
+        if logged_in {
+            "请确认该圈子链接有效，或稍后重试。"
+        } else {
+            "可在发现页或「设置 → 社交平台 → 即刻」一键登录后重试。"
+        }
     ))
 }
 
 const RSS_FETCH_UA: &str = "SipReader/0.3 (+https://sip.qiaomu.ai)";
 
 fn friendly_social_http_error(url: &str, code: u16) -> anyhow::Error {
-    if url.contains("rsshub.app") {
-        anyhow!(
-            "公开 rsshub.app 实例触发限流或风控（HTTP {code}）。请在「设置 → 订阅与社交源 → 高级选项」填写自建 RSSHub 地址，或直接粘贴单篇链接精读。"
-        )
-    } else if code == 404 {
+    if code == 404 {
         anyhow!(
             "未找到该订阅源（HTTP 404），请确认地址或用户名拼写是否正确，或该平台已调整订阅接口（{url}）。"
         )
@@ -4500,7 +4504,7 @@ pub(crate) async fn fetch_social_rss_xml(
         "xiaohongshu" => "小红书",
         "threads" => "Threads",
         "bilibili" => "B 站",
-        _ => "RSSHub",
+        _ => "网页",
     };
     for art in &mut articles {
         art.origin = "social".to_string();
@@ -4790,73 +4794,1221 @@ async fn fetch_mastodon_user(
     Ok((title, None, site.unwrap_or_else(|| format!("https://{host}/@{clean_user}")), arts))
 }
 
+fn reddit_escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn reddit_is_image_url(url: &str) -> bool {
+    let clean = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    clean.ends_with(".jpg")
+        || clean.ends_with(".jpeg")
+        || clean.ends_with(".png")
+        || clean.ends_with(".webp")
+        || clean.ends_with(".gif")
+        || clean.contains("://i.redd.it/")
+        || clean.contains("://preview.redd.it/")
+}
+
+fn parse_reddit_listing_json(
+    feed_id: &str,
+    handle: &str,
+    listing: &Value,
+) -> Vec<RssArticle> {
+    let Some(children) = listing
+        .pointer("/data/children")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        let Some(post) = child.get("data") else {
+            continue;
+        };
+        if post.get("promoted").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let id = post
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let title = post
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if id.is_empty() || title.is_empty() {
+            continue;
+        }
+        let permalink = post
+            .get("permalink")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let link = if permalink.starts_with("http://") || permalink.starts_with("https://") {
+            permalink.to_string()
+        } else if permalink.starts_with('/') {
+            format!("https://www.reddit.com{permalink}")
+        } else {
+            format!("https://www.reddit.com/comments/{id}")
+        };
+
+        let author_raw = post
+            .get("author")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "[deleted]")
+            .unwrap_or("reddit");
+        let subreddit = post
+            .get("subreddit_name_prefixed")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(handle);
+
+        let created_ts = post
+            .get("created_utc")
+            .and_then(Value::as_f64)
+            .map(|v| v as i64)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let published = chrono::DateTime::<chrono::Utc>::from_timestamp(created_ts, 0)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+
+        let is_self = post.get("is_self").and_then(Value::as_bool).unwrap_or(false);
+        let selftext_html = post
+            .get("selftext_html")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let selftext = post
+            .get("selftext")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Collect images from direct image URL, gallery_data/media_metadata, or preview.
+        let mut images: Vec<String> = Vec::new();
+        let push_img = |imgs: &mut Vec<String>, raw: &str| {
+            let clean = raw.trim().replace("&amp;", "&");
+            if (clean.starts_with("http://") || clean.starts_with("https://"))
+                && !imgs.contains(&clean)
+            {
+                imgs.push(clean);
+            }
+        };
+        let ext_url = post
+            .get("url_overridden_by_dest")
+            .or_else(|| post.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !ext_url.is_empty() && reddit_is_image_url(ext_url) {
+            push_img(&mut images, ext_url);
+        }
+        if let (Some(gallery_items), Some(media_meta)) = (
+            post.pointer("/gallery_data/items").and_then(Value::as_array),
+            post.get("media_metadata").and_then(Value::as_object),
+        ) {
+            for item in gallery_items {
+                if let Some(mid) = item.get("media_id").and_then(Value::as_str) {
+                    if let Some(u) = media_meta
+                        .get(mid)
+                        .and_then(|m| m.pointer("/s/u").or_else(|| m.pointer("/s/gif")))
+                        .and_then(Value::as_str)
+                    {
+                        push_img(&mut images, u);
+                    }
+                }
+            }
+        }
+        if images.is_empty() {
+            if let Some(preview_url) = post
+                .pointer("/preview/images/0/source/url")
+                .and_then(Value::as_str)
+            {
+                push_img(&mut images, preview_url);
+            }
+        }
+
+        // Video metadata if hosted on v.redd.it
+        let video = post
+            .pointer("/secure_media/reddit_video")
+            .or_else(|| post.pointer("/media/reddit_video"))
+            .and_then(|rv| {
+                let url = rv
+                    .get("hls_url")
+                    .or_else(|| rv.get("fallback_url"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().replace("&amp;", "&"))
+                    .filter(|s| !s.is_empty())?;
+                let duration_ms = rv.get("duration").and_then(Value::as_i64).map(|d| d * 1000);
+                let is_gif = rv.get("is_gif").and_then(Value::as_bool).unwrap_or(false);
+                Some(SocialVideoMeta {
+                    url,
+                    poster: images.first().cloned(),
+                    duration_ms,
+                    is_gif,
+                })
+            });
+
+        // External link card when post links to an external article/repo
+        let mut link_card: Option<SocialLinkCard> = None;
+        if !is_self
+            && !ext_url.is_empty()
+            && !reddit_is_image_url(ext_url)
+            && !ext_url.contains("reddit.com/gallery/")
+            && !ext_url.contains("v.redd.it/")
+            && ext_url != link
+        {
+            let domain = post
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| domain_from_url(ext_url));
+            link_card = Some(SocialLinkCard {
+                url: ext_url.to_string(),
+                title: title.to_string(),
+                description: String::new(),
+                thumb: images.first().cloned(),
+                domain,
+            });
+        }
+
+        let mut content_html = if let Some(html) = selftext_html {
+            html.to_string()
+        } else if let Some(md) = selftext {
+            md.split("\n\n")
+                .map(|p| format!("<p>{}</p>", reddit_escape_html(p).replace('\n', "<br/>")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else if let Some(ref card) = link_card {
+            format!(
+                "<p><a href=\"{}\">{}</a></p>",
+                reddit_escape_html(&card.url),
+                reddit_escape_html(&card.url)
+            )
+        } else {
+            format!("<p>{}</p>", reddit_escape_html(title))
+        };
+
+        if let Some(flair) = post
+            .get("link_flair_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            content_html = format!(
+                "<p><strong>[{}]</strong></p>\n{}",
+                reddit_escape_html(flair),
+                content_html
+            );
+        }
+
+        let plain = strip_tags_keep_breaks(&content_html);
+        let summary_src = if plain.trim().is_empty() { title } else { plain.trim() };
+        let likes = post
+            .get("score")
+            .or_else(|| post.get("ups"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let replies = post
+            .get("num_comments")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+
+        let meta = SocialPostMeta {
+            platform: "reddit".to_string(),
+            author: format!("u/{author_raw}"),
+            handle: subreddit.to_string(),
+            avatar: None,
+            images: images.clone(),
+            video: video.clone(),
+            quoted: None,
+            link_card: link_card.clone(),
+            links: link_card.into_iter().collect(),
+            repost_by: None,
+            likes,
+            reposts: 0,
+            replies,
+            is_repost: false,
+            ..Default::default()
+        };
+
+        out.push(RssArticle {
+            id: format!("{feed_id}:reddit:{id}"),
+            source_id: feed_id.to_string(),
+            source_name: handle.to_string(),
+            origin: "social".to_string(),
+            title: title.to_string(),
+            title_zh: None,
+            summary: summary_src.chars().take(280).collect(),
+            link,
+            image: images.first().cloned(),
+            audio_url: None,
+            video_url: video.map(|v| v.url),
+            published: Some(published),
+            published_ts: created_ts,
+            content_html: Some(content_html),
+            rewrite_title: None,
+            rewrite_body: None,
+            translation_md: None,
+            is_read: false,
+            is_bookmarked: false,
+            has_rewrite: false,
+            has_translation: false,
+            local_path: None,
+            labels: vec!["Reddit".to_string()],
+            doc_note: None,
+            triage_status: String::new(),
+            reading_minutes: ((summary_src.chars().count() / 350).max(1)) as i32,
+            highlight_count: 0,
+            social_meta_json: serde_json::to_string(&meta).ok(),
+        });
+    }
+    out
+}
+
+async fn fetch_reddit_listing_via_wkwebview(json_url: &str) -> Option<Value> {
+    let target = json_url.to_string();
+    let js_expr = r#"(function(){
+        try {
+            var raw = (document.body && (document.body.innerText || document.body.textContent) || '').trim();
+            if (raw.startsWith('{') && raw.indexOf('"children"') !== -1) {
+                return JSON.stringify({ ready: true, data: JSON.parse(raw) });
+            }
+            if (raw.indexOf('blocked by network security') !== -1 || raw.indexOf('whoa there') !== -1) {
+                return JSON.stringify({ blocked: true, reason: 'blocked' });
+            }
+            return JSON.stringify({ ready: false });
+        } catch (e) {
+            return JSON.stringify({ ready: false, err: String(e) });
+        }
+    })()"#
+        .to_string();
+    let val = tokio::task::spawn_blocking(move || {
+        crate::wk_cookies::fetch_page_via_wkwebview(&target, &js_expr, 12000)
+    })
+    .await
+    .ok()
+    .flatten()?;
+    if val.get("ready").and_then(Value::as_bool) == Some(true) {
+        val.get("data").cloned()
+    } else {
+        None
+    }
+}
+
+const REDDIT_OAUTH_UA: &str = "macos:ai.qiaomu.sip:v1.0 (by /u/sip_reader)";
+
+#[derive(Clone, Debug)]
+struct RedditFollowingCacheEntry {
+    account_name: Option<String>,
+    account_avatar: Option<String>,
+    users: Vec<SocialSearchPerson>,
+    topics: Vec<SocialSearchPerson>,
+    has_more_users: bool,
+    has_more_topics: bool,
+}
+
+static REDDIT_FOLLOWING_CACHE: Lazy<
+    std::sync::Mutex<Option<(std::time::Instant, RedditFollowingCacheEntry)>>,
+> = Lazy::new(|| std::sync::Mutex::new(None));
+
+pub(crate) fn invalidate_reddit_following_cache() {
+    if let Ok(mut guard) = REDDIT_FOLLOWING_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+fn extract_reddit_cookie_value(cookie: &str, name: &str) -> Option<String> {
+    cookie.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        None
+    })
+}
+
+async fn refresh_reddit_cookie_via_wk(state: &SipState, old_token: Option<&str>) -> Option<String> {
+    // 1. First check if the shared WKWebsiteDataStore already holds a fresher token_v2.
+    let direct = crate::wk_cookies::extract_platform_cookie(
+        "reddit",
+        &crate::wk_cookies::read_all_wk_cookies(),
+    );
+    if let Some(ref fresh) = direct {
+        let new_tok = extract_reddit_cookie_value(fresh, "token_v2");
+        if new_tok.is_some() && new_tok.as_deref() != old_token {
+            let _ = state.set_local_api_key(KEY_REDDIT_COOKIE, fresh);
+            return Some(fresh.clone());
+        }
+    }
+
+    // 2. Otherwise trigger an offscreen WKWebView visit to www.reddit.com so reddit_session mints a new token_v2.
+    let js_expr = r#"(function(){
+        return JSON.stringify({ ready: document.readyState === 'complete' || document.readyState === 'interactive' });
+    })()"#
+        .to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::wk_cookies::fetch_page_via_wkwebview("https://www.reddit.com/", &js_expr, 9000)
+    })
+    .await;
+
+    let refreshed = crate::wk_cookies::extract_platform_cookie(
+        "reddit",
+        &crate::wk_cookies::read_all_wk_cookies(),
+    )?;
+    let _ = state.set_local_api_key(KEY_REDDIT_COOKIE, &refreshed);
+    Some(refreshed)
+}
+
+fn sanitize_reddit_error_body(status: u16, body: &str) -> String {
+    let trimmed = body.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.starts_with("<body") {
+        if status == 403 {
+            return "Reddit 网络安全风控拦截了该请求，请稍后重试或检查代理节点".to_string();
+        }
+        return format!("Reddit 返回了非 JSON 页面（HTTP {status}）");
+    }
+    if trimmed.is_empty() {
+        return format!("HTTP {status}");
+    }
+    trimmed.chars().take(180).collect()
+}
+
+/// Performs an authenticated GET against `oauth.reddit.com` via the OS system `curl` binary
+/// (Apple LibreSSL / Windows Schannel TLS stack), avoiding Fastly's JA3/JA4 block on `rustls`.
+/// Sensitive headers (`Authorization`) are passed via stdin (`-K -`) so they never appear in argv.
+async fn reddit_curl_get_raw(url: &str, bearer_token: &str) -> Result<(u16, String), String> {
+    let url_owned = url.to_string();
+    let tok_owned = bearer_token.to_string();
+    let proxy = subcast_core::net::effective_proxy();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let curl_bin = if cfg!(target_os = "macos") {
+            "/usr/bin/curl"
+        } else if cfg!(target_os = "windows") {
+            "curl.exe"
+        } else {
+            "curl"
+        };
+
+        let mut cmd = Command::new(curl_bin);
+        cmd.args([
+            "-sS",
+            "--compressed",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
+            "-w",
+            "\n__SIP_HTTP_STATUS__:%{http_code}",
+            "-K",
+            "-",
+            &url_owned,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+
+        let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace(['\r', '\n'], "");
+            let mut cfg = format!(
+                "header = \"User-Agent: {}\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/json\"\n",
+                esc(REDDIT_OAUTH_UA),
+                esc(&tok_owned),
+            );
+            let clean_proxy = proxy.trim();
+            if !clean_proxy.is_empty() {
+                let prox = crate::http_client::for_reqwest_proxy(clean_proxy);
+                cfg.push_str(&format!("proxy = \"{}\"\n", esc(&prox)));
+            }
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("等待 curl 返回失败：{e}"))?;
+        if !output.status.success() && output.stdout.is_empty() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("curl 退出码 {:?}", output.status.code())
+            } else {
+                err
+            });
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+        let marker = "\n__SIP_HTTP_STATUS__:";
+        let Some(pos) = raw.rfind(marker) else {
+            return Err("无法解析 curl HTTP 状态码".to_string());
+        };
+        let body = raw[..pos].to_string();
+        let status = raw[pos + marker.len()..]
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
+        if status == 0 {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "网络请求未收到有效 HTTP 响应".to_string()
+            } else {
+                err
+            });
+        }
+        Ok((status, body))
+    })
+    .await
+    .map_err(|e| format!("后台请求异常：{e}"))?
+}
+
+async fn reddit_oauth_get_json(state: &SipState, url: &str) -> Result<Value, (u16, String)> {
+    let mut cookie = get_secret(state, KEY_REDDIT_COOKIE)
+        .ok_or_else(|| (401, "未登录 Reddit".to_string()))?;
+    let mut token = extract_reddit_cookie_value(&cookie, "token_v2");
+    if token.is_none() {
+        if let Some(refreshed) = refresh_reddit_cookie_via_wk(state, None).await {
+            cookie = refreshed;
+            token = extract_reddit_cookie_value(&cookie, "token_v2");
+        }
+    }
+    let mut tok = token.ok_or_else(|| (401, "缺少 Reddit OAuth token_v2".to_string()))?;
+
+    for attempt in 0..2 {
+        let (status, body) = match reddit_curl_get_raw(url, &tok).await {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Fallback to reqwest if system curl is unavailable
+                let resp = state
+                    .http()
+                    .get(url)
+                    .header("User-Agent", REDDIT_OAUTH_UA)
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                    .map_err(|e| (0, e.to_string()))?;
+                let st = resp.status().as_u16();
+                let txt = resp.text().await.unwrap_or_default();
+                (st, txt)
+            }
+        };
+        if status == 401 && attempt == 0 {
+            if let Some(refreshed) = refresh_reddit_cookie_via_wk(state, Some(&tok)).await {
+                if let Some(next_tok) = extract_reddit_cookie_value(&refreshed, "token_v2") {
+                    if next_tok != tok {
+                        tok = next_tok;
+                        continue;
+                    }
+                }
+            }
+            return Err((401, "Reddit 登录态已过期".to_string()));
+        }
+        if !(200..300).contains(&status) {
+            return Err((status, sanitize_reddit_error_body(status, &body)));
+        }
+        return serde_json::from_str::<Value>(&body)
+            .map_err(|e| (status, format!("Reddit JSON 解析失败：{e}")));
+    }
+    Err((401, "Reddit 登录态已过期".to_string()))
+}
+
+async fn fetch_reddit_current_user(state: &SipState) -> Result<(String, Option<String>), (u16, String)> {
+    let v = reddit_oauth_get_json(state, "https://oauth.reddit.com/api/v1/me").await?;
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (401, "Reddit 登录态已失效".to_string()))?;
+    let avatar = v
+        .get("snoovatar_img")
+        .or_else(|| v.get("icon_img"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("http"))
+        .map(|u| proxy_if_needed(state, &u.replace("&amp;", "&")));
+    Ok((format!("u/{name}"), avatar))
+}
+
+fn parse_reddit_subscribed_listing(
+    proxy_fn: impl Fn(&str) -> String,
+    listing: &Value,
+) -> (Vec<SocialSearchPerson>, Vec<SocialSearchPerson>, Option<String>) {
+    let mut users = Vec::new();
+    let mut topics = Vec::new();
+    let after = listing
+        .pointer("/data/after")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let Some(children) = listing.pointer("/data/children").and_then(Value::as_array) else {
+        return (users, topics, after);
+    };
+
+    for child in children {
+        let Some(d) = child.get("data") else {
+            continue;
+        };
+        let display_name = d
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(raw_name) = display_name else {
+            continue;
+        };
+        let sub_type = d
+            .get("subreddit_type")
+            .and_then(Value::as_str)
+            .unwrap_or("public");
+        let is_user_profile = sub_type == "user" || raw_name.starts_with("u_");
+        let subscribers = d
+            .get("subscribers")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let title_str = d
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let public_desc = d
+            .get("public_description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let bio = if !public_desc.is_empty() {
+            public_desc.chars().take(120).collect::<String>()
+        } else {
+            title_str.chars().take(120).collect::<String>()
+        };
+        let raw_avatar = d
+            .get("community_icon")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with("http"))
+            .or_else(|| {
+                d.get("icon_img")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("http"))
+            });
+        let avatar = raw_avatar.map(|u| proxy_fn(&u.replace("&amp;", "&")));
+
+        if is_user_profile {
+            let username = raw_name.trim_start_matches("u_");
+            if username.is_empty() {
+                continue;
+            }
+            let input_url = format!("https://www.reddit.com/user/{username}");
+            users.push(SocialSearchPerson {
+                id: format!("reddit:user:{}", username.to_ascii_lowercase()),
+                platform: "reddit".to_string(),
+                name: if title_str.is_empty() {
+                    format!("u/{username}")
+                } else {
+                    title_str.to_string()
+                },
+                handle: format!("u/{username}"),
+                bio,
+                avatar,
+                followers: if subscribers > 0 {
+                    Some(format_jike_followers(subscribers))
+                } else {
+                    None
+                },
+                input_url,
+                category: "用户".to_string(),
+                curated: false,
+                subscribed: false,
+            });
+        } else {
+            let prefixed = d
+                .get("display_name_prefixed")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("r/{raw_name}"));
+            let input_url = format!("https://www.reddit.com/r/{raw_name}");
+            topics.push(SocialSearchPerson {
+                id: format!("reddit:sub:{}", raw_name.to_ascii_lowercase()),
+                platform: "reddit".to_string(),
+                name: prefixed.clone(),
+                handle: if !title_str.is_empty() && !title_str.eq_ignore_ascii_case(raw_name) && !title_str.eq_ignore_ascii_case(&prefixed) {
+                    title_str.chars().take(48).collect()
+                } else {
+                    prefixed
+                },
+                bio,
+                avatar,
+                followers: if subscribers > 0 {
+                    Some(format!("{} 成员", format_jike_followers(subscribers)))
+                } else {
+                    None
+                },
+                input_url,
+                category: "社区".to_string(),
+                curated: false,
+                subscribed: false,
+            });
+        }
+    }
+
+    (users, topics, after)
+}
+
+pub async fn list_reddit_following(
+    state: &SipState,
+    query: &str,
+    refresh: bool,
+) -> Result<Value> {
+    if get_secret(state, KEY_REDDIT_COOKIE).is_none() {
+        return Ok(json!({
+            "loggedIn": false,
+            "authExpired": false,
+            "accountName": null,
+            "accountAvatar": null,
+            "users": [],
+            "topics": [],
+            "totalUsers": 0,
+            "totalTopics": 0,
+            "hasMoreUsers": false,
+            "hasMoreTopics": false,
+        }));
+    }
+
+    let cached_valid = if !refresh {
+        REDDIT_FOLLOWING_CACHE
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(ts, _)| ts.elapsed().as_secs() < 300)
+            .map(|(_, e)| e)
+    } else {
+        None
+    };
+
+    let entry = if let Some(hit) = cached_valid {
+        hit
+    } else {
+        let (account_name, account_avatar) = match fetch_reddit_current_user(state).await {
+            Ok(info) => info,
+            Err((401, _)) => {
+                return Ok(json!({
+                    "loggedIn": false,
+                    "authExpired": true,
+                    "accountName": null,
+                    "accountAvatar": null,
+                    "users": [],
+                    "topics": [],
+                    "totalUsers": 0,
+                    "totalTopics": 0,
+                    "hasMoreUsers": false,
+                    "hasMoreTopics": false,
+                }));
+            }
+            Err((code, msg)) => {
+                return Err(anyhow!("读取 Reddit 账号信息失败（HTTP {code}）：{msg}"));
+            }
+        };
+
+        let mut users = Vec::new();
+        let mut topics = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut after: Option<String> = None;
+        let mut has_more = false;
+
+        for _ in 0..5usize {
+            let mut url =
+                "https://oauth.reddit.com/subreddits/mine/subscriber.json?limit=100&raw_json=1"
+                    .to_string();
+            if let Some(ref token) = after {
+                url.push_str("&after=");
+                url.push_str(&urlencoding::encode(token));
+            }
+            match reddit_oauth_get_json(state, &url).await {
+                Ok(v) => {
+                    let (u_chunk, t_chunk, next_after) =
+                        parse_reddit_subscribed_listing(|u| proxy_if_needed(state, u), &v);
+                    for p in u_chunk {
+                        if seen.insert(p.id.clone()) {
+                            users.push(p);
+                        }
+                    }
+                    for p in t_chunk {
+                        if seen.insert(p.id.clone()) {
+                            topics.push(p);
+                        }
+                    }
+                    after = next_after;
+                    has_more = after.is_some();
+                    if after.is_none() {
+                        break;
+                    }
+                }
+                Err((401, _)) => {
+                    return Ok(json!({
+                        "loggedIn": false,
+                        "authExpired": true,
+                        "accountName": null,
+                        "accountAvatar": null,
+                        "users": [],
+                        "topics": [],
+                        "totalUsers": 0,
+                        "totalTopics": 0,
+                        "hasMoreUsers": false,
+                        "hasMoreTopics": false,
+                    }));
+                }
+                Err(_) => break,
+            }
+        }
+
+        topics.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        users.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        let built = RedditFollowingCacheEntry {
+            account_name: Some(account_name),
+            account_avatar,
+            users,
+            topics,
+            has_more_users: false,
+            has_more_topics: has_more,
+        };
+        if let Ok(mut guard) = REDDIT_FOLLOWING_CACHE.lock() {
+            *guard = Some((std::time::Instant::now(), built.clone()));
+        }
+        built
+    };
+
+    let mut subscribed_urls: std::collections::HashSet<String> = state
+        .rss_db
+        .lock()
+        .list_personal_feeds()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.url.trim().trim_end_matches('/').to_ascii_lowercase())
+        .collect();
+    for show in subcast_core::db::list_shows(&state.subcast.db.lock()).unwrap_or_default() {
+        subscribed_urls.insert(show.feed_url.trim().trim_end_matches('/').to_ascii_lowercase());
+    }
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let filter_fn = |items: &[SocialSearchPerson]| -> Vec<SocialSearchPerson> {
+        items
+            .iter()
+            .filter(|p| {
+                terms.is_empty() || {
+                    let hay = format!("{} {} {}", p.name, p.handle, p.bio).to_lowercase();
+                    terms.iter().all(|t| hay.contains(t))
+                }
+            })
+            .cloned()
+            .map(|mut p| {
+                let norm = p.input_url.trim().trim_end_matches('/').to_ascii_lowercase();
+                p.subscribed = subscribed_urls.contains(&norm);
+                p
+            })
+            .collect()
+    };
+
+    Ok(json!({
+        "loggedIn": true,
+        "authExpired": false,
+        "accountName": entry.account_name,
+        "accountAvatar": entry.account_avatar,
+        "users": filter_fn(&entry.users),
+        "topics": filter_fn(&entry.topics),
+        "totalUsers": entry.users.len(),
+        "totalTopics": entry.topics.len(),
+        "hasMoreUsers": entry.has_more_users,
+        "hasMoreTopics": entry.has_more_topics,
+    }))
+}
+
+fn clean_github_trending_text(raw: &str) -> String {
+    static TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<[^>]+>").unwrap());
+    let no_tags = TAG_RE.replace_all(raw, " ");
+    let decoded = no_tags
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn parse_github_trending_html(
+    html: &str,
+    feed_id: &str,
+    source_name: &str,
+    since: &str,
+) -> Vec<RssArticle> {
+    static ARTICLE_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?s)<article[^>]*class="[^"]*Box-row[^"]*"[^>]*>(.*?)</article>"#).unwrap());
+    static REPO_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?s)<h2[^>]*>.*?<a[^>]*href="/([^/"?#]+/[^/"?#]+)"[^>]*>"#).unwrap());
+    static DESC_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?s)<p[^>]*class="[^"]*col-9[^"]*"[^>]*>(.*?)</p>"#).unwrap());
+    static LANG_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?s)itemprop="programmingLanguage"[^>]*>(.*?)<"#).unwrap());
+    static STARS_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?s)href="/[^"]+/stargazers"[^>]*>(.*?)</a>"#).unwrap());
+    static PERIOD_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"(?i)([\d,]+)\s+stars\s+(today|this week|this month)"#).unwrap());
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let now_rfc = chrono::Utc::now().to_rfc3339();
+    let period_cn = match since {
+        "weekly" => "本周",
+        "monthly" => "本月",
+        _ => "今日",
+    };
+
+    let mut out = Vec::new();
+    for (idx, cap) in ARTICLE_RE.captures_iter(html).take(25).enumerate() {
+        let block = &cap[1];
+        let Some(repo_cap) = REPO_RE.captures(block) else {
+            continue;
+        };
+        let repo_path = repo_cap[1].trim().to_string();
+        let owner = repo_path.split('/').next().unwrap_or("github").to_string();
+        let desc = DESC_RE
+            .captures(block)
+            .map(|c| clean_github_trending_text(&c[1]))
+            .unwrap_or_default();
+        let lang = LANG_RE
+            .captures(block)
+            .map(|c| clean_github_trending_text(&c[1]))
+            .filter(|s| !s.is_empty());
+        let total_stars = STARS_RE
+            .captures(block)
+            .map(|c| clean_github_trending_text(&c[1]))
+            .filter(|s| !s.is_empty());
+        let period_stars = PERIOD_RE
+            .captures(block)
+            .map(|c| format!("+{} ★ {}", &c[1], period_cn));
+
+        let repo_url = format!("https://github.com/{repo_path}");
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(ref l) = lang {
+            meta_parts.push(l.clone());
+        }
+        if let Some(ref s) = total_stars {
+            meta_parts.push(format!("★ {s}"));
+        }
+        if let Some(ref p) = period_stars {
+            meta_parts.push(p.clone());
+        }
+        let meta_line = meta_parts.join(" · ");
+        let title = if let Some(ref p) = period_stars {
+            format!("#{} {} ({})", idx + 1, repo_path, p)
+        } else {
+            format!("#{} {}", idx + 1, repo_path)
+        };
+        let summary = match (desc.is_empty(), meta_line.is_empty()) {
+            (false, false) => format!("{desc} · {meta_line}"),
+            (false, true) => desc.clone(),
+            (true, false) => meta_line.clone(),
+            (true, true) => format!("GitHub Trending 热门开源项目：{repo_path}"),
+        };
+        let esc_desc = crate::zhihu::html_escape(&desc);
+        let esc_meta = crate::zhihu::html_escape(&meta_line);
+        let esc_repo = crate::zhihu::html_escape(&repo_path);
+        let content_html = format!(
+            "<p><strong><a href=\"{repo_url}\">{esc_repo}</a></strong></p>{}{}<p><a href=\"{repo_url}\">在 GitHub 查看仓库 →</a></p>",
+            if esc_desc.is_empty() {
+                String::new()
+            } else {
+                format!("<p>{esc_desc}</p>")
+            },
+            if esc_meta.is_empty() {
+                String::new()
+            } else {
+                format!("<p>{esc_meta}</p>")
+            }
+        );
+
+        let mut labels = vec!["GitHub Trending".to_string()];
+        if let Some(ref l) = lang {
+            labels.push(l.clone());
+        }
+        let meta = SocialPostMeta {
+            platform: "github".to_string(),
+            author: owner.clone(),
+            handle: repo_path.clone(),
+            avatar: Some(format!("https://github.com/{owner}.png")),
+            images: Vec::new(),
+            video: None,
+            quoted: None,
+            link_card: Some(SocialLinkCard {
+                url: repo_url.clone(),
+                title: repo_path.clone(),
+                description: desc.clone(),
+                domain: "github.com".to_string(),
+                thumb: None,
+            }),
+            links: Vec::new(),
+            repost_by: None,
+            likes: 0,
+            reposts: 0,
+            replies: 0,
+            is_repost: false,
+            truncated: false,
+            longtext_checked: false,
+            hn: None,
+        };
+
+        out.push(RssArticle {
+            id: format!("social:gh-trend:{}:{}", sha256_short(feed_id), sha256_short(&repo_path)),
+            source_id: feed_id.to_string(),
+            source_name: source_name.to_string(),
+            origin: "social".to_string(),
+            title,
+            title_zh: None,
+            summary,
+            link: repo_url,
+            image: None,
+            audio_url: None,
+            video_url: None,
+            published: Some(now_rfc.clone()),
+            published_ts: now_ts - (idx as i64 * 60),
+            content_html: Some(content_html),
+            rewrite_title: None,
+            rewrite_body: None,
+            translation_md: None,
+            is_read: false,
+            is_bookmarked: false,
+            has_rewrite: false,
+            has_translation: false,
+            local_path: None,
+            labels,
+            doc_note: None,
+            triage_status: String::new(),
+            reading_minutes: 1,
+            highlight_count: 0,
+            social_meta_json: serde_json::to_string(&meta).ok(),
+        });
+    }
+    out
+}
+
+async fn fetch_github_trending(
+    state: &SipState,
+    feed_id: &str,
+    language: Option<&str>,
+    since: &str,
+) -> Result<SocialFetchOutcome> {
+    let target = SocialTarget::GitHubTrending {
+        language: language.map(|s| s.to_string()),
+        since: since.to_string(),
+    };
+    let site_url = target.canonical_url();
+    let title = target.handle_label();
+    let resp = state
+        .http()
+        .get(&site_url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+        )
+        .header("Accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+        .map_err(|e| anyhow!("拉取 GitHub Trending 失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "拉取 GitHub Trending 失败：HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let html = resp
+        .text()
+        .await
+        .map_err(|e| anyhow!("读取 GitHub Trending 页面失败：{e}"))?;
+    let articles = parse_github_trending_html(&html, feed_id, &title, since);
+    if articles.is_empty() {
+        return Err(anyhow!("未解析到 GitHub Trending 热门项目，请稍后重试"));
+    }
+    Ok(SocialFetchOutcome {
+        title,
+        avatar: Some("https://github.githubassets.com/favicons/favicon.png".to_string()),
+        site_url: Some(site_url),
+        articles,
+        fetch_mode: "github_trending",
+        notice: None,
+    })
+}
+
 async fn fetch_reddit_feed(
     state: &SipState,
     feed_id: &str,
     kind: &str,
     name: &str,
 ) -> Result<SocialFetchOutcome> {
-    let (handle, site_url, direct_rss, rsshub_route) = if kind == "user" {
+    let (handle, site_url, oauth_url, json_url, direct_rss) = if kind == "user" {
         (
             format!("u/{name}"),
             format!("https://www.reddit.com/user/{name}"),
+            format!("https://oauth.reddit.com/user/{name}/submitted.json?limit=25&raw_json=1"),
+            format!("https://www.reddit.com/user/{name}/submitted.json?limit=25&raw_json=1"),
             format!("https://www.reddit.com/user/{name}/.rss?limit=25"),
-            format!("reddit/user/{name}"),
         )
     } else {
         (
             format!("r/{name}"),
             format!("https://www.reddit.com/r/{name}"),
+            format!("https://oauth.reddit.com/r/{name}/hot.json?limit=25&raw_json=1"),
+            format!("https://www.reddit.com/r/{name}/hot.json?limit=25&raw_json=1"),
             format!("https://www.reddit.com/r/{name}/.rss?limit=25"),
-            format!("reddit/subreddit/{name}"),
         )
     };
 
-    let rsshub_base = clean_rsshub_base(&state.rss_db.lock().get_sip_settings().rsshub_base_url);
-    if rsshub_base != "https://rsshub.app" {
-        let rh_url = expand_rsshub_url(state, &rsshub_route);
-        if let Ok((title, site, arts)) =
-            fetch_social_rss_xml(state, feed_id, &rh_url, "reddit", &handle, None).await
-        {
-            return Ok(SocialFetchOutcome {
-                title,
-                avatar: None,
-                site_url: site.or(Some(site_url)),
-                articles: arts,
-                fetch_mode: "rsshub",
-                notice: None,
-            });
+    let cookie = get_secret(state, KEY_REDDIT_COOKIE);
+    let mut last_status: u16 = 0;
+
+    // Track 1 (Primary): Authenticated Bearer token_v2 against official oauth.reddit.com JSON API
+    if cookie.is_some() {
+        match reddit_oauth_get_json(state, &oauth_url).await {
+            Ok(listing) => {
+                let arts = parse_reddit_listing_json(feed_id, &handle, &listing);
+                if !arts.is_empty() {
+                    return Ok(SocialFetchOutcome {
+                        title: handle.clone(),
+                        avatar: None,
+                        site_url: Some(site_url),
+                        articles: arts,
+                        fetch_mode: "reddit_oauth",
+                        notice: None,
+                    });
+                }
+            }
+            Err((code, _)) if code > 0 => {
+                last_status = code;
+            }
+            Err(_) => {}
         }
     }
 
-    let resp = state
-        .http()
-        .get(&direct_rss)
-        .header("User-Agent", RSS_FETCH_UA)
-        .header("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml")
-        .send()
-        .await?;
-    let status = resp.status();
-    if status.is_success() {
-        let xml = resp.text().await?;
-        if let Ok((title, site, arts)) = parse_feed_xml(feed_id, &direct_rss, &handle, &xml) {
-            if !arts.is_empty() && title != "Not Found" {
+    // Track 2: Authenticated Cookie direct Reddit JSON API
+    if let Some(ref c) = cookie {
+        if let Ok(resp) = state
+            .http()
+            .get(&json_url)
+            .header("User-Agent", DESKTOP_UA)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Referer", "https://www.reddit.com/")
+            .header("Cookie", c.as_str())
+            .send()
+            .await
+        {
+            if last_status == 0 {
+                last_status = resp.status().as_u16();
+            }
+            if resp.status().is_success() {
+                if let Ok(listing) = resp.json::<Value>().await {
+                    let arts = parse_reddit_listing_json(feed_id, &handle, &listing);
+                    if !arts.is_empty() {
+                        return Ok(SocialFetchOutcome {
+                            title: handle.clone(),
+                            avatar: None,
+                            site_url: Some(site_url),
+                            articles: arts,
+                            fetch_mode: "reddit_json",
+                            notice: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Track 3: Offscreen WKWebView same-origin JSON fallback (bypasses TLS fingerprint blocks on macOS)
+        if let Some(listing) = fetch_reddit_listing_via_wkwebview(&json_url).await {
+            let arts = parse_reddit_listing_json(feed_id, &handle, &listing);
+            if !arts.is_empty() {
                 return Ok(SocialFetchOutcome {
-                    title,
+                    title: handle.clone(),
                     avatar: None,
-                    site_url: site.or(Some(site_url)),
+                    site_url: Some(site_url),
                     articles: arts,
-                    fetch_mode: "reddit_rss",
+                    fetch_mode: "reddit_wk",
                     notice: None,
                 });
             }
         }
     }
 
-    Err(anyhow!(
-        "Reddit 已于 2026 年 11 月停用公开免登录 .rss 接口（HTTP {}）。请在「设置 → 订阅与社交源 → 高级选项」配置支持 Reddit OAuth 的自建 RSSHub 实例后重试，或直接在浏览器中打开。",
-        status.as_u16()
-    ))
+    // Track 4: Fallback to .rss (with Cookie if available)
+    let mut req = state
+        .http()
+        .get(&direct_rss)
+        .header("User-Agent", DESKTOP_UA)
+        .header("Accept", "application/rss+xml, application/atom+xml, application/xml, text/xml");
+    if let Some(ref c) = cookie {
+        req = req.header("Cookie", c.as_str());
+    }
+    if let Ok(resp) = req.send().await {
+        let status = resp.status();
+        if last_status == 0 {
+            last_status = status.as_u16();
+        }
+        if status.is_success() {
+            if let Ok(xml) = resp.text().await {
+                if let Ok((title, site, arts)) = parse_feed_xml(feed_id, &direct_rss, &handle, &xml)
+                {
+                    if !arts.is_empty() && title != "Not Found" {
+                        return Ok(SocialFetchOutcome {
+                            title,
+                            avatar: None,
+                            site_url: site.or(Some(site_url)),
+                            articles: arts,
+                            fetch_mode: "reddit_rss",
+                            notice: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if cookie.is_some() {
+        Err(anyhow!(
+            "Reddit 登录态可能已过期或访问受限（HTTP {}）。请重新点击「登录 Reddit」刷新登录状态后重试。",
+            last_status
+        ))
+    } else {
+        Err(anyhow!(
+            "Reddit 已停用公开免登录接口（HTTP {}）。请点击「登录 Reddit」一键登录后直连。",
+            last_status
+        ))
+    }
 }
 
 async fn fetch_hackernews(
@@ -5025,6 +6177,9 @@ async fn fetch_by_target(
                 notice: None,
             })
         }
+        SocialTarget::GitHubTrending { language, since } => {
+            fetch_github_trending(state, feed_id, language.as_deref(), since).await
+        }
         SocialTarget::HackerNews { kind } => {
             let (title, av, site, arts, source_mode) = fetch_hackernews(state, feed_id, kind).await?;
             Ok(SocialFetchOutcome {
@@ -5074,52 +6229,14 @@ async fn fetch_by_target(
         }
         SocialTarget::ThreadsUser { handle } => {
             let h = handle.trim_start_matches('@');
-            let url = expand_rsshub_url(state, &format!("threads/{h}"));
-            let (title, site, arts) =
-                fetch_social_rss_xml(state, feed_id, &url, "threads", &format!("@{h}"), None)
-                    .await?;
-            Ok(SocialFetchOutcome {
-                title,
-                avatar: None,
-                site_url: site.or_else(|| Some(format!("https://www.threads.net/@{h}"))),
-                articles: arts,
-                fetch_mode: "rsshub",
-                notice: None,
-            })
+            Err(anyhow!(
+                "Threads 主页（@{h}）暂不支持免登录直连拉取，可直接粘贴单篇链接精读或在浏览器打开查看。"
+            ))
         }
         SocialTarget::BilibiliUser { uid } => {
-            let url = expand_rsshub_url(state, &format!("bilibili/user/dynamic/{uid}"));
-            let (title, site, arts) =
-                fetch_social_rss_xml(state, feed_id, &url, "bilibili", &format!("B站:{uid}"), None)
-                    .await?;
-            Ok(SocialFetchOutcome {
-                title,
-                avatar: None,
-                site_url: site.or_else(|| Some(format!("https://space.bilibili.com/{uid}"))),
-                articles: arts,
-                fetch_mode: "rsshub",
-                notice: None,
-            })
-        }
-        SocialTarget::RssHub { route } => {
-            let url = expand_rsshub_url(state, route);
-            let (title, site, arts) = fetch_social_rss_xml(
-                state,
-                feed_id,
-                &url,
-                target.platform(),
-                &target.handle_label(),
-                None,
-            )
-            .await?;
-            Ok(SocialFetchOutcome {
-                title,
-                avatar: None,
-                site_url: site,
-                articles: arts,
-                fetch_mode: "rsshub",
-                notice: None,
-            })
+            Err(anyhow!(
+                "B 站 UP 主（UID {uid}）请直接通过「音视频」频道原生直连订阅视频更新，无需 RSSHub。"
+            ))
         }
         SocialTarget::DirectFeed {
             url,
@@ -5151,6 +6268,8 @@ async fn fetch_by_target(
                     }
                 }
             }
+            let expanded = url.strip_prefix("rsshub://").map(|route| expand_rsshub_url(state, route));
+            let url = expanded.as_deref().unwrap_or(url);
             let (title, site, arts) =
                 fetch_social_rss_xml(state, feed_id, url, platform, handle, None).await?;
             Ok(SocialFetchOutcome {
@@ -5171,7 +6290,7 @@ pub async fn preview_social(state: &SipState, input: &str, custom_title: Option<
         if is_single_post_url(&clean_in) {
             let clipped = clip_single_url(state, &clean_in).await?;
             let article_val = clipped.get("article").cloned().unwrap_or(Value::Null);
-            let platform = clipped.get("platform").and_then(Value::as_str).unwrap_or("rsshub");
+            let platform = clipped.get("platform").and_then(Value::as_str).unwrap_or("web");
             let author_name = clipped
                 .get("authorName")
                 .and_then(Value::as_str)
@@ -5220,7 +6339,7 @@ pub async fn preview_social(state: &SipState, input: &str, custom_title: Option<
                 return Ok(json!({
                     "feedUrl": feed_url,
                     "title": title,
-                    "platform": "rsshub",
+                    "platform": "web",
                     "handle": domain_from_url(&clean_in),
                     "avatar": Value::Null,
                     "siteUrl": site_url,
@@ -5263,7 +6382,11 @@ pub async fn subscribe_social(
 ) -> Result<(PersonalFeed, usize)> {
     let clean_in = normalize_pasted_url(input);
     let Some(target) = resolve_social_target(&clean_in) else {
-        if clean_in.starts_with("http://") || clean_in.starts_with("https://") {
+        if clean_in.starts_with("http://")
+            || clean_in.starts_with("https://")
+            || crate::wechat_mp::is_wechat_mp_feed_url(&clean_in)
+            || clean_in.to_ascii_lowercase().starts_with("wechat-name://")
+        {
             return crate::rss_api::subscribe_personal_feed(
                 state,
                 &clean_in,
@@ -5272,7 +6395,7 @@ pub async fn subscribe_social(
             )
             .await;
         }
-        return Err(anyhow!("请输入 X / 微博 / Bluesky 主页链接或 rsshub:// 路由"));
+        return Err(anyhow!("请输入 X / 微博 / Bluesky / 即刻 / 知乎 / Reddit 主页链接或标准 RSS 地址"));
     };
     let canonical = target.canonical_url();
     let feed_id = format!("social:{}", sha256_short(&canonical.to_lowercase()));
@@ -5310,6 +6433,9 @@ pub async fn subscribe_social(
 }
 
 pub async fn refresh_social_feed(state: &SipState, feed: &PersonalFeed) -> Result<(usize, usize)> {
+    if crate::wechat_mp::is_wechat_mp_feed_url(&feed.url) {
+        return crate::wechat_mp::refresh_wechat_feed(state, feed).await;
+    }
     let target = resolve_social_target(&feed.url)
         .ok_or_else(|| anyhow!("无法解析动态订阅地址：{}", feed.url))?;
     match fetch_by_target(state, &feed.id, &target, false).await {
@@ -5371,66 +6497,7 @@ pub async fn refresh_all_social_feeds(state: &SipState) -> Result<(usize, usize,
 }
 
 pub fn social_picks() -> Vec<SocialSearchPerson> {
-    let rows: &[(&str, &str, &str, &str, &str, &str)] = &[
-        // (platform, name, handle, input_url, bio, category)
-        ("x", "向阳乔木", "@vista8", "https://x.com/vista8", "AI 产品深度实测、独立开发与创作方法论。", "AI 与产品"),
-        ("x", "Andrej Karpathy", "@karpathy", "https://x.com/karpathy", "Eureka Labs 创始人，前 Tesla/OpenAI 核心研究者，大模型科普与第一性原理思考。", "AI 研究"),
-        ("x", "Sam Altman", "@sama", "https://x.com/sama", "OpenAI CEO，AI 行业趋势与前沿发布。", "AI 前沿"),
-        ("x", "Ethan Mollick", "@emollick", "https://x.com/emollick", "沃顿商学院教授，《Co-Intelligence》作者，持续评测模型在真实工作中的能力。", "AI 应用"),
-        ("x", "Simon Willison", "@simonw", "https://x.com/simonw", "Datasette 与 LLM CLI 作者，高密度 AI 工程工具实测。", "独立开发"),
-        ("x", "Paul Graham", "@paulg", "https://x.com/paulg", "Y Combinator 联合创始人，创业与写作随笔。", "创业与写作"),
-        ("x", "Guillermo Rauch", "@rauchg", "https://x.com/rauchg", "Vercel CEO，前端工程与 AI Native Web 产品趋势。", "产品与工程"),
-        ("x", "宝玉", "@dotey", "https://x.com/dotey", "高质量中文 AI 译介、论文与工具洞察。", "AI 与产品"),
-        ("x", "歸藏 (Guizang)", "@op7418", "https://x.com/op7418", "AI 设计工具、视觉生成与前沿产品体验分享。", "AI 与设计"),
-        ("x", "Pieter Levels", "@levelsio", "https://x.com/levelsio", "独立开发者代表，公开分享产品收入与快速实验。", "独立开发"),
-        ("x", "swyx", "@swyx", "https://x.com/swyx", "Latent Space 联合主播，AI Engineer 社区发起人。", "AI 工程"),
-        ("x", "Anthropic", "@AnthropicAI", "https://x.com/AnthropicAI", "Claude 官方发布、对齐研究与开发者更新。", "AI 前沿"),
-        ("x", "Google DeepMind", "@GoogleDeepMind", "https://x.com/GoogleDeepMind", "Gemini 与前沿科学 AI 研究进展。", "AI 前沿"),
-        ("x", "OpenAI", "@OpenAI", "https://x.com/OpenAI", "模型发布与官方研究动态。", "AI 前沿"),
-        ("weibo", "雷军", "uid:1749127163", "https://weibo.com/u/1749127163", "小米创办人，产品思考、智能硬件与汽车动态。", "科技与商业"),
-        ("weibo", "阮一峰", "uid:1400854834", "https://weibo.com/u/1400854834", "科技爱好者周刊作者，软件工程与开源生态观察。", "技术与阅读"),
-        ("weibo", "冯大辉", "uid:1557721227", "https://weibo.com/u/1557721227", "无码科技创始人，互联网产品与行业锐评。", "科技与商业"),
-        ("weibo", "和菜头", "uid:1195242865", "https://weibo.com/u/1195242865", "槽边往事作者，随笔、生活观察与写作。", "人文与写作"),
-        ("weibo", "少数派sspai", "uid:1763864245", "https://weibo.com/u/1763864245", "高效数字生活、工具测评与工作流分享。", "效率与工具"),
-        ("weibo", "机器之心", "uid:5703921756", "https://weibo.com/u/5703921756", "人工智能论文速递、模型评测与产业新闻。", "AI 前沿"),
-        ("weibo", "量子位", "uid:6105753431", "https://weibo.com/u/6105753431", "AI 行业动态、开源项目与科技热点。", "AI 前沿"),
-        ("weibo", "宝玉xp", "uid:1727858283", "https://weibo.com/u/1727858283", "AI 资讯翻译、Prompt 与工程实践分享。", "AI 与产品"),
-        ("bluesky", "Simon Willison", "@simonwillison.net", "https://bsky.app/profile/simonwillison.net", "Bluesky 同步更新的 AI 工程日志（免登录免费直连）。", "独立开发"),
-        ("bluesky", "Ethan Mollick", "@emollick.bsky.social", "https://bsky.app/profile/emollick.bsky.social", "AI 研究与教学一线实测（Bluesky 免费直连）。", "AI 应用"),
-        ("bluesky", "Paul Graham (Archive)", "@paulg.bsky.social", "https://bsky.app/profile/paulg.bsky.social", "创业与写作精华分享。", "创业与写作"),
-        ("jike", "瓦恁", "jike:82D23B32", "https://web.okjike.com/u/82D23B32-CF36-4C59-AD6F-D05E3552CBF3", "即刻 CEO，产品设计、创业复盘与 AI 工具观察。", "产品与思考"),
-        ("jike", "歸藏", "jike:0ae2afa7", "https://web.okjike.com/u/0ae2afa7-9b10-4b3a-ab7e-15fbf847038d", "AI、大模型、独立开发与产品设计一线观察。", "AI 前沿"),
-        ("jike", "李继刚", "jike:752D3103", "https://web.okjike.com/u/752D3103-1107-43A0-BA49-20EC29D09E36", "提示词架构师、深度思考与知识工具写作。", "思维与创作"),
-        ("zhihu", "张佳玮", "zhihu:zhang-jia-wei", "https://www.zhihu.com/people/zhang-jia-wei", "随笔、文化、历史与体育长文写作者。", "人文与长文"),
-        ("zhihu", "李开复", "zhihu:kaifulee", "https://www.zhihu.com/people/kaifulee", "AI 产业、技术趋势与创业思考（知乎精选）。", "AI 与科技"),
-        ("reddit", "r/LocalLLaMA", "r/LocalLLaMA", "https://www.reddit.com/r/LocalLLaMA", "开源大模型、本地推理与量化实战社区（需自建 RSSHub / Reddit OAuth）。", "AI 开源"),
-        ("reddit", "r/ClaudeAI", "r/ClaudeAI", "https://www.reddit.com/r/ClaudeAI", "Claude Code、工作流与工程提示词实践交流（需自建 RSSHub / Reddit OAuth）。", "AI 工程"),
-        ("reddit", "r/SideProject", "r/SideProject", "https://www.reddit.com/r/SideProject", "全球独立开发者产品冷启动与收入复盘（需自建 RSSHub / Reddit OAuth）。", "独立开发"),
-        ("github", "Claude Code Releases", "anthropics/claude-code", "https://github.com/anthropics/claude-code", "Anthropic 官方终端 AI 编码助手发版更新（免登录 Atom）。", "开源发版"),
-        ("github", "DeepSeek V3", "deepseek-ai/DeepSeek-V3", "https://github.com/deepseek-ai/DeepSeek-V3", "DeepSeek 模型开源仓库动态与版本发布。", "开源发版"),
-        ("github", "simonw/llm", "simonw/llm", "https://github.com/simonw/llm", "Simon Willison 维护的命令行大模型工具箱更新。", "开源工具"),
-        ("hn", "Hacker News 热门", "HN Front Page", "https://news.ycombinator.com/", "中文速读 × 精选评论 × 原文精读双核阅读（云端快照 + 本机直连双轨）。", "科技资讯"),
-        ("hn", "Show HN 创造者", "Show HN", "https://news.ycombinator.com/show", "每日独立开发者亲手发布的最新作品与开源项目（支持讨论速读与评论译文）。", "独立开发"),
-        ("mastodon", "Simon Willison (Fediverse)", "@simon@fedi.simonwillison.net", "https://fedi.simonwillison.net/@simon", "开放协议 Fediverse 动态全文直连（免登录）。", "独立开发"),
-        ("substack", "One Useful Thing", "oneusefulthing.substack.com", "https://oneusefulthing.substack.com", "Ethan Mollick 的 AI 实证观察长文专栏。", "AI 深度"),
-        ("v2ex", "V2EX 创造者", "v2ex/create", "https://www.v2ex.com/go/create", "中文开发者创意分享、独立产品上线与反馈节点（免登录）。", "独立开发"),
-        ("v2ex", "V2EX 酷工作/分享", "v2ex/share", "https://www.v2ex.com/go/share", "中文工程师效率工具与踩坑经验分享。", "效率与工具"),
-    ];
-    rows.iter()
-        .map(|(platform, name, handle, url, bio, cat)| SocialSearchPerson {
-            id: format!("pick:{platform}:{handle}"),
-            platform: (*platform).to_string(),
-            name: (*name).to_string(),
-            handle: (*handle).to_string(),
-            bio: (*bio).to_string(),
-            avatar: None,
-            followers: None,
-            input_url: (*url).to_string(),
-            category: (*cat).to_string(),
-            curated: true,
-            subscribed: false,
-        })
-        .collect()
+    crate::social_discover::curated_social_picks()
 }
 
 fn known_readwise_x_profile(handle_low: &str) -> Option<(&'static str, &'static str)> {
@@ -5660,7 +6727,7 @@ pub async fn list_readwise_leaderboard(
         resolved
     };
 
-    let subscribed_urls: std::collections::HashSet<String> = state
+    let mut subscribed_urls: std::collections::HashSet<String> = state
         .rss_db
         .lock()
         .list_personal_feeds()
@@ -5668,6 +6735,9 @@ pub async fn list_readwise_leaderboard(
         .into_iter()
         .map(|f| f.url.trim().trim_end_matches('/').to_ascii_lowercase())
         .collect();
+    for show in subcast_core::db::list_shows(&state.subcast.db.lock()).unwrap_or_default() {
+        subscribed_urls.insert(show.feed_url.trim().trim_end_matches('/').to_ascii_lowercase());
+    }
 
     for p in &mut catalog {
         p.subscribed = subscribed_urls.contains(&p.input_url.to_ascii_lowercase());
@@ -6442,7 +7512,7 @@ pub async fn list_jike_following(
         built
     };
 
-    let subscribed_urls: std::collections::HashSet<String> = state
+    let mut subscribed_urls: std::collections::HashSet<String> = state
         .rss_db
         .lock()
         .list_personal_feeds()
@@ -6450,6 +7520,9 @@ pub async fn list_jike_following(
         .into_iter()
         .map(|f| f.url.trim().trim_end_matches('/').to_ascii_lowercase())
         .collect();
+    for show in subcast_core::db::list_shows(&state.subcast.db.lock()).unwrap_or_default() {
+        subscribed_urls.insert(show.feed_url.trim().trim_end_matches('/').to_ascii_lowercase());
+    }
 
     let total_users = entry.users.len();
     let total_topics = entry.topics.len();
@@ -6492,7 +7565,7 @@ pub async fn search_people(
     limit: Option<usize>,
 ) -> Result<Value> {
     let q = query.trim();
-    let subscribed_urls: std::collections::HashSet<String> = state
+    let mut subscribed_urls: std::collections::HashSet<String> = state
         .rss_db
         .lock()
         .list_personal_feeds()
@@ -6500,6 +7573,9 @@ pub async fn search_people(
         .into_iter()
         .map(|f| f.url.trim().trim_end_matches('/').to_ascii_lowercase())
         .collect();
+    for show in subcast_core::db::list_shows(&state.subcast.db.lock()).unwrap_or_default() {
+        subscribed_urls.insert(show.feed_url.trim().trim_end_matches('/').to_ascii_lowercase());
+    }
 
     let pf = platform_filter.unwrap_or("all").trim().to_ascii_lowercase();
     let match_pf = |p: &str| pf.is_empty() || pf == "all" || pf == p;
@@ -6566,7 +7642,7 @@ pub async fn search_people(
         12
     };
 
-    // 2. Concurrent live search across X, Weibo, Bluesky, Jike, Zhihu (and Xiaohongshu only when explicitly filtered)
+    // 2. Concurrent live search across X, Weibo, Bluesky, Jike, Zhihu, GitHub, Reddit, Bilibili (and Xiaohongshu only when explicitly filtered)
     let (
         (wb_hits, weibo_live_available, weibo_auth_expired),
         (x_hits, x_live_available),
@@ -6574,6 +7650,9 @@ pub async fn search_people(
         (jike_hits, jike_live_available, jike_auth_expired),
         (zhihu_hits, zhihu_live_available, zhihu_auth_expired),
         (xhs_hits, xhs_live_available, xhs_auth_expired, xhs_circuit_open),
+        gh_hits,
+        reddit_hits,
+        bili_hits,
     ) = tokio::join!(
         async {
             if match_pf("weibo") {
@@ -6618,6 +7697,29 @@ pub async fn search_people(
             } else {
                 (Vec::new(), has_xhs_auth, false, xhs_circuit_open)
             }
+        },
+        async {
+            if match_pf("github") {
+                let lim = if pf == "github" { per_platform_limit } else { 6 };
+                crate::social_discover::search_github_live(q, lim).await
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if match_pf("reddit") {
+                let lim = if pf == "reddit" { per_platform_limit } else { 6 };
+                crate::social_discover::search_reddit_live(state, q, lim).await
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if pf == "bilibili" {
+                crate::social_discover::search_bilibili_live(state, q, per_platform_limit).await
+            } else {
+                Vec::new()
+            }
         }
     );
 
@@ -6628,6 +7730,9 @@ pub async fn search_people(
         .chain(wb_hits)
         .chain(zhihu_hits)
         .chain(xhs_hits)
+        .chain(gh_hits)
+        .chain(reddit_hits)
+        .chain(bili_hits)
         .chain(bsky_hits)
     {
         if !(bypass_bsky && p.platform == "bluesky")
@@ -6738,6 +7843,8 @@ pub async fn search_people(
 pub async fn test_social_connection(state: &SipState, platform: &str) -> Result<Value> {
     let started = std::time::Instant::now();
     match platform {
+        "wechat" => return crate::wechat_mp::test_wechat_mp_connection(state).await,
+        "wechat_dajiala" => return crate::wechat_mp::test_dajiala_connection(state).await,
         "weibo" => {
             if let Some(cookie) = get_secret(state, KEY_WEIBO_COOKIE) {
                 match crate::weibo::fetch_weibo_current_user(state, &cookie).await? {
@@ -6783,11 +7890,6 @@ pub async fn test_social_connection(state: &SipState, platform: &str) -> Result<
                 ),
                 "x_cookie" => format!(
                     "X 账号直连成功（实时最新时间线 · 已读取「{}」最新 {} 条）",
-                    outcome.title,
-                    outcome.articles.len()
-                ),
-                "rsshub" => format!(
-                    "RSSHub 通道成功（已读取「{}」最新 {} 条）",
                     outcome.title,
                     outcome.articles.len()
                 ),
@@ -6898,11 +8000,26 @@ pub async fn test_social_connection(state: &SipState, platform: &str) -> Result<
             return crate::xiaohongshu::test_xiaohongshu_connection(state, started).await;
         }
         "reddit" => {
+            let account_label = if get_secret(state, KEY_REDDIT_COOKIE).is_some() {
+                fetch_reddit_current_user(state).await.ok().map(|(n, _)| n)
+            } else {
+                None
+            };
             let outcome = fetch_reddit_feed(state, "test:reddit", "sub", "LocalLLaMA").await?;
+            let mode_label = match outcome.fetch_mode {
+                "reddit_oauth" => "OAuth 直连",
+                "reddit_json" => "Cookie 直连",
+                "reddit_wk" => "WebKit 会话直连",
+                _ => "RSS",
+            };
+            let detail = match account_label {
+                Some(acct) => format!("{acct}，r/LocalLLaMA {} 条", outcome.articles.len()),
+                None => format!("r/LocalLLaMA {} 条", outcome.articles.len()),
+            };
             Ok(json!({
                 "ok": true,
                 "ms": started.elapsed().as_millis() as i64,
-                "message": format!("Reddit 连接成功（r/LocalLLaMA {} 条）", outcome.articles.len()),
+                "message": format!("Reddit {mode_label}成功（{detail}）"),
             }))
         }
         "github" => {
@@ -6945,19 +8062,6 @@ pub async fn test_social_connection(state: &SipState, platform: &str) -> Result<
                 "ms": started.elapsed().as_millis() as i64,
                 "message": format!("V2EX 免登录直连成功（{title} {} 条）", arts.len()),
             }))
-        }
-        "rsshub" => {
-            let base = clean_rsshub_base(&state.rss_db.lock().get_sip_settings().rsshub_base_url);
-            let resp = state.http().get(&base).send().await?;
-            if resp.status().is_success() || resp.status().as_u16() == 403 {
-                Ok(json!({
-                    "ok": true,
-                    "ms": started.elapsed().as_millis() as i64,
-                    "message": format!("RSSHub 实例可达（HTTP {} · {base}）", resp.status().as_u16()),
-                }))
-            } else {
-                Err(anyhow!("RSSHub 返回 HTTP {}", resp.status().as_u16()))
-            }
         }
         _ => Err(anyhow!("未知测试平台：{platform}")),
     }
@@ -7027,8 +8131,10 @@ pub async fn clip_single_url(state: &SipState, raw_url: &str) -> Result<Value> {
         ("jike", "即刻")
     } else if host.contains("bsky.app") {
         ("bluesky", "Bluesky")
+    } else if host.contains("mp.weixin.qq.com") {
+        ("wechat", "公众号")
     } else {
-        ("rsshub", "网页")
+        ("web", "网页")
     };
 
     if platform == "weibo" {
@@ -7139,38 +8245,67 @@ pub async fn clip_single_url(state: &SipState, raw_url: &str) -> Result<Value> {
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let meta = SocialPostMeta {
-        platform: platform.to_string(),
-        author: author_name.clone(),
-        handle: domain_from_url(&final_url),
-        avatar: None,
-        images: imgs.clone(),
-        video: None,
-        quoted: None,
-        link_card: None,
-        links: vec![SocialLinkCard {
-            url: final_url.clone(),
-            title: title.clone(),
-            description: desc.chars().take(140).collect(),
-            thumb: og_img.clone(),
-            domain: domain_from_url(&final_url),
-        }],
-        repost_by: None,
-        likes: 0,
-        reposts: 0,
-        replies: 0,
-        is_repost: false,
-        hn: None,
-        ..Default::default()
+    let author_name = if platform == "wechat"
+        && (author_name.is_empty() || author_name.eq_ignore_ascii_case("mp.weixin.qq.com"))
+    {
+        crate::wechat_mp::extract_wechat_account_meta(&html, &final_url)
+            .map(|m| m.nickname)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(author_name)
+    } else {
+        author_name
     };
 
-    let author_feed_url: Option<String> = resolve_social_target(&final_url).map(|t| t.canonical_url());
+    let is_longform_article = platform == "wechat" || platform == "web";
+    let author_feed_url: Option<String> = if is_longform_article {
+        None
+    } else {
+        resolve_social_target(&final_url).map(|t| t.canonical_url())
+    };
+
+    let social_meta_json = if is_longform_article {
+        None
+    } else {
+        let meta = SocialPostMeta {
+            platform: platform.to_string(),
+            author: author_name.clone(),
+            handle: domain_from_url(&final_url),
+            avatar: None,
+            images: imgs.clone(),
+            video: None,
+            quoted: None,
+            link_card: None,
+            links: vec![SocialLinkCard {
+                url: final_url.clone(),
+                title: title.clone(),
+                description: desc.chars().take(140).collect(),
+                thumb: og_img.clone(),
+                domain: domain_from_url(&final_url),
+            }],
+            repost_by: None,
+            likes: 0,
+            reposts: 0,
+            replies: 0,
+            is_repost: false,
+            hn: None,
+            ..Default::default()
+        };
+        serde_json::to_string(&meta).ok()
+    };
 
     let article = RssArticle {
         id: format!("clip:{}", sha256_short(&final_url)),
         source_id: format!("preview-clip:{}", sha256_short(&final_url)),
-        source_name: format!("{label} · {author_name}"),
-        origin: "social".to_string(),
+        source_name: if platform == "wechat" {
+            author_name.clone()
+        } else {
+            format!("{label} · {author_name}")
+        },
+        origin: if is_longform_article {
+            "personal".to_string()
+        } else {
+            "social".to_string()
+        },
         title,
         title_zh: None,
         summary: if !desc.is_empty() {
@@ -7198,7 +8333,7 @@ pub async fn clip_single_url(state: &SipState, raw_url: &str) -> Result<Value> {
         triage_status: String::new(),
         reading_minutes: ((body_text.chars().count() / 350).max(1)) as i32,
         highlight_count: 0,
-        social_meta_json: serde_json::to_string(&meta).ok(),
+        social_meta_json,
     };
 
     state.cache_preview_article(article.clone());
@@ -7215,7 +8350,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_x_weibo_bluesky_and_rsshub_targets() {
+    fn resolves_x_weibo_bluesky_and_social_targets() {
         assert_eq!(
             resolve_social_target("https://x.com/vista8"),
             Some(SocialTarget::X { handle: "vista8".into() })
@@ -7235,14 +8370,6 @@ mod tests {
         assert_eq!(
             resolve_social_target("https://bsky.app/profile/simonwillison.net"),
             Some(SocialTarget::Bluesky { handle: "simonwillison.net".into() })
-        );
-        assert_eq!(
-            resolve_social_target("rsshub://twitter/user/sama"),
-            Some(SocialTarget::RssHub { route: "twitter/user/sama".into() })
-        );
-        assert_eq!(
-            resolve_social_target("rsshub://weibo/user/1749127163").unwrap().platform(),
-            "weibo"
         );
         assert_eq!(
             resolve_social_target("https://web.okjike.com/u/82D23B32-CF36-4C59-AD6F-D05E3552CBF3"),
@@ -7268,6 +8395,31 @@ mod tests {
             resolve_social_target("https://github.com/anthropics/claude-code"),
             Some(SocialTarget::GitHubRepo { owner: "anthropics".into(), repo: "claude-code".into() })
         );
+        assert_eq!(
+            resolve_social_target("https://github.com/trending"),
+            Some(SocialTarget::GitHubTrending { language: None, since: "daily".into() })
+        );
+        assert_eq!(
+            resolve_social_target("https://github.com/trending/python?since=weekly"),
+            Some(SocialTarget::GitHubTrending { language: Some("python".into()), since: "weekly".into() })
+        );
+        let trend_html = r#"
+          <article class="Box-row">
+            <h2 class="h3 lh-condensed"><a href="/openai/codex">openai / codex</a></h2>
+            <p class="col-9 color-fg-muted my-1 pr-4">Lightweight coding agent &amp; CLI</p>
+            <div>
+              <span itemprop="programmingLanguage">Rust</span>
+              <a href="/openai/codex/stargazers"> 12,345 </a>
+              <span>1,234 stars today</span>
+            </div>
+          </article>
+        "#;
+        let parsed_trends = parse_github_trending_html(trend_html, "feed-gh", "GitHub Trending · 今日热门", "daily");
+        assert_eq!(parsed_trends.len(), 1);
+        assert_eq!(parsed_trends[0].link, "https://github.com/openai/codex");
+        assert!(parsed_trends[0].title.contains("openai/codex"));
+        assert!(parsed_trends[0].summary.contains("Lightweight coding agent & CLI"));
+        assert!(parsed_trends[0].summary.contains("Rust"));
         assert_eq!(
             resolve_social_target("https://news.ycombinator.com/show"),
             Some(SocialTarget::HackerNews { kind: "show".into() })
@@ -7305,6 +8457,20 @@ mod tests {
         assert!(picks.iter().any(|p| p.platform == "weibo" && p.name == "雷军"));
         assert!(picks.iter().any(|p| p.platform == "bluesky"));
         assert!(picks.iter().any(|p| p.platform == "jike"));
+        let jike_topics: Vec<_> = picks
+            .iter()
+            .filter(|p| p.platform == "jike" && p.handle.starts_with("jike:topic:"))
+            .collect();
+        assert!(jike_topics.len() >= 5);
+        for t in jike_topics {
+            let tid = t
+                .input_url
+                .strip_prefix("https://web.okjike.com/topic/")
+                .expect("jike topic pick must use web.okjike.com/topic/<id>");
+            assert_eq!(tid.len(), 24, "invalid jike topic id length: {tid}");
+            assert!(tid.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(resolve_social_target(&t.input_url).is_some());
+        }
         assert!(picks.iter().any(|p| p.platform == "zhihu"));
         assert!(picks.iter().any(|p| p.platform == "reddit"));
         assert!(picks.iter().any(|p| p.platform == "github"));
@@ -8132,5 +9298,130 @@ mod tests {
         assert!(cut_meta.truncated);
         assert!(!cut_meta.longtext_checked);
         assert!(cut_meta.quoted.as_ref().unwrap().truncated);
+    }
+
+    #[test]
+    fn parses_reddit_listing_json_with_self_post_and_external_link() {
+        let listing = serde_json::json!({
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "abc123",
+                            "title": "New 8B quantization benchmark",
+                            "author": "llama_fan",
+                            "subreddit_name_prefixed": "r/LocalLLaMA",
+                            "permalink": "/r/LocalLLaMA/comments/abc123/new_8b_quantization_benchmark/",
+                            "created_utc": 1797600000.0,
+                            "is_self": true,
+                            "selftext": "Line 1\n\nLine 2",
+                            "score": 412,
+                            "num_comments": 88,
+                            "link_flair_text": "Benchmark"
+                        }
+                    },
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "def456",
+                            "title": "Open-source inference engine v2",
+                            "author": "builder",
+                            "subreddit_name_prefixed": "r/LocalLLaMA",
+                            "permalink": "/r/LocalLLaMA/comments/def456/open_source_inference/",
+                            "url_overridden_by_dest": "https://github.com/example/infer",
+                            "domain": "github.com",
+                            "created_utc": 1797601000.0,
+                            "is_self": false,
+                            "score": 95,
+                            "num_comments": 14,
+                            "preview": {
+                                "images": [{ "source": { "url": "https://preview.redd.it/demo.png?width=640&amp;auto=webp" } }]
+                            }
+                        }
+                    },
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "promo1",
+                            "title": "Promoted ad",
+                            "promoted": true
+                        }
+                    }
+                ]
+            }
+        });
+        let arts = parse_reddit_listing_json("social:rd", "r/LocalLLaMA", &listing);
+        assert_eq!(arts.len(), 2);
+        assert_eq!(arts[0].id, "social:rd:reddit:abc123");
+        assert_eq!(
+            arts[0].link,
+            "https://www.reddit.com/r/LocalLLaMA/comments/abc123/new_8b_quantization_benchmark/"
+        );
+        assert!(arts[0].content_html.as_deref().unwrap().contains("[Benchmark]"));
+        let m0: SocialPostMeta = serde_json::from_str(arts[0].social_meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(m0.platform, "reddit");
+        assert_eq!(m0.author, "u/llama_fan");
+        assert_eq!(m0.likes, 412);
+        assert_eq!(m0.replies, 88);
+
+        let m1: SocialPostMeta = serde_json::from_str(arts[1].social_meta_json.as_deref().unwrap()).unwrap();
+        assert_eq!(m1.link_card.as_ref().unwrap().domain, "github.com");
+        assert_eq!(m1.images, vec!["https://preview.redd.it/demo.png?width=640&auto=webp"]);
+    }
+
+    #[test]
+    fn parses_reddit_subscribed_subreddits_and_user_profiles() {
+        assert_eq!(
+            extract_reddit_cookie_value("csv=2; token_v2=abc.def.ghi; loid=123", "token_v2").as_deref(),
+            Some("abc.def.ghi")
+        );
+        let listing = json!({
+            "kind": "Listing",
+            "data": {
+                "after": "t5_next99",
+                "children": [
+                    {
+                        "kind": "t5",
+                        "data": {
+                            "display_name": "ObsidianMD",
+                            "display_name_prefixed": "r/ObsidianMD",
+                            "subreddit_type": "public",
+                            "title": "Obsidian",
+                            "public_description": "Official Obsidian subreddit",
+                            "subscribers": 385060,
+                            "community_icon": "https://styles.redditmedia.com/icon.png?a=1&amp;b=2"
+                        }
+                    },
+                    {
+                        "kind": "t5",
+                        "data": {
+                            "display_name": "u_karpathy",
+                            "display_name_prefixed": "u/karpathy",
+                            "subreddit_type": "user",
+                            "title": "Andrej Karpathy",
+                            "public_description": "AI researcher",
+                            "subscribers": 12000,
+                            "icon_img": "https://styles.redditmedia.com/u.png"
+                        }
+                    }
+                ]
+            }
+        });
+        let (users, topics, after) = parse_reddit_subscribed_listing(|u| u.to_string(), &listing);
+        assert_eq!(after.as_deref(), Some("t5_next99"));
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].id, "reddit:sub:obsidianmd");
+        assert_eq!(topics[0].name, "r/ObsidianMD");
+        assert_eq!(topics[0].input_url, "https://www.reddit.com/r/ObsidianMD");
+        assert_eq!(
+            topics[0].avatar.as_deref(),
+            Some("https://styles.redditmedia.com/icon.png?a=1&b=2")
+        );
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, "reddit:user:karpathy");
+        assert_eq!(users[0].handle, "u/karpathy");
+        assert_eq!(users[0].input_url, "https://www.reddit.com/user/karpathy");
     }
 }

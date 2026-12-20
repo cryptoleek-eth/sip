@@ -1,8 +1,8 @@
 /**
  * [INPUT]: depends on reqwest::Client, roxmltree, sha2, regex, rss_db::{PersonalFeed, QiaomuSource, RssArticle}
- * [OUTPUT]: exports Qiaomu RSS public API fetchers, RSS/Atom XML parser, and OPML 2.0 importer/exporter
+ * [OUTPUT]: 精选目录同步仅写源信息，未读数由路由在文章入库后查询。正文接口只更新内容版本。已读写入由 router 决定。exports Qiaomu RSS public API fetchers, RSS/Atom XML parser, and OPML 2.0 importer/exporter
  * [POS]: Network and feed parsing engine for all text/RSS channels in ext/sip-native
- * [PROTOCOL]: Update this header on change, then check GEMINI.md
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::rss_db::{default_qiaomu_subscribed, PersonalFeed, QiaomuSource, RssArticle, FEATURED_WECHAT_IDS};
 use crate::state::SipState;
@@ -123,6 +123,59 @@ fn extract_first_image(html: &str) -> Option<String> {
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
+}
+
+fn plain_text_to_paragraphs_html(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("<p")
+        || trimmed.contains("<div")
+        || trimmed.contains("<br")
+        || trimmed.contains("<ul")
+        || trimmed.contains("<ol")
+        || trimmed.contains("<figure")
+    {
+        return trimmed.to_string();
+    }
+    trimmed
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let escaped = line
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!("<p>{escaped}</p>")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Merges `<content:encoded>` / `<content>` with `<description>` / `<summary>` so media-only
+/// feeds (e.g., Abduzeedo's `<p><img .../></p>` in `content:encoded` with prose in `description`)
+/// never discard their readable text.
+fn merge_feed_content_and_description(
+    primary: Option<String>,
+    fallback: Option<String>,
+) -> Option<String> {
+    match (primary, fallback) {
+        (None, f) => f,
+        (p, None) => p,
+        (Some(p), Some(f)) => {
+            let p_text_len = strip_html_summary(&p, 200).chars().count();
+            let f_text_len = strip_html_summary(&f, 200).chars().count();
+            if p_text_len < 24 && f_text_len >= 24 {
+                let f_html = plain_text_to_paragraphs_html(&f);
+                if let Some(img_url) = extract_first_image(&p) {
+                    if !f_html.contains(&img_url) {
+                        return Some(format!("{}\n{}", p.trim(), f_html));
+                    }
+                }
+                return Some(f_html);
+            }
+            Some(p)
+        }
+    }
 }
 
 fn parse_qiaomu_entry(v: &Value, source_names: &std::collections::HashMap<String, String>) -> Option<RssArticle> {
@@ -252,7 +305,7 @@ fn parse_qiaomu_entry(v: &Value, source_names: &std::collections::HashMap<String
     })
 }
 
-pub async fn sync_qiaomu_sources(state: &SipState) -> Result<Vec<QiaomuSource>> {
+pub async fn sync_qiaomu_sources(state: &SipState) -> Result<()> {
     let origin = clean_origin(&state.rss_db.lock().get_sip_settings().rss_origin);
     let url = format!("{origin}/api/sources");
     let resp: Value = state
@@ -293,6 +346,7 @@ pub async fn sync_qiaomu_sources(state: &SipState) -> Result<Vec<QiaomuSource>> 
                 .and_then(Value::as_str)
                 .map(String::from);
             let divider = classify_qiaomu_divider(id, &name, &category, site_url.as_deref());
+            let description = crate::discovery::lookup_qiaomu_source_description(id, &name);
             sources.push(QiaomuSource {
                 id: id.to_string(),
                 original_name: name.clone(),
@@ -300,6 +354,7 @@ pub async fn sync_qiaomu_sources(state: &SipState) -> Result<Vec<QiaomuSource>> 
                 custom_name: String::new(),
                 group_name: String::new(),
                 category,
+                description,
                 site_url,
                 enabled,
                 subscribed: default_qiaomu_subscribed(id, &divider),
@@ -309,12 +364,7 @@ pub async fn sync_qiaomu_sources(state: &SipState) -> Result<Vec<QiaomuSource>> 
             });
         }
     }
-    let merged = {
-        let mut db = state.rss_db.lock();
-        db.upsert_qiaomu_sources(&sources)?;
-        db.list_qiaomu_sources()?
-    };
-    Ok(merged)
+    state.rss_db.lock().upsert_qiaomu_sources(&sources)
 }
 
 #[derive(Serialize)]
@@ -333,11 +383,7 @@ pub async fn sync_qiaomu_entries(
     limit: usize,
 ) -> Result<QiaomuSyncResult> {
     let origin = clean_origin(&state.rss_db.lock().get_sip_settings().rss_origin);
-    let existing_sources = state.rss_db.lock().list_qiaomu_sources().unwrap_or_default();
-    let source_names: std::collections::HashMap<String, String> = existing_sources
-        .into_iter()
-        .map(|s| (s.id, s.name))
-        .collect();
+    let source_names = state.rss_read().qiaomu_source_names()?;
 
     let base_path = match source_id.filter(|s| !s.is_empty()) {
         Some(sid) => format!("{origin}/api/sources/{}/entries", urlencoding::encode(sid)),
@@ -570,7 +616,6 @@ pub async fn fetch_qiaomu_article_detail(state: &SipState, article_id: &str) -> 
             rewrite_body.as_deref(),
             translation_md.as_deref(),
         )?;
-        db.set_read(article_id, true)?;
         db.get_article(article_id)?
             .ok_or_else(|| anyhow!("文章不存在：{article_id}"))
     }
@@ -686,11 +731,13 @@ pub fn parse_feed_xml(
                 .unwrap_or_else(|| if !link.is_empty() { link.clone() } else { title.clone() });
             let published = child_text(entry, &["published", "updated"]);
             let published_ts = parse_timestamp_ms(published.as_deref());
-            let content_raw = child_text(entry, &["content", "summary"]);
-            let summary_raw = child_text(entry, &["summary"]).or_else(|| content_raw.clone());
-            let content_html = content_raw.map(|s| s.chars().take(100_000).collect::<String>());
+            let content_raw = child_text(entry, &["content"]);
+            let summary_raw = child_text(entry, &["summary"]);
+            let merged_content = merge_feed_content_and_description(content_raw, summary_raw.clone());
+            let content_html = merged_content.map(|s| s.chars().take(100_000).collect::<String>());
             let summary = summary_raw
                 .as_deref()
+                .or(content_html.as_deref())
                 .map(|s| strip_html_summary(s, 220))
                 .unwrap_or_default();
             let image = content_html.as_deref().and_then(extract_first_image);
@@ -760,8 +807,7 @@ pub fn parse_feed_xml(
             let published_ts = parse_timestamp_ms(published.as_deref());
             let content_encoded = child_text(item, &["encoded", "content"]);
             let description = child_text(item, &["description", "summary"]);
-            let content_html = content_encoded
-                .or_else(|| description.clone())
+            let content_html = merge_feed_content_and_description(content_encoded, description.clone())
                 .map(|s| s.chars().take(100_000).collect::<String>());
             let summary = description
                 .as_deref()
@@ -879,7 +925,7 @@ fn discover_feed_url_from_html(base_url: &str, html: &str) -> Option<String> {
     None
 }
 
-async fn fetch_feed_text(state: &SipState, url: &str) -> Result<String> {
+pub(crate) async fn fetch_feed_text(state: &SipState, url: &str) -> Result<String> {
     let resp = state
         .http()
         .get(url)
@@ -938,6 +984,10 @@ pub async fn subscribe_personal_feed(
     group_name: Option<&str>,
 ) -> Result<(PersonalFeed, usize)> {
     let trimmed = url.trim();
+    if crate::wechat_mp::is_wechat_article_url(trimmed) {
+        return crate::wechat_mp::subscribe_wechat_url(state, trimmed, custom_title, group_name)
+            .await;
+    }
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err(anyhow!("请输入完整的 http(s):// 订阅地址"));
     }
@@ -1000,6 +1050,9 @@ pub async fn refresh_personal_feed(state: &SipState, feed_id: &str) -> Result<(u
         .lock()
         .get_personal_feed(feed_id)?
         .ok_or_else(|| anyhow!("订阅源不存在：{feed_id}"))?;
+    if crate::wechat_mp::is_wechat_mp_feed_url(&feed.url) {
+        return crate::wechat_mp::refresh_wechat_feed(state, &feed).await;
+    }
     match state.http().get(&feed.url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let text = resp.text().await?;
@@ -1034,7 +1087,15 @@ pub async fn refresh_all_personal_feeds(state: &SipState) -> Result<(usize, usiz
     let mut ok = 0usize;
     let mut total_items = 0usize;
     let mut total_added = 0usize;
+    let now_ms = chrono::Utc::now().timestamp_millis();
     for feed in feeds {
+        // Protect paid Dajiala balance during bulk "refresh all": skip wechat-mp:// feeds refreshed < 4h ago
+        if crate::wechat_mp::is_wechat_mp_feed_url(&feed.url)
+            && crate::wechat_mp::get_dajiala_credentials(state).is_some()
+            && now_ms.saturating_sub(feed.updated_at) < 4 * 3600 * 1000
+        {
+            continue;
+        }
         if let Ok((n, added)) = refresh_personal_feed(state, &feed.id).await {
             ok += 1;
             total_items += n;
@@ -1181,4 +1242,56 @@ pub fn export_opml_from_db(state: &SipState) -> Result<String> {
     }
     xml.push_str("  </body>\n</opml>\n");
     Ok(xml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rss_merges_image_only_content_encoded_with_description() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Abduzeedo</title>
+    <link>https://abduzeedo.com</link>
+    <item>
+      <title>Duo Kitchen: Playful Packaging Design by Aupe Design</title>
+      <link>https://abduzeedo.com/duo-kitchen-playful-packaging-design-aupe-design/</link>
+      <description>Aupe Design gives Duo Kitchen's packaging design a wraparound rounded wordmark, bright colorways, and hand-drawn characters.
+Convenience food rarely invites a second look once it leaves the freezer aisle.</description>
+      <content:encoded><![CDATA[<p><img src="https://cms.abduzeedo.com/sites/default/files/originals/hero_duo-kitchen-packaging-world.jpg" alt="Duo Kitchen" /></p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let (_title, _site, items) =
+            parse_feed_xml("nl:abduzeedo", "https://abduzeedo.com/rss.xml", "Abduzeedo", xml)
+                .expect("should parse rss");
+        assert_eq!(items.len(), 1);
+        let html = items[0].content_html.as_deref().unwrap_or("");
+        assert!(html.contains("hero_duo-kitchen-packaging-world.jpg"), "keeps hero image");
+        assert!(html.contains("Aupe Design gives Duo Kitchen"), "merges description text");
+        assert!(html.contains("Convenience food rarely invites"), "preserves second paragraph");
+    }
+
+    #[test]
+    fn rss_keeps_rich_content_encoded_without_duplicating_description() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Test Blog</title>
+    <item>
+      <title>Full Post</title>
+      <link>https://example.com/post</link>
+      <description>Short excerpt only.</description>
+      <content:encoded><![CDATA[<p>This is a full-length article body with plenty of prose paragraphs that should remain untouched.</p>]]></content:encoded>
+    </item>
+  </channel>
+</rss>"#;
+        let (_t, _s, items) = parse_feed_xml("feed:1", "https://example.com/rss.xml", "Test", xml)
+            .expect("should parse rss");
+        let html = items[0].content_html.as_deref().unwrap_or("");
+        assert!(html.contains("full-length article body"));
+        assert!(!html.contains("Short excerpt only."));
+    }
 }

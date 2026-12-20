@@ -322,7 +322,8 @@ impl RssDb {
     }
 
     pub fn list_all_labels(&self) -> Vec<String> {
-        let mut set = std::collections::BTreeSet::new();
+        let mut counts: std::collections::HashMap<String, (String, usize)> =
+            std::collections::HashMap::new();
         if let Ok(mut stmt) = self
             .conn()
             .prepare("SELECT labels_json FROM article_meta WHERE labels_json != '[]'")
@@ -331,16 +332,22 @@ impl RssDb {
                 for raw in rows.flatten() {
                     if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
                         for label in list {
-                            let clean = label.trim();
+                            let clean = label.trim().trim_start_matches('#');
                             if !clean.is_empty() {
-                                set.insert(clean.to_string());
+                                let key = clean.to_lowercase();
+                                let entry = counts
+                                    .entry(key)
+                                    .or_insert_with(|| (clean.to_string(), 0));
+                                entry.1 += 1;
                             }
                         }
                     }
                 }
             }
         }
-        set.into_iter().collect()
+        let mut items: Vec<(String, usize)> = counts.into_values().collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        items.into_iter().map(|(label, _)| label).collect()
     }
 
     pub fn list_highlights_for_source(&self, source_id: &str) -> Result<Vec<HighlightItem>> {

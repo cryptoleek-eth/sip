@@ -29,14 +29,18 @@ import {
   escapeDismissTick,
   feedFolders,
   groupIndex,
+  importLocalMediaViaPicker,
   loadCurrentStream,
   markShowAllWatched,
   markSourceAllRead,
+  mediaCollections,
+  mediaShowGroups,
   moveSubscriptionToFolder,
   notify,
   obsidianSources,
   openDiscoverPage,
   qiaomuSources,
+  refreshMediaCollectionsCount,
   refreshSingleSource,
   renameFeedFolder,
   reorderFeedFolders,
@@ -71,6 +75,7 @@ import {
   type SidebarMember,
 } from "../utils/sidebarOrder";
 import { resolveSocialMediaUrl } from "../utils/socialMeta";
+import { t } from "../utils/i18n";
 import { SIP_ACCENT } from "../utils/tokens";
 import { KubaiIcon } from "./KubaiIcon";
 import {
@@ -84,6 +89,7 @@ import {
   ChevronDown,
   ChevronRight,
   Ellipsis,
+  FileAudio,
   Folder,
   FolderOpen,
   FolderSync,
@@ -91,6 +97,7 @@ import {
   Headphones,
   Ico,
   Layers,
+  Link2,
   Mail,
   MessageCircle,
   Plus,
@@ -308,13 +315,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     }
     for (const sh of subscribedShows()) {
       const subKey = makeSubKey("show", sh.id);
-      let curGroup = "";
-      for (const f of feedFolders()) {
-        if (groupIndex().get(f)?.shows.some((s) => s.id === sh.id)) {
-          curGroup = f;
-          break;
-        }
-      }
+      const curGroup = (mediaShowGroups()[sh.id] || "").trim();
       map.set(subKey, {
         currentGroup: curGroup,
         member: {
@@ -348,13 +349,39 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
 
   const folderStatsMap = computed(() => {
     const stats = new Map<string, { unread: number; latestTs: number }>();
+    const idx = groupIndex();
     for (const folder of feedFolders()) {
-      const members = buildFolderMembers(folder);
+      const g = idx.get(folder);
       let unread = 0;
       let latestTs = 0;
-      for (const m of members) {
-        unread += m.unread;
-        if (m.updatedAt > latestTs) latestTs = m.updatedAt;
+      if (g) {
+        for (const s of g.qiaomu) {
+          unread += Math.max(0, s.unreadCount || 0);
+          const ts = s.latestPublishedTs ?? 0;
+          if (ts > latestTs) latestTs = ts;
+        }
+        for (const f of g.feeds) {
+          unread += Math.max(0, f.unreadCount || 0);
+          const ts = f.latestPublishedTs ?? f.updatedAt ?? 0;
+          if (ts > latestTs) latestTs = ts;
+        }
+        if (sipSettings().showSocial !== false) {
+          const muted = mutedSocialSet();
+          for (const s of g.socials) {
+            if (!muted.has(s.id)) unread += Math.max(0, s.unreadCount || 0);
+            const ts = s.latestPublishedTs ?? s.updatedAt ?? 0;
+            if (ts > latestTs) latestTs = ts;
+          }
+        }
+        for (const sh of g.shows) {
+          unread += Math.max(0, sh.unplayed || 0);
+          if ((sh.updatedAt || 0) > latestTs) latestTs = sh.updatedAt || 0;
+        }
+        for (const obs of g.obsidian) {
+          unread += Math.max(0, obs.unreadCount || 0);
+          const ts = obs.lastScanAt || obs.createdAt || 0;
+          if (ts > latestTs) latestTs = ts;
+        }
       }
       stats.set(folder, { unread, latestTs });
     }
@@ -456,12 +483,16 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     );
   }
 
-  function qiaomuDividerUnread(div: string): number {
-    let total = 0;
+  const qiaomuDividerUnreadMap = computed<Record<string, number>>(() => {
+    const map: Record<string, number> = {};
     for (const s of subscribedQiaomuSources()) {
-      if (s.divider === div) total += Math.max(0, s.unreadCount || 0);
+      map[s.divider] = (map[s.divider] ?? 0) + Math.max(0, s.unreadCount || 0);
     }
-    return total;
+    return map;
+  });
+
+  function qiaomuDividerUnread(div: string): number {
+    return qiaomuDividerUnreadMap()[div] ?? 0;
   }
 
   const qiaomuTotalUnread = computed(() => {
@@ -912,12 +943,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
       openLinkUrl = (f.siteUrl || f.url || "").trim();
     } else if (member.kind === "show" && member.rawShow) {
       const sh = member.rawShow;
-      for (const f of folders) {
-        if (groupIndex().get(f)?.shows.some((s) => s.id === sh.id)) {
-          curGroup = f;
-          break;
-        }
-      }
+      curGroup = (mediaShowGroups()[sh.id] || "").trim();
       target = { kind: "show", id: sh.id, title: sh.title, groupName: curGroup };
       openLinkUrl = (sh.link || sh.feedUrl || "").trim();
     } else if (member.kind === "obsidian" && member.rawObsidian) {
@@ -962,14 +988,18 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
       target.kind === "show"
         ? {
             label:
-              member.rawShow?.kind === "youtube" || member.rawShow?.kind === "bilibili"
+              member.rawShow?.kind === "youtube" ||
+              member.rawShow?.kind === "bilibili" ||
+              member.rawShow?.kind === "ted"
                 ? "全部标为已看"
                 : "全部标为已听",
             onSelect: () =>
               void markShowAllWatched(
                 target.id,
                 target.title,
-                member.rawShow?.kind === "youtube" || member.rawShow?.kind === "bilibili"
+                member.rawShow?.kind === "youtube" ||
+                  member.rawShow?.kind === "bilibili" ||
+                  member.rawShow?.kind === "ted"
               ),
           }
         : {
@@ -1125,7 +1155,13 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     if (m.kind === "qiaomu" && m.rawQiaomu) return dividerIcon(m.rawQiaomu.divider);
     if (m.kind === "rss") return Rss;
     if (m.kind === "social") return MessageCircle;
-    if (m.kind === "show") return m.rawShow?.kind === "youtube" ? Tv : Headphones;
+    if (m.kind === "show") {
+      return m.rawShow?.kind === "youtube" ||
+        m.rawShow?.kind === "bilibili" ||
+        m.rawShow?.kind === "ted"
+        ? Tv
+        : Headphones;
+    }
     return FolderSync;
   }
 
@@ -1173,7 +1209,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
       }
       return null;
     };
-    const rowRef =
+    const rowRef: (el: ViewRef | null) => void =
       p.draggable !== false
         ? useDropTarget(
             () => `sub:${p.bucket}:${m().subKey}`,
@@ -1185,7 +1221,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
               subKind: m().kind,
             })
           )
-        : undefined;
+        : () => {};
     const dragHandlers =
       p.draggable !== false
         ? makeDragHandlers(() => ({
@@ -1396,7 +1432,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
       {/* Minimal 2-Action Section Header: + (Add) & ··· (More: Sort / Manage / Folders / Local) */}
       <View class="flex-row items-center justify-between px-2 pb-1">
         <View class="flex-row items-center gap-1.5 min-w-0">
-          <Text class="text-[10.5px] font-semibold tracking-wider text-muted-foreground">订阅</Text>
+          <Text class="text-[10.5px] font-semibold tracking-wider text-muted-foreground">{t("nav.subscriptions")}</Text>
           <If when={sortMode() !== "manual"}>
             <View
               onPress={(e) => openMoreMenu(e.pagePosition)}
@@ -1413,13 +1449,14 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
         <View class="flex-row items-center gap-0.5">
           <View
             testID="sidebar-add-btn"
-            accessibilityLabel="添加订阅"
-            tooltip={<SipTooltip label="添加订阅" />}
+            accessibilityLabel={t("nav.addSubscription")}
+            tooltip={<SipTooltip label={() => t("nav.addSubscription")} />}
             onPress={() => openDiscoverPage()}
             onContextMenu={(e) => {
               void Menu.popup(
                 [
                   { label: "发现与订阅 RSS / 动态 / 播客…", onSelect: () => openDiscoverPage() },
+                  { label: "导入本地音视频文件…", onSelect: () => void importLocalMediaViaPicker("managed") },
                   { label: "添加本地 / Obsidian 文件夹…", onSelect: () => showFolderDialog() },
                   { label: "新建或管理分组…", onSelect: () => openSubscriptionManager({ tab: "groups" }) },
                 ],
@@ -1434,8 +1471,8 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
           </View>
           <View
             testID="sidebar-more-btn"
-            accessibilityLabel="排序与订阅管理"
-            tooltip={<SipTooltip label="排序、分组与管理" />}
+            accessibilityLabel={t("nav.sortAndManage")}
+            tooltip={<SipTooltip label={() => t("nav.sortAndManage")} />}
             onPress={(e) => openMoreMenu(e.pagePosition)}
             role="button"
             style={{ cursor: "pointer" }}
@@ -1453,7 +1490,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
       {/* Primary Entry: 全部订阅 (Cross-modal unified feed; modality filters live in StreamList) */}
       <View
         testID="sidebar-all-subs"
-        onPress={() => void selectChannel({ mode: "all", label: "全部订阅" })}
+        onPress={() => void selectChannel({ mode: "all", label: t("nav.allSubscriptions") })}
         onMouseEnter={() => allSubsHovered.set(true)}
         onMouseLeave={() => allSubsHovered.set(false)}
         onContextMenu={(e) =>
@@ -1491,7 +1528,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
                 : "line-clamp-1 text-[12.5px] leading-[18px] font-medium text-foreground/85 flex-1 min-w-0"
             }
           >
-            全部订阅
+            {t("nav.allSubscriptions")}
           </Text>
         </View>
         <If when={totalUnreadCount() > 0}>
@@ -1506,6 +1543,140 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
           </View>
         </If>
       </View>
+
+      {/* Standalone Media Virtual Collections: 链接导入 + 本地文件 */}
+      {(() => {
+        const isLinkActive = () => {
+          const ch = activeChannel();
+          return ch.mode === "media" && ch.collection === "link";
+        };
+        const isLocalActive = () => {
+          const ch = activeChannel();
+          return ch.mode === "media" && ch.collection === "local";
+        };
+        return (
+          <View class="gap-[1px] pt-0.5">
+            <View
+              testID="sidebar-media-link-imports"
+              onPress={() => void selectChannel({ mode: "media", collection: "link", label: "链接导入" })}
+              onContextMenu={(e) =>
+                void Menu.popup(
+                  [
+                    {
+                      label: "粘贴视频 / 播客链接导入…",
+                      onSelect: () => openDiscoverPage("media"),
+                    },
+                    {
+                      label: "刷新列表",
+                      onSelect: () => {
+                        void refreshMediaCollectionsCount();
+                        if (isLinkActive()) {
+                          void loadCurrentStream(false);
+                        }
+                      },
+                    },
+                  ],
+                  e.pagePosition
+                )
+              }
+              role="button"
+              style={{ minHeight: 28, paddingLeft: 10, cursor: "pointer" }}
+              class={
+                isLinkActive()
+                  ? "flex-row items-center justify-between gap-1.5 rounded-lg bg-muted border border-transparent pr-2 py-[3px]"
+                  : "flex-row items-center justify-between gap-1.5 rounded-lg border border-transparent pr-2 py-[3px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] active:bg-black/[0.08] dark:active:bg-white/[0.12]"
+              }
+            >
+              <View class="flex-row items-center gap-2 flex-1 min-w-0">
+                <View style={{ flexShrink: 0, width: 15, height: 15 }} class="items-center justify-center">
+                  <Ico
+                    icon={Link2}
+                    size={13.5}
+                    class={isLinkActive() ? SIP_ACCENT.text : "text-muted-foreground"}
+                  />
+                </View>
+                <Text
+                  class={
+                    isLinkActive()
+                      ? "line-clamp-1 text-[12.5px] leading-[18px] font-semibold text-foreground flex-1 min-w-0"
+                      : "line-clamp-1 text-[12.5px] leading-[18px] font-medium text-foreground/85 flex-1 min-w-0"
+                  }
+                >
+                  链接导入
+                </Text>
+              </View>
+              <If when={mediaCollections().linkCount > 0}>
+                <View
+                  tooltip={<SipTooltip label={`已导入 ${mediaCollections().linkCount} 条单集链接`} />}
+                  class="rounded-full bg-black/[0.055] dark:bg-white/[0.09] px-1.5 py-[0.5px]"
+                  style={{ flexShrink: 0 }}
+                >
+                  <Text class="text-[10px] font-semibold text-foreground/75">
+                    {String(mediaCollections().linkCount)}
+                  </Text>
+                </View>
+              </If>
+            </View>
+
+            <View
+              testID="sidebar-media-local-files"
+              onPress={() => void selectChannel({ mode: "media", collection: "local", label: "本地文件" })}
+              onContextMenu={(e) =>
+                void Menu.popup(
+                  [
+                    {
+                      label: "导入本地音视频（托管副本）…",
+                      onSelect: () => void importLocalMediaViaPicker("managed"),
+                    },
+                    {
+                      label: "仅引用本地文件（不占空间）…",
+                      onSelect: () => void importLocalMediaViaPicker("reference"),
+                    },
+                  ],
+                  e.pagePosition
+                )
+              }
+              role="button"
+              style={{ minHeight: 28, paddingLeft: 10, cursor: "pointer" }}
+              class={
+                isLocalActive()
+                  ? "flex-row items-center justify-between gap-1.5 rounded-lg bg-muted border border-transparent pr-2 py-[3px]"
+                  : "flex-row items-center justify-between gap-1.5 rounded-lg border border-transparent pr-2 py-[3px] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] active:bg-black/[0.08] dark:active:bg-white/[0.12]"
+              }
+            >
+              <View class="flex-row items-center gap-2 flex-1 min-w-0">
+                <View style={{ flexShrink: 0, width: 15, height: 15 }} class="items-center justify-center">
+                  <Ico
+                    icon={FileAudio}
+                    size={13.5}
+                    class={isLocalActive() ? SIP_ACCENT.text : "text-muted-foreground"}
+                  />
+                </View>
+                <Text
+                  class={
+                    isLocalActive()
+                      ? "line-clamp-1 text-[12.5px] leading-[18px] font-semibold text-foreground flex-1 min-w-0"
+                      : "line-clamp-1 text-[12.5px] leading-[18px] font-medium text-foreground/85 flex-1 min-w-0"
+                  }
+                >
+                  本地文件
+                </Text>
+              </View>
+              <If when={mediaCollections().localCount > 0}>
+                <View
+                  tooltip={<SipTooltip label={`已导入 ${mediaCollections().localCount} 个本地音视频`} />}
+                  class="rounded-full bg-black/[0.055] dark:bg-white/[0.09] px-1.5 py-[0.5px]"
+                  style={{ flexShrink: 0 }}
+                >
+                  <Text class="text-[10px] font-semibold text-foreground/75">
+                    {String(mediaCollections().localCount)}
+                  </Text>
+                </View>
+              </If>
+            </View>
+          </View>
+        );
+      })()}
 
       {/* Pinned Level-1 Items (Any source, Qiaomu curated column, or HN) */}
       <If when={resolvedPinnedItems().length > 0}>

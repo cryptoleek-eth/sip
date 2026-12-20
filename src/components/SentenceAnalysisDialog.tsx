@@ -75,6 +75,8 @@ async function runAnalysis(p: Passage, force = false) {
 
 export function openSentenceAnalysis(p: Passage) {
   activePassage.set(p);
+  result.set(null);
+  errorMsg.set("");
   trunkOnly.set(false);
   showSlashes.set(true);
   void runAnalysis(p, false);
@@ -231,7 +233,7 @@ export function SentenceAnalysisDialog() {
         title="长难句语法剖析"
         subtitle={() => result()?.engineLabel || "拆解主干、从句与阅读难点"}
         headerExtra={
-          <If when={() => !!result()}>
+          <If when={Boolean(result())}>
             <View class="flex-row items-center gap-1.5">
               <View
                 role="button"
@@ -296,7 +298,7 @@ export function SentenceAnalysisDialog() {
                 if (p) void runAnalysis(p, true);
               }}
             />
-            <If when={() => !!result()}>
+            <If when={Boolean(result())}>
               <SipButton
                 label="复制"
                 icon={Copy}
@@ -310,7 +312,7 @@ export function SentenceAnalysisDialog() {
         }
         footerRight={
           <View class="flex-row items-center gap-2">
-            <If when={() => !!result()}>
+            <If when={Boolean(result())}>
               <SipButton
                 label="收进笔记"
                 icon={Bookmark}
@@ -328,7 +330,7 @@ export function SentenceAnalysisDialog() {
         <Scroll style={{ maxHeight: 520 }}>
           <View class="gap-3.5 px-5 py-4">
             {/* Loading State */}
-            <If when={() => loading()}>
+            <If when={loading()}>
               <View class="rounded-xl border border-border bg-[#FAF8F5] dark:bg-[#23211E] px-4 py-8 items-center gap-2.5">
                 <SipSpinner size={20} />
                 <Text class="text-[13px] font-medium text-[#57534E] dark:text-[#C5BFB8]">
@@ -341,7 +343,7 @@ export function SentenceAnalysisDialog() {
             </If>
 
             {/* Error State */}
-            <If when={() => !loading() && !!errorMsg()}>
+            <If when={!loading() && Boolean(errorMsg())}>
               <View class="rounded-xl border border-[#FCA5A5]/60 dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#2B1718] px-4 py-3.5 gap-2">
                 <Text class="text-[13px] font-medium text-[#B91C1C] dark:text-[#FCA5A5]">
                   长难句剖析未能完成
@@ -353,31 +355,30 @@ export function SentenceAnalysisDialog() {
             </If>
 
             {/* Analysis Result */}
-            <If when={() => !loading() && !!result()}>
-              {() => {
-                const data = result()!;
-                return (
-                  <View class="gap-3.5">
-                    {/* 1. Interactive Annotated Sentence Stage */}
-                    <View class="rounded-xl border border-border bg-[#FAF8F5] dark:bg-[#22201D] px-4 py-3.5 gap-2">
-                      <View class="flex-row items-center justify-between">
-                        <Text class="text-[11.5px] font-semibold text-[#78716C] dark:text-[#A8A29E]">
-                          {trunkOnly() ? "核心主干视图（已淡化修饰成分）" : "原句标注（琥珀色高亮为主干）"}
+            <If when={!loading() ? result() : null}>
+              {(data) => (
+                <View class="gap-3.5">
+                  {/* 1. Interactive Annotated Sentence Stage */}
+                  <View class="rounded-xl border border-border bg-[#FAF8F5] dark:bg-[#22201D] px-4 py-3.5 gap-2">
+                    <View class="flex-row items-center justify-between">
+                      <Text class="text-[11.5px] font-semibold text-[#78716C] dark:text-[#A8A29E]">
+                        {trunkOnly() ? "核心主干视图（已淡化修饰成分）" : "原句标注（琥珀色高亮为主干）"}
+                      </Text>
+                      <If when={Boolean(data().cached)}>
+                        <Text class="text-[11px] text-[#A8A29E]">已缓存</Text>
+                      </If>
+                    </View>
+                    <If
+                      when={annotatedDoc()}
+                      else={
+                        <Text class="text-[16px] leading-[27px] text-[#292524] dark:text-[#F3EFEA]">
+                          {data().sentence}
                         </Text>
-                        <If when={Boolean(data.cached)}>
-                          <Text class="text-[11px] text-[#A8A29E]">已缓存</Text>
-                        </If>
-                      </View>
-                      <If
-                        when={() => !!annotatedDoc()}
-                        else={
-                          <Text class="text-[16px] leading-[27px] text-[#292524] dark:text-[#F3EFEA]">
-                            {data.sentence}
-                          </Text>
-                        }
-                      >
+                      }
+                    >
+                      {(doc) => (
                         <TextView
-                          document={annotatedDoc()!}
+                          document={doc()}
                           selectable
                           styles={{
                             paragraph: {
@@ -386,118 +387,118 @@ export function SentenceAnalysisDialog() {
                             },
                           }}
                         />
-                      </If>
-                      <If when={Boolean(data.translation)}>
-                        <View class="pt-2 border-t border-border/70">
-                          <Text class="text-[13.5px] leading-[22px] text-[#57534E] dark:text-[#C5BFB8]">
-                            {data.translation}
-                          </Text>
-                        </View>
-                      </If>
-                    </View>
-
-                    {/* 2. Core Trunk + One-line Summary */}
-                    <If when={Boolean(data.trunk || data.summary)}>
-                      <View class="rounded-xl border border-[#F5E3A8] dark:border-[#463A1D] bg-[#FFFBEB] dark:bg-[#262014] px-4 py-3 gap-1.5">
-                        <View class="flex-row items-center gap-1.5">
-                          <Ico icon={GitBranch} size={14} class="text-[#B45309] dark:text-[#FDBA74]" />
-                          <Text class="text-[12px] font-semibold text-[#B45309] dark:text-[#FDBA74]">
-                            核心主干
-                          </Text>
-                        </View>
-                        <If when={Boolean(data.trunk)}>
-                          <Text class="text-[14px] font-medium leading-[22px] text-[#292524] dark:text-[#F3EFEA]">
-                            {data.trunk}
-                          </Text>
-                        </If>
-                        <If when={Boolean(data.trunkZh)}>
-                          <Text class="text-[13px] leading-[20px] text-[#78716C] dark:text-[#D6D0C8]">
-                            {data.trunkZh}
-                          </Text>
-                        </If>
-                        <If when={Boolean(data.summary)}>
-                          <Text class="text-[12px] leading-[19px] text-[#92400E] dark:text-[#FCD34D] pt-1">
-                            结构抓手：{data.summary}
-                          </Text>
-                        </If>
-                      </View>
+                      )}
                     </If>
-
-                    {/* 3. Reading Obstacles & Canonical Restore */}
-                    <If when={Boolean(data.obstacles && data.obstacles.length > 0)}>
-                      <View class="rounded-xl border border-border bg-card px-4 py-3 gap-2">
-                        <Text class="text-[12px] font-semibold text-[#57534E] dark:text-[#C5BFB8]">
-                          阅读难点与语序还原
+                    <If when={Boolean(data().translation)}>
+                      <View class="pt-2 border-t border-border/70">
+                        <Text class="text-[13.5px] leading-[22px] text-[#57534E] dark:text-[#C5BFB8]">
+                          {data().translation}
                         </Text>
-                        <Each of={data.obstacles}>
-                          {(obs) => (
-                            <View class="rounded-lg bg-[#F7F5F2] dark:bg-[#272522] px-3 py-2.5 gap-1">
-                              <View class="flex-row items-center gap-2 flex-wrap">
-                                <View class="rounded-md px-1.5 py-0.5 bg-[#FFE4E6] dark:bg-[#3B1D24]">
-                                  <Text class="text-[11px] font-semibold text-[#BE123C] dark:text-[#FDA4AF]">
-                                    {obs().kind}
-                                  </Text>
-                                </View>
-                                <Text class="text-[13px] font-medium text-[#292524] dark:text-[#F3EFEA]">
-                                  {obs().span}
-                                </Text>
-                              </View>
-                              <Text class="text-[12.5px] leading-[19px] text-[#57534E] dark:text-[#C5BFB8]">
-                                {obs().explanation}
-                              </Text>
-                              <If when={Boolean(obs().restore)}>
-                                <Text class="text-[12px] leading-[18px] text-[#047857] dark:text-[#6EE7B7]">
-                                  还原：{obs().restore}
-                                </Text>
-                              </If>
-                            </View>
-                          )}
-                        </Each>
-                      </View>
-                    </If>
-
-                    {/* 4. Syntactic Chunk Breakdown */}
-                    <If when={Boolean(data.chunks && data.chunks.length > 0)}>
-                      <View class="rounded-xl border border-border bg-card px-4 py-3 gap-2">
-                        <Text class="text-[12px] font-semibold text-[#57534E] dark:text-[#C5BFB8]">
-                          意群结构拆解
-                        </Text>
-                        <Each of={data.chunks}>
-                          {(chunk) => {
-                            const style = () => roleBadgeStyle(chunk().role || "", isDark());
-                            return (
-                              <View class="flex-row items-start gap-2.5 py-1.5 border-b border-border/50 last:border-b-0">
-                                <View
-                                  class="rounded-md px-1.5 py-0.5 mt-0.5"
-                                  style={{ backgroundColor: style().bg }}
-                                >
-                                  <Text
-                                    class="text-[11px] font-semibold"
-                                    style={{ color: style().fg }}
-                                  >
-                                    {chunk().clause || chunk().role || "成分"}
-                                  </Text>
-                                </View>
-                                <View class="flex-1 gap-0.5">
-                                  <Text class="text-[13.5px] leading-[20px] font-medium text-[#292524] dark:text-[#F3EFEA]">
-                                    {chunk().text}
-                                  </Text>
-                                  <If when={Boolean(chunk().note)}>
-                                    <Text class="text-[12px] leading-[18px] text-[#78716C] dark:text-[#A8A29E]">
-                                      {chunk().role && chunk().clause ? `${chunk().role} · ` : ""}
-                                      {chunk().note}
-                                    </Text>
-                                  </If>
-                                </View>
-                              </View>
-                            );
-                          }}
-                        </Each>
                       </View>
                     </If>
                   </View>
-                );
-              }}
+
+                  {/* 2. Core Trunk + One-line Summary */}
+                  <If when={Boolean(data().trunk || data().summary)}>
+                    <View class="rounded-xl border border-[#F5E3A8] dark:border-[#463A1D] bg-[#FFFBEB] dark:bg-[#262014] px-4 py-3 gap-1.5">
+                      <View class="flex-row items-center gap-1.5">
+                        <Ico icon={GitBranch} size={14} class="text-[#B45309] dark:text-[#FDBA74]" />
+                        <Text class="text-[12px] font-semibold text-[#B45309] dark:text-[#FDBA74]">
+                          核心主干
+                        </Text>
+                      </View>
+                      <If when={Boolean(data().trunk)}>
+                        <Text class="text-[14px] font-medium leading-[22px] text-[#292524] dark:text-[#F3EFEA]">
+                          {data().trunk}
+                        </Text>
+                      </If>
+                      <If when={Boolean(data().trunkZh)}>
+                        <Text class="text-[13px] leading-[20px] text-[#78716C] dark:text-[#D6D0C8]">
+                          {data().trunkZh}
+                        </Text>
+                      </If>
+                      <If when={Boolean(data().summary)}>
+                        <Text class="text-[12px] leading-[19px] text-[#92400E] dark:text-[#FCD34D] pt-1">
+                          结构抓手：{data().summary}
+                        </Text>
+                      </If>
+                    </View>
+                  </If>
+
+                  {/* 3. Reading Obstacles & Canonical Restore */}
+                  <If when={Boolean(data().obstacles && data().obstacles.length > 0)}>
+                    <View class="rounded-xl border border-border bg-card px-4 py-3 gap-2">
+                      <Text class="text-[12px] font-semibold text-[#57534E] dark:text-[#C5BFB8]">
+                        阅读难点与语序还原
+                      </Text>
+                      <Each of={data().obstacles}>
+                        {(obs) => (
+                          <View class="rounded-lg bg-[#F7F5F2] dark:bg-[#272522] px-3 py-2.5 gap-1">
+                            <View class="flex-row items-center gap-2 flex-wrap">
+                              <View class="rounded-md px-1.5 py-0.5 bg-[#FFE4E6] dark:bg-[#3B1D24]">
+                                <Text class="text-[11px] font-semibold text-[#BE123C] dark:text-[#FDA4AF]">
+                                  {obs().kind}
+                                </Text>
+                              </View>
+                              <Text class="text-[13px] font-medium text-[#292524] dark:text-[#F3EFEA]">
+                                {obs().span}
+                              </Text>
+                            </View>
+                            <Text class="text-[12.5px] leading-[19px] text-[#57534E] dark:text-[#C5BFB8]">
+                              {obs().explanation}
+                            </Text>
+                            <If when={Boolean(obs().restore)}>
+                              <Text class="text-[12px] leading-[18px] text-[#047857] dark:text-[#6EE7B7]">
+                                还原：{obs().restore}
+                              </Text>
+                            </If>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+
+                  {/* 4. Syntactic Chunk Breakdown */}
+                  <If when={Boolean(data().chunks && data().chunks.length > 0)}>
+                    <View class="rounded-xl border border-border bg-card px-4 py-3 gap-2">
+                      <Text class="text-[12px] font-semibold text-[#57534E] dark:text-[#C5BFB8]">
+                        意群结构拆解
+                      </Text>
+                      <Each of={data().chunks}>
+                        {(chunk) => {
+                          const style = () => roleBadgeStyle(chunk().role || "", isDark());
+                          return (
+                            <View class="flex-row items-start gap-2.5 py-1.5 border-b border-border/50 last:border-b-0">
+                              <View
+                                class="rounded-md px-1.5 py-0.5 mt-0.5"
+                                style={{ backgroundColor: style().bg }}
+                              >
+                                <Text
+                                  class="text-[11px] font-semibold"
+                                  style={{ color: style().fg }}
+                                >
+                                  {chunk().clause || chunk().role || "成分"}
+                                </Text>
+                              </View>
+                              <View class="flex-1 gap-0.5">
+                                <Text class="text-[13.5px] leading-[20px] font-medium text-[#292524] dark:text-[#F3EFEA]">
+                                  {chunk().text}
+                                </Text>
+                                <If when={Boolean(chunk().note)}>
+                                  <Text class="text-[12px] leading-[18px] text-[#78716C] dark:text-[#A8A29E]">
+                                    {chunk().role && chunk().clause ? `${chunk().role} · ` : ""}
+                                    {chunk().note}
+                                  </Text>
+                                </If>
+                              </View>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
+              )}
             </If>
           </View>
         </Scroll>

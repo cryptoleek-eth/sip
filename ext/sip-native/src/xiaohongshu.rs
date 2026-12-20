@@ -1,5 +1,5 @@
 /**
- * [INPUT]: depends on state::SipState, rss_api::sha256_short, rss_db::RssArticle, social::{expand_rsshub_url, fetch_social_rss_xml, format_jike_followers, get_secret, normalize_social_media_url, plain_social_text_to_html, proxy_if_needed, SocialFetchOutcome, SocialPostMeta, SocialSearchPerson, SocialVideoMeta, KEY_XHS_COOKIE}, wk_cookies::fetch_page_via_wkwebview, chrono, once_cell, regex, reqwest, serde_json, tokio, urlencoding
+ * [INPUT]: depends on state::SipState, rss_api::sha256_short, rss_db::RssArticle, social::{format_jike_followers, get_secret, normalize_social_media_url, plain_social_text_to_html, proxy_if_needed, SocialFetchOutcome, SocialPostMeta, SocialSearchPerson, SocialVideoMeta, KEY_XHS_COOKIE}, wk_cookies::fetch_page_via_wkwebview, chrono, once_cell, regex, reqwest, serde_json, tokio, urlencoding
  * [OUTPUT]: exports is_xiaohongshu_note_url, extract_and_remember_xhs_profile_xsec, build_profile_url_with_xsec, is_xhs_circuit_open, trip_xhs_circuit, reset_xhs_circuit, search_xiaohongshu_live, fetch_xiaohongshu_user, hydrate_xiaohongshu_article, test_xiaohongshu_connection, clip_xiaohongshu_note, and pure parsers
  * [POS]: Native Xiaohongshu WKWebView engine in ext/sip-native with serial rate-limiting gate, 15-min captcha circuit breaker, xsec_token cache, creator search, profile note stream stubbing, and on-demand note hydration
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
@@ -7,7 +7,7 @@
 use crate::rss_api::sha256_short;
 use crate::rss_db::RssArticle;
 use crate::social::{
-    expand_rsshub_url, fetch_social_rss_xml, format_jike_followers, get_secret,
+    format_jike_followers, get_secret,
     normalize_social_media_url, plain_social_text_to_html, proxy_if_needed, SocialFetchOutcome,
     SocialPostMeta, SocialSearchPerson, SocialVideoMeta, KEY_XHS_COOKIE,
 };
@@ -505,13 +505,9 @@ pub(crate) fn parse_xiaohongshu_profile_payload(val: &Value, user_id: &str, feed
 
 pub(crate) async fn fetch_xiaohongshu_user(state: &SipState, feed_id: &str, user_id: &str) -> Result<SocialFetchOutcome> {
     if get_secret(state, KEY_XHS_COOKIE).is_none() {
-        let url = expand_rsshub_url(state, &format!("xiaohongshu/user/{user_id}/notes"));
-        let (title, site, arts) = fetch_social_rss_xml(state, feed_id, &url, "xiaohongshu", &format_xhs_handle("", user_id), None).await?;
-        return Ok(SocialFetchOutcome {
-            title, avatar: None, site_url: site.or_else(|| Some(format!("https://www.xiaohongshu.com/user/profile/{user_id}"))),
-            articles: arts, fetch_mode: "rsshub",
-            notice: Some("当前未登录小红书，已通过 RSSHub 代理更新；登录后支持搜索博主与点开直读完整图文视频。".to_string()),
-        });
+        return Err(anyhow!(
+            "请先一键扫码登录小红书，登录后即可订阅博主主页并直读完整图文视频。"
+        ));
     }
     if let Some(reason) = is_xhs_circuit_open() { return Err(anyhow!("{reason}")); }
     let val = run_xhs_wk(&build_profile_url_with_xsec(user_id), XHS_WK_PROFILE_JS, 14_000).await

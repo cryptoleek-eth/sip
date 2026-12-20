@@ -217,12 +217,99 @@ fn http_err(status: u16, body: &str) -> anyhow::Error {
 
 // ---- Main entry point ----------------------------------------------------------------------------
 
-pub async fn synthesize(data: &Path, req: TtsRequest) -> Result<TtsResult> {
-    let text = req.text.trim();
+/// Automatically adapts an Edge neural voice to match the dominant language of `text`
+/// so zero-config users get native-sounding Chinese AND English neural speech without manual switching.
+pub fn resolve_edge_voice_for_text(requested_voice: &str, text: &str) -> String {
+    let base = {
+        let v = requested_voice.trim();
+        if v.is_empty() { "zh-CN-YunxiNeural" } else { v }
+    };
+    let mut cjk = 0usize;
+    let mut ascii_alpha = 0usize;
+    for ch in text.chars() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&ch) || ('\u{3400}'..='\u{4dbf}').contains(&ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() {
+            ascii_alpha += 1;
+        }
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("zh-") {
+        let is_en_dominant =
+            (ascii_alpha >= 8 && cjk == 0) || (ascii_alpha >= 16 && cjk * 100 < ascii_alpha * 8);
+        if is_en_dominant {
+            let is_male = ["yunxi", "yunjian", "yunyang", "yunxia", "yunze", "yunjie", "yunfeng", "yunhao"]
+                .iter()
+                .any(|tag| lower.contains(tag));
+            return if is_male {
+                "en-US-AndrewMultilingualNeural".to_string()
+            } else {
+                "en-US-AvaMultilingualNeural".to_string()
+            };
+        }
+    } else if lower.starts_with("en-") && !lower.contains("multilingual") {
+        let is_zh_dominant = cjk >= 4 && cjk * 3 >= ascii_alpha;
+        if is_zh_dominant {
+            let is_male = ["andrew", "brian", "christopher", "eric", "guy", "roger", "steffan", "ryan", "william", "davis", "jason", "tony"]
+                .iter()
+                .any(|tag| lower.contains(tag));
+            return if is_male {
+                "zh-CN-YunxiNeural".to_string()
+            } else {
+                "zh-CN-XiaoxiaoNeural".to_string()
+            };
+        }
+    }
+    base.to_string()
+}
+
+async fn edge_with_silent_fallback(
+    data: &Path,
+    voice: &str,
+    text: &str,
+    rate: f64,
+) -> Result<(Vec<u8>, &'static str, bool)> {
+    match edge_tts::synthesize(voice, text, rate).await {
+        Ok(bytes) if bytes.len() >= 64 => Ok((bytes, "mp3", false)),
+        Err(edge_err) => {
+            // Silent fallback 1: already-installed local sherpa-onnx model (never triggers a download)
+            let local_status = local_tts::status(data);
+            if let Some(model) = local_status.models.iter().find(|m| m.installed) {
+                let fallback_voice = if voice.to_ascii_lowercase().contains("yun") { "zm_001" } else { "zf_001" };
+                if let Ok(bytes) = local_tts::synthesize(data, &model.id, fallback_voice, text, rate).await {
+                    if bytes.len() >= 64 {
+                        return Ok((bytes, "wav", true));
+                    }
+                }
+            }
+            // Silent fallback 2: OS built-in voice (auto-picks Chinese/English voice)
+            if let Ok(bytes) = system_tts("", text, rate).await {
+                if bytes.len() >= 64 {
+                    return Ok((bytes, "wav", true));
+                }
+            }
+            Err(edge_err)
+        }
+        Ok(_) => {
+            if let Ok(bytes) = system_tts("", text, rate).await {
+                if bytes.len() >= 64 {
+                    return Ok((bytes, "wav", true));
+                }
+            }
+            Err(anyhow!("Edge 语音服务没有返回有效音频"))
+        }
+    }
+}
+
+pub async fn synthesize(data: &Path, mut req: TtsRequest) -> Result<TtsResult> {
+    let text = req.text.trim().to_string();
     if text.is_empty() { return Err(anyhow!("没有可朗读的文字")); }
+    if req.protocol == "edge" {
+        req.voice = resolve_edge_voice_for_text(&req.voice, &text);
+    }
     let rate = req.rate.unwrap_or(1.0).clamp(0.5, 2.0);
     let dir = cache_dir(data);
-    let key = cache_key(&req, text, rate);
+    let key = cache_key(&req, &text, rate);
     if let Some(cached) = find_cached(&dir, &key) {
         let ext = cached.extension().and_then(|e| e.to_str()).unwrap_or("mp3");
         let bytes = std::fs::read(&cached).unwrap_or_default();
@@ -230,17 +317,22 @@ pub async fn synthesize(data: &Path, req: TtsRequest) -> Result<TtsResult> {
         return Ok(TtsResult { path: cached.to_string_lossy().into_owned(), seconds });
     }
 
+    let mut used_fallback = false;
     let (bytes, ext) = match req.protocol.as_str() {
-        "edge" => (edge_tts::synthesize(&req.voice, text, rate).await?, "mp3"),
-        "system" => (system_tts(&req.voice, text, rate).await?, "wav"),
-        "local" => (local_tts::synthesize(data, req.model.as_deref().unwrap_or("melo"), &req.voice, text, rate).await?, "wav"),
-        "doubao" => (doubao_tts(&req, text, rate).await?, "wav"),
-        "mimo" => (mimo_tts(&req, text, rate).await?, "wav"),
-        "openai" => openai_tts(&req, text, rate).await?,
-        "qwen" => qwen_tts(&req, text).await?,
-        "minimax" => (minimax_tts(&req, text, rate).await?, "mp3"),
-        "elevenlabs" => (elevenlabs_tts(&req, text, rate).await?, "mp3"),
-        "deepseek" => (deepseek_tts(&req, text).await?, "wav"),
+        "edge" => {
+            let (b, e, fb) = edge_with_silent_fallback(data, &req.voice, &text, rate).await?;
+            used_fallback = fb;
+            (b, e)
+        }
+        "system" => (system_tts(&req.voice, &text, rate).await?, "wav"),
+        "local" => (local_tts::synthesize(data, req.model.as_deref().unwrap_or("melo"), &req.voice, &text, rate).await?, "wav"),
+        "doubao" => (doubao_tts(&req, &text, rate).await?, "wav"),
+        "mimo" => (mimo_tts(&req, &text, rate).await?, "wav"),
+        "openai" => openai_tts(&req, &text, rate).await?,
+        "qwen" => qwen_tts(&req, &text).await?,
+        "minimax" => (minimax_tts(&req, &text, rate).await?, "mp3"),
+        "elevenlabs" => (elevenlabs_tts(&req, &text, rate).await?, "mp3"),
+        "deepseek" => (deepseek_tts(&req, &text).await?, "wav"),
         other => return Err(anyhow!("不支持的朗读引擎：{other}")),
     };
     if bytes.len() < 64 { return Err(anyhow!("朗读服务没有返回有效音频")); }
@@ -248,8 +340,9 @@ pub async fn synthesize(data: &Path, req: TtsRequest) -> Result<TtsResult> {
     let seconds = audio_duration(&bytes, ext);
 
     tokio::fs::create_dir_all(&dir).await?;
-    let final_path = dir.join(format!("{key}.{ext}"));
-    let tmp_path = dir.join(format!("{key}.{}.part", uuid::Uuid::new_v4().simple()));
+    let cache_stem = if used_fallback { format!("fb-{key}") } else { key };
+    let final_path = dir.join(format!("{cache_stem}.{ext}"));
+    let tmp_path = dir.join(format!("{cache_stem}.{}.part", uuid::Uuid::new_v4().simple()));
     tokio::fs::write(&tmp_path, &bytes).await?;
     let _ = tokio::fs::rename(&tmp_path, &final_path).await;
     let dir_bg = dir.clone();
@@ -727,6 +820,30 @@ mod tests {
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
         assert_eq!(k1.len(), 24);
+    }
+
+    #[test]
+    fn edge_voice_adapts_to_text_language() {
+        assert_eq!(
+            resolve_edge_voice_for_text("zh-CN-YunxiNeural", "Slow down and savor every great idea."),
+            "en-US-AndrewMultilingualNeural"
+        );
+        assert_eq!(
+            resolve_edge_voice_for_text("zh-CN-XiaoxiaoNeural", "Slow down and savor every great idea."),
+            "en-US-AvaMultilingualNeural"
+        );
+        assert_eq!(
+            resolve_edge_voice_for_text("zh-CN-YunxiNeural", "慢下来，细品每一篇好文章。"),
+            "zh-CN-YunxiNeural"
+        );
+        assert_eq!(
+            resolve_edge_voice_for_text("en-US-AriaNeural", "这是一段中文测试内容。"),
+            "zh-CN-XiaoxiaoNeural"
+        );
+        assert_eq!(
+            resolve_edge_voice_for_text("en-US-AndrewMultilingualNeural", "这是一段中文测试内容。"),
+            "en-US-AndrewMultilingualNeural"
+        );
     }
 
     #[cfg(target_os = "macos")]

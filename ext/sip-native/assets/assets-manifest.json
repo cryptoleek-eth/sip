@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "assets": [
+    {
+      "path": "dict/en.sqlite.gz",
+      "sha256": "dec2faf9cc71e8f01ee6eca2ac56bf271516265ab02eaf9e02bb56fb9bc755ae",
+      "bytes": 2011479
+    },
+    {
+      "path": "hackerbooks.bin",
+      "sha256": "59dfb606bcd113b17dd5092a529266c577d4a2ad0fb8e5f07fc9b4fca2c5d6b6",
+      "bytes": 1430561
+    },
+    {
+      "path": "independent-blogs.json.gz",
+      "sha256": "ddaee3f96a4ea49827c54a2390b8327a48f5a6ad6f390ebacba7eebb13e28367",
+      "bytes": 79469
+    },
+    {
+      "path": "bestblogs-wechat.json",
+      "sha256": "e3f09833e1e8ff0339bc491868d61483e56f45778f24421ba7afa4e59384ff88",
+      "bytes": 98214
+    },
+    {
+      "path": "qiaomu-source-descriptions.json",
+      "sha256": "d03edcc0e292b8f721cccc0f8a9cb2df81a9d0f15d8e0a505e655e8525456e2a",
+      "bytes": 31062
+    },
+    {
+      "path": "infographic.min.js.gz",
+      "sha256": "5bf713ebd81a521e7bd57514f1ede56a1a1b02a85d4b91aa240b50a1efbbc0da",
+      "bytes": 288163
+    },
+    {
+      "path": "sip-defuddle.js.gz",
+      "sha256": "cf77b2ad46314daf5fe737747bdacaf6d79b38ecf7cead687aff7956ab1ddc2b",
+      "bytes": 224936
+    },
+    {
+      "path": "sip-joka.js.gz",
+      "sha256": "8acc8246dc1de52d40286335dc082b4d813c8933c4868eadc0a3985bc3253045",
+      "bytes": 42144
+    },
+    {
+      "path": "book-engine/index.html",
+      "sha256": "dcaa5aa094e63979c71e57c1f5c84c7f527013f56720edbae647dcefd14c2c62",
+      "bytes": 751
+    },
+    {
+      "path": "book-engine/book-engine.css",
+      "sha256": "584c51c023d00d05a44ae3be57f0bfd9fb0efa9dac94b1eb67eadc2bb3587a47",
+      "bytes": 10442
+    },
+    {
+      "path": "book-engine/book-engine.js.gz",
+      "sha256": "25c0c563c3c5be4d4225ec8f6f8bfa529951875eaa6b0e427b96cbdd07db9e15",
+      "bytes": 1348871
+    },
+    {
+      "path": "book-engine/kindle-converter.cjs.gz",
+      "sha256": "da5beb50170b14abf182f89250f436902493f9856ce2cb18fea96bc07bdcf81a",
+      "bytes": 111769
+    }
+  ]
+}

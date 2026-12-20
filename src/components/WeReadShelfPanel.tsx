@@ -106,18 +106,18 @@ export function WeReadShelfPanel(props: { query: () => string; settings: () => v
                 <View
                   onPress={() => subFilter.set(tab().id)}
                   role="button"
-                  style={{ cursor: "pointer" }}
+                  style={{ cursor: "pointer", height: 24 }}
                   class={
                     effectiveSubFilter() === tab().id
-                      ? "rounded-md bg-white dark:bg-[#2A2825] px-2.5 py-1"
-                      : "rounded-md px-2.5 py-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                      ? "justify-center rounded-md bg-background px-2.5 shadow-xs"
+                      : "justify-center rounded-md px-2.5 hover:bg-background/50 active:opacity-75"
                   }
                 >
                   <Text
                     class={
                       effectiveSubFilter() === tab().id
                         ? "text-[11.5px] font-medium text-foreground"
-                        : "text-[11.5px] text-muted-foreground"
+                        : "text-[11.5px] font-medium text-muted-foreground"
                     }
                   >
                     {tab().label}

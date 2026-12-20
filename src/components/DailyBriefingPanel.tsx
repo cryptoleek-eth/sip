@@ -4,15 +4,50 @@
  * [POS]: Primary default view inside ForYouView ("今日细品"), balancing print-magazine craft with crisp desktop surface hierarchy
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { cleanup, computed, Image, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, Image, Scroll, signal, Text, View } from "nsh";
 import { sipApi } from "../api/client";
-import { highlights, notify, openHighlightFromCommand, sipSettings } from "../store/appStore";
+import { notify, sipSettings } from "../store/appStore";
+import {
+  briefingAudioExportDone,
+  briefingAudioExporting,
+  briefingAudioExportStage,
+  currentBriefingSegment,
+  exportBriefingAudio,
+  isBriefingAudioPlaying,
+  toggleBriefingAudio,
+} from "../store/briefingAudio";
+import {
+  briefingVideoByDate,
+  briefingVideoJobsByDate,
+  formatShortDuration,
+  getPrimaryVariantForDate,
+  loadBriefingVideoContext,
+  openBriefingVideoSetup,
+  openBriefingVideoStudio,
+  videoStageShortLabel,
+} from "../store/briefingVideo";
 import type { BriefingDeepItem, BriefingQuickItem, DailyBriefingPayload } from "../types";
 import { resolveFontFamily } from "../utils/fonts";
+import { t } from "../utils/i18n";
 import { SIP_ACCENT } from "../utils/tokens";
-import { sipTts } from "../utils/ttsController";
 import { BriefingQuickSection, type GroupedBriefs } from "./BriefingQuickSection";
-import { BookOpen, ChevronLeft, ChevronRight, EyeOff, Ico, RefreshCw, Square, Volume2 } from "./Icons";
+import { BriefingVideoSetupDialog } from "./BriefingVideoSetupDialog";
+import { BriefingVideoStudioDialog } from "./BriefingVideoStudioDialog";
+import { FirstTouchShowcase } from "./FirstTouchShowcase";
+import {
+  BookOpen,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clapperboard,
+  Download,
+  EyeOff,
+  Ico,
+  Play,
+  RefreshCw,
+  Square,
+  Volume2,
+} from "./Icons";
 import { SipSpinner } from "./SipArt";
 import { SipEmptyState } from "./SipEmptyState";
 import { SipTooltip } from "./SipTooltip";
@@ -44,48 +79,51 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
   const dismissedDeepIds = signal<string[]>([]);
   const markingAll = signal(false);
   const hiddenImages = signal<Record<string, boolean>>({});
-  const quoteOffset = signal(0);
-
-  const BRIEFING_TTS_OWNER = "daily-briefing-audio";
-  const isSpeakingBriefing = computed(() => {
-    const st = sipTts.state();
-    return sipTts.ownerId() === BRIEFING_TTS_OWNER && (st === "playing" || st === "loading");
-  });
-  cleanup(() => {
-    if (sipTts.ownerId() === BRIEFING_TTS_OWNER) {
-      sipTts.stop(BRIEFING_TTS_OWNER);
+  let lastBriefingDate = "";
+  effect(() => {
+    const d = props.briefing()?.date ?? "";
+    if (d && d !== lastBriefingDate) {
+      lastBriefingDate = d;
+      expandedIds.set({});
+      mutedIds.set({});
+      promotedIds.set({});
+      dismissedDeepIds.set([]);
+      unreadOnly.set(false);
     }
   });
+
+  const isSpeakingBriefing = isBriefingAudioPlaying;
+  const isItemCurrentlySpoken = (articleId: string) =>
+    currentBriefingSegment()?.articleId === articleId;
 
   function toggleAudioBriefing() {
-    if (isSpeakingBriefing()) {
-      sipTts.stop(BRIEFING_TTS_OWNER);
-      return;
-    }
-    const cur = props.briefing();
-    if (!cur) return;
-    const segments: Array<{ text: string }> = [];
-    segments.push({
-      text: `欢迎收听今日细品，${cur.date} ${cur.weekday}，第 ${cur.issueNumber} 期。今日主题：${cur.headline}。${cur.subhead}`,
-    });
-    cur.deepReads.forEach((d, idx) => {
-      segments.push({
-        text: `必精读第 ${idx + 1} 篇，来自 ${d.sourceName}：${d.title}。${d.hook}`,
-      });
-    });
-    if (cur.briefs.length > 0) {
-      segments.push({ text: `接下来是今日 ${cur.briefs.length} 条速览摘要。` });
-      cur.briefs.forEach((b, idx) => {
-        segments.push({ text: `第 ${idx + 1} 条：${b.headline}。${b.summary}` });
-      });
-    }
-    segments.push({ text: "以上就是本期今日细品的全部内容，祝你阅读愉快。" });
-    sipTts.start({
-      ownerId: BRIEFING_TTS_OWNER,
-      items: segments,
-      index: 0,
-    });
+    toggleBriefingAudio(props.briefing());
   }
+
+  const videoJobForDate = computed(() => {
+    const d = props.briefing()?.date;
+    if (!d) return null;
+    const j = briefingVideoJobsByDate()[d];
+    return j?.status === "running" ? j : null;
+  });
+
+  const primaryVideoVariant = computed(() => {
+    const d = props.briefing()?.date;
+    if (!d) return null;
+    // Touch reactive signal so UI updates immediately when state loads
+    void briefingVideoByDate()[d];
+    return getPrimaryVariantForDate(d);
+  });
+
+  let lastVideoCtxKey = "";
+  effect(() => {
+    const cur = props.briefing();
+    if (!cur?.date) return;
+    const key = `${cur.date}|${cur.generatedByAi ? "1" : "0"}`;
+    if (key === lastVideoCtxKey) return;
+    lastVideoCtxKey = key;
+    void loadBriefingVideoContext(cur);
+  });
 
   // Past-issue archive navigation
   const availableDates = computed(() => props.briefing()?.availableDates ?? []);
@@ -102,20 +140,6 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
     const idx = currentDateIndex();
     const list = availableDates();
     return idx >= 0 && idx < list.length - 1 ? list[idx + 1] : null;
-  });
-
-  // Daily Quote Revisit ("旧知新读"): deterministic per-day pick from user's own highlights/books
-  const dailyRevisitQuote = computed(() => {
-    const all = highlights().filter((h) => (h.quoteOrig || "").trim().length >= 16);
-    if (all.length === 0) return null;
-    const now = Date.now();
-    const older = all.filter((h) => h.createdAt > 0 && now - h.createdAt > 3 * 86_400_000);
-    const pool = older.length >= 3 ? older : all;
-    const seedStr = props.briefing()?.date || "today";
-    let hash = 0;
-    for (let i = 0; i < seedStr.length; i++) hash = (hash * 31 + seedStr.charCodeAt(i)) >>> 0;
-    const idx = (hash + quoteOffset()) % pool.length;
-    return pool[idx] ?? null;
   });
 
   function visibleImage(url?: string | null): string | null {
@@ -210,7 +234,6 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
   }
 
   async function openDeepArticle(item: BriefingDeepItem) {
-    patchDeepRead(item.id, true);
     void sipApi
       .recordBehaviorEvent({
         itemId: item.id,
@@ -221,7 +244,6 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
         metaText: `${item.title} ${item.hook.slice(0, 120)}`,
       })
       .catch(() => {});
-    void sipApi.markBriefingItemsRead([item.id], true).catch(() => {});
     props.onOpenArticleInPlace({
       kind: "deep",
       id: item.id,
@@ -258,8 +280,6 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
   }
 
   async function openBriefArticle(item: BriefingQuickItem) {
-    const ids = item.articleIds.length > 0 ? item.articleIds : [item.id];
-    patchBriefRead(item.id, true);
     promotedIds.update((m) => ({ ...m, [item.id]: true }));
     void sipApi
       .recordBehaviorEvent({
@@ -271,7 +291,6 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
         metaText: `${item.headline} ${item.summary.slice(0, 120)}`,
       })
       .catch(() => {});
-    void sipApi.markBriefingItemsRead(ids, true).catch(() => {});
     props.onOpenArticleInPlace({
       kind: "brief",
       id: item.id,
@@ -317,6 +336,7 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
     if (!cur || cur.briefs.length === 0 || markingAll()) return;
     const target = !cur.briefs.every((b) => b.isRead);
     const allIds = cur.briefs.flatMap((b) => (b.articleIds.length > 0 ? b.articleIds : [b.id]));
+    const prev = cur;
     markingAll.set(true);
     props.onBriefingChange({
       ...cur,
@@ -325,6 +345,9 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
     try {
       await sipApi.markBriefingItemsRead(allIds, target);
       notify(target ? "今日速览已全部标为已阅" : "已重置今日速览状态");
+    } catch (e) {
+      props.onBriefingChange(prev);
+      notify(`操作失败：${String(e)}`, "error");
     } finally {
       markingAll.set(false);
     }
@@ -333,6 +356,17 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
   function renderDeepActions(item: BriefingDeepItem, primary: boolean) {
     return (
       <View class="flex-row items-center gap-1">
+        <View
+          onPress={() => openBriefingVideoSetup(item.id)}
+          role="button"
+          accessibilityLabel={`将「${item.title}」制作为短视频`}
+          tooltip={<SipTooltip label="单篇制作短视频" />}
+          style={{ cursor: "pointer" }}
+          class="rounded-lg px-2 py-1 hover:bg-secondary active:opacity-75"
+        >
+          <Ico icon={Clapperboard} size={11.5} class="text-muted-foreground" />
+        </View>
+
         <View
           onPress={() => void replaceDeepItem(item)}
           role="button"
@@ -404,9 +438,11 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
     return (
       <View
         class={
-          item.isRead
-            ? "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between opacity-65"
-            : "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between"
+          isItemCurrentlySpoken(item.id)
+            ? "flex-1 rounded-2xl border border-sip-accent bg-card overflow-hidden justify-between"
+            : item.isRead
+              ? "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between opacity-65"
+              : "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between"
         }
         style={{ minWidth: 320 }}
       >
@@ -428,7 +464,6 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
                   <Text class={`text-[11px] font-medium ${SIP_ACCENT.text}`}>
                     第 {issueNo()} 期 · 头条导读
                   </Text>
-                  <Text class="text-[11px] font-mono text-muted-foreground">{item.minutes} 分钟细读</Text>
                 </View>
                 <Text
                   style={{ fontFamily: serifFamily() }}
@@ -513,9 +548,11 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
     return (
       <View
         class={
-          item.isRead
-            ? "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between opacity-65"
-            : "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between"
+          isItemCurrentlySpoken(item.id)
+            ? "flex-1 rounded-2xl border border-sip-accent bg-card overflow-hidden justify-between"
+            : item.isRead
+              ? "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between opacity-65"
+              : "flex-1 rounded-2xl border border-border bg-card overflow-hidden justify-between"
         }
       >
         <View
@@ -600,6 +637,7 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
   }
 
   return (
+    <View class="flex-1 min-h-0">
     <Scroll class="flex-1" contentStyle={{ paddingHorizontal: 28, paddingVertical: 22, gap: 24 }}>
       <View class="w-full gap-7 self-center" style={{ maxWidth: 1000 }}>
         {/* Loading State */}
@@ -607,20 +645,25 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
           <View class="py-20 items-center justify-center gap-3">
             <SipSpinner size={24} />
             <Text style={{ fontFamily: serifFamily() }} class="text-[14px] font-medium text-foreground">
-              正在按你的阅读画像编排今日细品…
+              {t("briefing.building")}
             </Text>
             <Text class="text-[12px] text-muted-foreground">
-              双路并发精编与极速翻译中，自动过滤短讯与版本日志
+              {t("briefing.buildingHint")}
             </Text>
           </View>
         </If>
 
         {/* Empty State */}
         <If when={!props.loading() && (!props.briefing() || (deepReads().length === 0 && briefs().length === 0))}>
+          <FirstTouchShowcase
+            onToggleAudioBriefing={toggleAudioBriefing}
+            isSpeakingBriefing={isSpeakingBriefing}
+            hasBriefingContent={() => false}
+          />
           <SipEmptyState
             kind="compass"
-            title="今天还没有可编排的新内容"
-            hint="先刷新订阅源或去探索发现逛逛，明天会自动为你备好 3 篇精读 + 10 条速览"
+            title={t("briefing.emptyTitle")}
+            hint={t("briefing.emptyHint")}
           />
         </If>
 
@@ -630,7 +673,7 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
           <View class="gap-3">
             <View class="flex-row items-center justify-between flex-wrap gap-2">
               <View class="flex-row items-center gap-2">
-                <Text class="text-[12px] font-semibold text-foreground">今日细品</Text>
+                <Text class="text-[12px] font-semibold text-foreground">{t("foryou.title")}</Text>
                 <Text class="text-[11px] text-muted-foreground">·</Text>
                 <View class="flex-row items-center gap-1">
                   <If when={availableDates().length > 1}>
@@ -669,7 +712,7 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
                 </View>
                 <Text class="text-[11px] text-muted-foreground">·</Text>
                 <Text class="text-[12px] text-muted-foreground">
-                  第 {props.briefing()!.issueNumber} 期
+                  {t("briefing.issueNo", { n: props.briefing()!.issueNumber })}
                 </Text>
               </View>
 
@@ -677,14 +720,14 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
                 <If when={Boolean(props.aiUpgrading && props.aiUpgrading())}>
                   <View class="flex-row items-center gap-1.5 rounded-full bg-secondary px-2.5 py-0.5">
                     <SipSpinner size={11} />
-                    <Text class="text-[11px] text-foreground">AI 精编中…</Text>
+                    <Text class="text-[11px] text-foreground">{t("briefing.aiCurating")}</Text>
                   </View>
                 </If>
                 <View
                   onPress={toggleAudioBriefing}
                   role="button"
-                  accessibilityLabel={isSpeakingBriefing() ? "停止语音早报" : "收听本期语音早报"}
-                  tooltip={<SipTooltip label={isSpeakingBriefing() ? "停止播报" : "连贯播报今日头版与速览要点"} />}
+                  accessibilityLabel={isSpeakingBriefing() ? t("briefing.stopBriefing") : t("briefing.listenBriefing")}
+                  tooltip={<SipTooltip label={() => (isSpeakingBriefing() ? t("briefing.stopBriefing") : t("briefing.listenBriefing"))} />}
                   style={{ cursor: "pointer" }}
                   class={
                     isSpeakingBriefing()
@@ -698,9 +741,140 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
                     class={isSpeakingBriefing() ? SIP_ACCENT.text : "text-foreground/80"}
                   />
                   <Text class={isSpeakingBriefing() ? `text-[11px] font-medium ${SIP_ACCENT.text}` : "text-[11px] font-medium text-foreground/85"}>
-                    {isSpeakingBriefing() ? "停止播报" : "听早报"}
+                    {isSpeakingBriefing() ? t("briefing.stopBriefing") : t("briefing.listenBriefing")}
                   </Text>
                 </View>
+                <View
+                  testID="briefing-masthead-download"
+                  onPress={() => void exportBriefingAudio(props.briefing())}
+                  role="button"
+                  accessibilityLabel={
+                    briefingAudioExporting()
+                      ? "取消下载完整早报音频"
+                      : briefingAudioExportDone()
+                        ? "已保存至下载文件夹"
+                        : "下载完整早报音频"
+                  }
+                  tooltip={
+                    <SipTooltip
+                      label={() =>
+                        briefingAudioExporting()
+                          ? "正在生成完整音频，点击取消"
+                          : briefingAudioExportDone()
+                            ? "已保存至「下载」文件夹"
+                            : "下载完整早报音频（含章节与响度均衡）"
+                      }
+                    />
+                  }
+                  style={{ cursor: "pointer" }}
+                  class={
+                    briefingAudioExporting()
+                      ? "flex-row items-center gap-1.5 rounded-full bg-secondary px-2.5 py-0.5 hover:bg-muted active:opacity-75"
+                      : briefingAudioExportDone()
+                        ? "flex-row items-center gap-1 rounded-full bg-secondary px-2.5 py-0.5 active:opacity-75"
+                        : "flex-row items-center justify-center rounded-full bg-secondary px-2 py-0.5 hover:bg-muted active:opacity-75"
+                  }
+                >
+                  <If
+                    when={briefingAudioExporting()}
+                    else={
+                      <If
+                        when={briefingAudioExportDone()}
+                        else={<Ico icon={Download} size={11.5} class="text-foreground/80" />}
+                      >
+                        <Ico icon={Check} size={11.5} class="text-emerald-600 dark:text-emerald-400" />
+                        <Text class="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                          已保存
+                        </Text>
+                      </If>
+                    }
+                  >
+                    <SipSpinner size={11} />
+                    <Text class="text-[11px] font-medium text-foreground/85">
+                      {briefingAudioExportStage() || "合成中…"}
+                    </Text>
+                  </If>
+                </View>
+                <View
+                  testID="briefing-masthead-video"
+                  onPress={() => {
+                    if (videoJobForDate()) {
+                      openBriefingVideoSetup(null);
+                      return;
+                    }
+                    const ready = primaryVideoVariant();
+                    if (ready) {
+                      openBriefingVideoStudio(ready.key);
+                      return;
+                    }
+                    openBriefingVideoSetup(null);
+                  }}
+                  role="button"
+                  accessibilityLabel={
+                    videoJobForDate()
+                      ? "查看视频早报制片进度"
+                      : primaryVideoVariant()
+                        ? "打开本期视频早报放映室"
+                        : "生成本期视频早报"
+                  }
+                  tooltip={
+                    <SipTooltip
+                      label={() =>
+                        videoJobForDate()
+                          ? `${videoJobForDate()!.message} · 点击查看详情`
+                          : primaryVideoVariant()
+                            ? "打开放映室：调分镜、导 MP4 或复制文案"
+                            : "生成今日细品视频早报"
+                      }
+                    />
+                  }
+                  style={{ cursor: "pointer" }}
+                  class={
+                    primaryVideoVariant() && !videoJobForDate()
+                      ? "flex-row items-center gap-1.5 rounded-full bg-sip-dot/15 px-2.5 py-0.5 active:opacity-75"
+                      : "flex-row items-center gap-1.5 rounded-full bg-secondary px-2.5 py-0.5 hover:bg-muted active:opacity-75"
+                  }
+                >
+                  <If
+                    when={Boolean(videoJobForDate())}
+                    else={
+                      <If
+                        when={Boolean(primaryVideoVariant())}
+                        else={
+                          <>
+                            <Ico icon={Clapperboard} size={11.5} class="text-foreground/80" />
+                            <Text class="text-[11px] font-medium text-foreground/85">
+                              视频早报
+                            </Text>
+                          </>
+                        }
+                      >
+                        <Ico icon={Play} size={11} class={SIP_ACCENT.text} />
+                        <Text class={`text-[11px] font-medium ${SIP_ACCENT.text}`}>
+                          {`本期视频 · ${formatShortDuration(primaryVideoVariant()!.durationSec)}`}
+                        </Text>
+                      </If>
+                    }
+                  >
+                    <SipSpinner size={11} />
+                    <Text class="text-[11px] font-medium text-foreground/85">
+                      {`${videoStageShortLabel(videoJobForDate()?.stage)} ${Math.round((videoJobForDate()?.progress ?? 0.08) * 100)}%`}
+                    </Text>
+                  </If>
+                </View>
+                <If when={Boolean(primaryVideoVariant()) && !Boolean(videoJobForDate())}>
+                  <View
+                    testID="briefing-masthead-video-regen"
+                    onPress={() => openBriefingVideoSetup(null)}
+                    role="button"
+                    accessibilityLabel="重新生成本期视频"
+                    tooltip={<SipTooltip label="重新生成本期视频" />}
+                    style={{ cursor: "pointer" }}
+                    class="flex-row items-center justify-center rounded-full bg-secondary p-1 hover:bg-muted active:opacity-75"
+                  >
+                    <Ico icon={RefreshCw} size={11} class="text-foreground/80" />
+                  </View>
+                </If>
                 <Text class="text-[11.5px] text-border">|</Text>
                 <View class="flex-row items-center gap-1">
                   <Each of={deepReads()}>
@@ -713,10 +887,17 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
                   </Each>
                 </View>
                 <Text class="text-[11.5px] font-mono font-medium text-foreground">
-                  精读 {deepDoneCount()}/{deepReads().length} · 速览 {briefDoneCount()}/{briefs().length}
+                  {t("briefing.progressSummary", {
+                    deepDone: deepDoneCount(),
+                    deepTotal: deepReads().length,
+                    briefDone: briefDoneCount(),
+                    briefTotal: briefs().length,
+                  })}
                 </Text>
                 <View class="rounded-full bg-secondary px-2.5 py-0.5">
-                  <Text class="text-[11px] text-muted-foreground">约 {totalMinutes()} 分钟</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {t("briefing.approxMinutes", { n: totalMinutes() })}
+                  </Text>
                 </View>
               </View>
             </View>
@@ -743,6 +924,12 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
               <View style={{ height: 1 }} class="w-full bg-border" />
             </View>
           </View>
+
+          <FirstTouchShowcase
+            onToggleAudioBriefing={toggleAudioBriefing}
+            isSpeakingBriefing={isSpeakingBriefing}
+            hasBriefingContent={() => deepReads().length > 0 || briefs().length > 0}
+          />
 
           {/* Section 01: 必精读 · 1 + 2 非对称精致卡片头版（一屏尽览 3 篇） */}
           <If when={deepReads().length > 0}>
@@ -850,55 +1037,6 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
             </View>
           </If>
 
-          {/* Daily Quote Revisit ("旧知新读" — unnumbered personal highlight gem) */}
-          <If when={Boolean(dailyRevisitQuote())}>
-            {() => {
-              const q = () => dailyRevisitQuote()!;
-              return (
-                <View class="rounded-2xl border border-border bg-secondary/40 overflow-hidden">
-                  <View
-                    onPress={() => void openHighlightFromCommand(q().id)}
-                    role="button"
-                    accessibilityLabel="查看这条划线出处"
-                    style={{ cursor: "pointer" }}
-                    class="p-6 pb-4 gap-3 hover:bg-secondary/60 active:opacity-90"
-                  >
-                    <View class="flex-row items-center gap-2">
-                      <Text class="text-[12.5px] font-semibold text-foreground">旧知新读</Text>
-                      <Text class="text-[11.5px] text-muted-foreground">来自你的划线与书架</Text>
-                    </View>
-                    <Text
-                      style={{ fontFamily: serifFamily() }}
-                      class="text-[16px] leading-[27px] text-foreground/92"
-                    >
-                      “{q().quoteOrig.trim()}”
-                    </Text>
-                    <If when={Boolean(q().note && q().note.trim())}>
-                      <Text class="text-[12.5px] leading-[20px] text-muted-foreground">
-                        当时的想法：{q().note.trim()}
-                      </Text>
-                    </If>
-                  </View>
-                  <View class="px-6 pb-4 pt-1 flex-row items-center justify-between gap-2">
-                    <Text class="text-[11.5px] text-muted-foreground line-clamp-1 flex-1">
-                      {q().sourceTitle ? `《${q().sourceTitle}》` : "我的知识本"}
-                      {q().sourceAuthor ? ` · ${q().sourceAuthor}` : ""}
-                    </Text>
-                    <View
-                      onPress={() => quoteOffset.update((n) => n + 1)}
-                      role="button"
-                      style={{ cursor: "pointer" }}
-                      class="flex-row items-center gap-1 rounded-lg px-2 py-1 hover:bg-secondary active:opacity-75"
-                    >
-                      <Ico icon={RefreshCw} size={11} class="text-muted-foreground" />
-                      <Text class="text-[11px] text-muted-foreground">换一条</Text>
-                    </View>
-                  </View>
-                </View>
-              );
-            }}
-          </If>
-
           {/* Completion Ritual Banner */}
           <If when={allCompleted()}>
             <View class="rounded-2xl border border-border bg-card p-6 items-center gap-1.5">
@@ -916,5 +1054,11 @@ export function DailyBriefingPanel(props: DailyBriefingPanelProps) {
         </If>
       </View>
     </Scroll>
+    <BriefingVideoSetupDialog briefing={props.briefing} />
+    <BriefingVideoStudioDialog
+      briefing={props.briefing}
+      onOpenArticleInPlace={props.onOpenArticleInPlace}
+    />
+    </View>
   );
 }

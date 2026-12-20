@@ -13,3 +13,8 @@ fi
 if [[ ! -e ext/sip-native/assets/hackerbooks.bin ]]; then
   python3 scripts/pack-hackerbooks.py --sample
 fi
+if [[ -f ext/sip-native/assets/assets-manifest.json ]]; then
+  python3 scripts/assets-manifest.py --verify
+else
+  python3 scripts/assets-manifest.py --generate
+fi

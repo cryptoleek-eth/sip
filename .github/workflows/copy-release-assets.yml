@@ -1,0 +1,52 @@
+# [INPUT]: release.sh 给出的固定提交、草稿编号、已通过的 Actions 任务和六份本地摘要。
+# [OUTPUT]: 默认只读验收。copy 只向原草稿补齐两份镜像别名和四个桌面文件。
+# [POS]: 仓库所有者在 main 手动触发。工作流不能公开草稿，也不持有签名凭证。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
+name: Verify or copy Sip draft assets
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify an existing release or copy six verified assets to a draft
+        required: true
+        type: choice
+        default: audit
+        options: [audit, copy]
+      plan:
+        description: JSON from release.sh with artifact IDs and digests
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  audit:
+    if: >-
+      inputs.mode == 'audit' && github.repository == 'joeseesun/sip' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps: &transfer
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify inputs and copy only in draft mode
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIP_TRANSFER_PLAN: ${{ inputs.plan }}
+          MODE: ${{ inputs.mode }}
+        run: python3 -B scripts/release_transfer.py "$MODE"
+
+  copy:
+    if: >-
+      inputs.mode == 'copy' && github.repository == 'joeseesun/sip' &&
+      github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps: *transfer

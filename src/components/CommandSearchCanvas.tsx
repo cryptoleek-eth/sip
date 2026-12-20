@@ -4,7 +4,7 @@
  * [POS]: Wide search result canvas rendered inside CommandModal when searching keywords or pasting links
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { colorScheme, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { colorScheme, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
 import { sipSettings } from "../store/appStore";
 import { activeThemePalette, SIP_ACCENT } from "../utils/tokens";
 import type {
@@ -35,7 +35,10 @@ import {
   SocialGrid,
   type SubscribeSourceArgs,
 } from "./CommandSearchCards";
-import { Compass, Ico, Search } from "./Icons";
+import { Compass, Ico, MessageCircle, Plus, Search } from "./Icons";
+import { sipApi } from "../api/client";
+import { notify, personalFeeds } from "../store/appStore";
+import type { WechatSearchAccount } from "../types";
 import { SipSpinner } from "./SipArt";
 import { SipButton } from "./SipButton";
 
@@ -64,6 +67,8 @@ export interface CommandSearchCanvasProps {
   bookMatches: () => HackerBookEntry[];
   subscribingKey: () => string | null;
   linkSubscribing?: () => boolean;
+  wechatDajialaConfigured?: () => boolean;
+  wechatMpConfigured?: () => boolean;
   selectedKey?: () => string | null;
   onNavItemsChange?: (items: CommandNavItem[]) => void;
   onOpenLocalHit: (hit: BrainSearchHit) => void;
@@ -84,10 +89,16 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
   const activeSocialPlatform = signal<string>("all");
   const allExpanded = signal<Record<string, boolean>>({});
   const scopeVisibleLimit = signal<number>(10);
+  const wechatSearching = signal(false);
+  const wechatResults = signal<WechatSearchAccount[]>([]);
+  const wechatSubBusy = signal<string | null>(null);
 
   let prevQuery = "";
   effect(() => {
     const q = props.query().trim();
+    if (q !== prevQuery) {
+      wechatResults.set([]);
+    }
     if (q !== prevQuery) {
       prevQuery = q;
       activeScope.set("all");
@@ -879,8 +890,129 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
             <If when={!props.searchingLocal() && !props.searchingDiscover() && !hasAnyResults()}>
               <View class="py-10 items-center px-6">
                 <Text class="text-[13px] text-muted-foreground text-center">
-                  {`未找到与「${trimmedQ()}」相关的站内内容或全网源，可以换个词、粘贴链接，或输入 > 搜索命令`}
+                  {`未找到「${trimmedQ()}」，可换词、粘贴链接或输入 > 搜命令`}
                 </Text>
+              </View>
+            </If>
+
+            {/* On-demand WeChat Official Account bar (free via MP searchbiz or capped top-5 via Dajiala; never auto-fires on keystroke) */}
+            <If when={(Boolean(props.wechatMpConfigured?.()) || Boolean(props.wechatDajialaConfigured?.())) && trimmedQ().length >= 2}>
+              <View class="flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3">
+                <View class="flex-row items-center justify-between gap-3">
+                  <View class="flex-row items-center gap-2 flex-1 min-w-0">
+                    <Ico icon={MessageCircle} size={14} class="text-emerald-600 dark:text-emerald-400" />
+                    <Text class="line-clamp-1 text-[12px] text-muted-foreground">
+                      {props.wechatMpConfigured?.()
+                        ? "全网公众号 · 免费搜前 5 候选"
+                        : "全网公众号 · 搜前 5 候选（≤¥1）"}
+                    </Text>
+                  </View>
+                  <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
+                    <SipButton
+                      testID="cmd-wechat-remote-search"
+                      size="xs"
+                      variant="primary"
+                      icon={Search}
+                      label={() =>
+                        props.wechatMpConfigured?.()
+                          ? "搜前 5 候选（免费）"
+                          : "搜前 5 候选（≤¥1）"
+                      }
+                      loadingLabel="搜索中…"
+                      loading={() => wechatSearching()}
+                      onPress={() => {
+                        const q = trimmedQ();
+                        if (!q || wechatSearching()) return;
+                        wechatSearching.set(true);
+                        void sipApi
+                          .searchWechatAccounts(q, 5)
+                          .then((res) => {
+                            if (trimmedQ() !== q) return;
+                            wechatResults.set(res.accounts);
+                            if (res.accounts.length === 0) {
+                              notify(`未找到与「${q}」匹配的公众号`, "error");
+                            }
+                          })
+                          .catch((e) => {
+                            if (trimmedQ() === q) notify(`搜索公众号失败：${String(e)}`, "error");
+                          })
+                          .finally(() => wechatSearching.set(false));
+                      }}
+                    />
+                  </View>
+                </View>
+
+                <If when={wechatResults().length > 0}>
+                  <View class="flex-col gap-1.5 pt-1 border-t border-border">
+                    <Each of={wechatResults().slice(0, 5)} key={(a) => a.biz}>
+                      {(acc) => (
+                        <View class="flex-row items-center justify-between gap-2.5 py-1.5">
+                          <View class="flex-row items-center gap-2.5 flex-1 min-w-0">
+                            <If
+                              when={Boolean(acc().avatar)}
+                              else={
+                                <View
+                                  class="items-center justify-center rounded-full bg-emerald-500/12"
+                                  style={{ width: 32, height: 32, flexShrink: 0 }}
+                                >
+                                  <Ico icon={MessageCircle} size={14} class="text-emerald-600 dark:text-emerald-400" />
+                                </View>
+                              }
+                            >
+                              <Image
+                                src={acc().avatar!}
+                                class="rounded-full object-cover"
+                                style={{ width: 32, height: 32, flexShrink: 0 }}
+                              />
+                            </If>
+                            <View class="flex-col flex-1 min-w-0 gap-0.5">
+                              <Text class="text-[12.5px] font-medium text-foreground line-clamp-1">
+                                {acc().name}
+                              </Text>
+                              <If when={Boolean(acc().intro)}>
+                                <Text class="text-[11px] text-muted-foreground line-clamp-1">
+                                  {acc().intro}
+                                </Text>
+                              </If>
+                              <Text class="text-[10.5px] text-muted-foreground/80 line-clamp-1">
+                                {[acc().wxid ? `微信号: ${acc().wxid}` : "", acc().ownerName]
+                                  .filter(Boolean)
+                                  .join(" · ") || acc().ghid || acc().biz}
+                              </Text>
+                            </View>
+                          </View>
+                          <SipButton
+                            size="xs"
+                            variant="primary"
+                            icon={Plus}
+                            label="订阅"
+                            loadingLabel="订阅中…"
+                            loading={() => wechatSubBusy() === `biz:${acc().biz}`}
+                            onPress={() => {
+                              const k = `biz:${acc().biz}`;
+                              if (wechatSubBusy()) return;
+                              wechatSubBusy.set(k);
+                              void sipApi
+                                .subscribeWechatByName({
+                                  name: acc().name,
+                                  biz: acc().biz,
+                                  ghid: acc().ghid,
+                                  avatar: acc().avatar,
+                                  group: "微信公众号",
+                                })
+                                .then((res) => {
+                                  personalFeeds.set(res.personalFeeds);
+                                  notify(`已订阅公众号：${res.feed.title}（拉取 ${res.count} 篇）`);
+                                })
+                                .catch((e) => notify(`订阅失败：${String(e)}`, "error"))
+                                .finally(() => wechatSubBusy.set(null));
+                            }}
+                          />
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </If>
               </View>
             </If>
 
@@ -895,7 +1027,7 @@ export function CommandSearchCanvas(props: CommandSearchCanvasProps) {
               <View class="flex-row items-center gap-2 flex-1 min-w-0">
                 <Ico icon={Compass} size={14} class="text-muted-foreground" />
                 <Text class="line-clamp-1 text-[12px] text-muted-foreground">
-                  想去完整「探索发现」或搜在线书库（Gutenberg / 乔木书库）？
+                  前往「探索发现」逛更多源与在线书库
                 </Text>
               </View>
               <Text class="text-[12px] font-medium text-foreground" style={{ flexShrink: 0 }}>

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SipShell、sipApi 与全类型订阅（乔木精选/RSS/动态/音视频/本地文件夹）合成数据。
- * [OUTPUT]: 为 SubscriptionManagement.test.tsx 提供离线隔离窗口，含多平台社交订阅与批量移组/标已读/退订/撤销模拟接口。
+ * [OUTPUT]: 模拟移组失败、首次 RSS 退订失败和断网搜索。覆盖全局搜索慢响应与同词并发。为 SubscriptionManagement.test.tsx 提供离线隔离窗口，含多平台社交订阅与批量移组/标已读/退订/撤销模拟接口。
  * [POS]: 回归测试专用宿主入口，不读写本机数据库。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -169,12 +169,22 @@ sipApi.syncQiaomu = async () => ({
 sipApi.refreshPersonal = async () => ({ added: 0, count: 0, personalFeeds: personalList });
 sipApi.refreshSocial = async () => ({ added: 0, count: 0, personalFeeds: personalList });
 sipApi.hackerbooksFetch = async () => ({ data: [] });
-sipApi.queryDiscovery = async (_col, q) => ({
-  items: q?.toLowerCase().includes("latent")
+let searchAttempts = 0;
+let slowSearchInFlight = false;
+sipApi.queryDiscovery = async (_col, q) => {
+  if (q === "timeout" && ++searchAttempts === 1) throw new Error("模拟断网");
+  const duplicate = q === "slow" && slowSearchInFlight;
+  if (q === "slow") {
+    slowSearchInFlight = true;
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+    slowSearchInFlight = false;
+  }
+  return {
+  items: ["latent", "timeout", "slow"].includes(q?.toLowerCase() ?? "")
     ? [
         {
           id: "blog-latent",
-          name: "Latent Space Notes",
+          name: duplicate ? "重复请求" : "Latent Space Notes",
           subtitle: "独立博客",
           description: "AI Engineering Notes",
           collection: "blogs",
@@ -187,7 +197,19 @@ sipApi.queryDiscovery = async (_col, q) => ({
       ]
     : [],
   total: 0,
-});
+  };
+};
+let videoAttempts = 0;
+sipApi.youtubeSearch = async (q) => {
+  if (q === "offline" && ++videoAttempts === 1) throw new Error("模拟频道断网");
+  return { results: [], signedIn: false };
+};
+sipApi.bilibiliSearch = async () => ({ results: [], signedIn: false });
+sipApi.tedSearch = async () => ({ results: [] });
+sipApi.searchSocialContent = async (q, platform) => {
+  if (q === "content-error") throw new Error("模拟内容搜索断网");
+  return { platform, items: [], supportsContentSearch: true };
+};
 sipApi.searchMedia = async (q) => ({
   results: q.toLowerCase().includes("latent")
     ? [
@@ -483,7 +505,13 @@ sipApi.updatePersonalFeed = async (id, title, group) => {
   return { personalFeeds: personalList, folders };
 };
 
+let failFirstRssDelete = true;
 sipApi.batchUpdatePersonalFeeds = async (p) => {
+  if (p.delete && p.ids.includes("rss-simon") && failFirstRssDelete) {
+    failFirstRssDelete = false;
+    throw new Error("模拟退订失败");
+  }
+  if (p.group === "模拟移组失败") throw new Error("写入失败");
   const idSet = new Set(p.ids);
   if (p.delete) {
     personalList = personalList.filter((f) => !idSet.has(f.id));

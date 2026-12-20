@@ -32,7 +32,6 @@ const FAVICON_SKIP_HOSTS = new Set([
   "127.0.0.1",
   "::1",
   "mp.weixin.qq.com",
-  "rsshub.app",
   "feedburner.com",
   "feeds.feedburner.com",
 ]);

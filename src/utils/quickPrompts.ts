@@ -105,6 +105,14 @@ export const DEFAULT_QUICK_PROMPTS: readonly QuickPromptItem[] = [
     body: "请将当前内容的核心结构提炼为一张高信息密度的 AntV Infographic 矢量信息图，直接输出一个 ```infographic 代码块（不加多余解释）。规则：第一行从 `infographic list-row-simple-horizontal-arrow`、`infographic sequence-timeline-simple`、`infographic compare-binary-horizontal-simple-fold`、`infographic list-grid-badge-card` 中按内容结构择一；紧跟 `data`、`title`（≤10字）、`desc`（≤20字）及 `items`（3~5 项，每项包含简短 `label` ≤8字 和 `desc` ≤18字）。",
   },
   {
+    id: "builtin-quiz",
+    title: "3 题核心自测",
+    slash: "quiz",
+    scope: "all",
+    builtin: true,
+    body: "请基于当前内容的核心概念，出 3 道检验真正理解的选择或简答自测题（由浅入深，避免死记硬背的细节题）。先只列出题目与选项，把参考答案和简短解析折叠或放在最底部「参考答案」区，方便我先自己思考。",
+  },
+  {
     id: "builtin-share-post",
     title: "提炼为分享短文",
     slash: "post",

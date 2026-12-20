@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on state::SipState, rss_db::RssArticle, social::{clean_social_text, domain_from_url, normalize_social_media_url, plain_social_text_to_html, KEY_X_COOKIE, SocialLinkCard, SocialPostMeta, SocialQuotedPost, SocialVideoMeta}, social_filter::{is_nsfw_post_text, is_x_tweet_sensitive, is_x_user_sensitive}, x_bookmarks::{XBookmarkInput, XExternalUrl, XMediaItem, XMetrics, XQuotedTweet}, reqwest, regex, serde_json, chrono, tokio
- * [OUTPUT]: exports X Cookie direct GraphQL client (UserByScreenName, UserTweets, Bookmarks, DeleteBookmark, TweetResultByRestId, native typeahead user search), single-tweet structured clipper (FxTwitter -> Syndication -> GraphQL with MP4 video/media/quote/card extraction), self-healing queryId discovery, and 4-layer account safety guardrails (per-handle cooldown, serial jitter pacing, 429/401/403 circuit breaker)
+ * [OUTPUT]: exports X Cookie direct GraphQL client (UserByScreenName, UserTweets, Bookmarks, DeleteBookmark, TweetResultByRestId, native typeahead user search), unified X Article DraftJS-to-HTML extractor (`extract_x_article`) & on-demand hydrator (`needs_x_article_hydration`/`hydrate_x_article`), single-tweet structured clipper (FxTwitter -> Syndication -> GraphQL with MP4 video/media/quote/card extraction), self-healing queryId discovery, and 4-layer account safety guardrails (per-handle cooldown, serial jitter pacing, 429/401/403 circuit breaker)
  * [POS]: Dedicated X authenticated timeline & bookmarks engine in ext/sip-native isolating GraphQL protocol and anti-rate-limit protections
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -88,7 +88,10 @@ static SERIAL_PACE_LOCK: Lazy<tokio::sync::Mutex<Option<Instant>>> =
 /// Parses either a full browser Cookie string (`auth_token=...; ct0=...`),
 /// `auth_token=...` lines, or a raw 40-char hex `auth_token`.
 pub fn parse_x_cookie(raw: &str) -> Option<ParsedXCookie> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+        trimmed = trimmed[7..].trim();
+    }
     if trimmed.is_empty() {
         return None;
     }
@@ -629,6 +632,500 @@ fn extract_tweet_text(tw: &Value) -> String {
         .to_string()
 }
 
+/// Structured result extracted from an X Article (长文) in either X GraphQL
+/// (`article.article_results.result`) or FxTwitter (`tweet.article`) payloads.
+#[derive(Debug, Clone)]
+pub struct ExtractedXArticle {
+    pub title: String,
+    pub preview_text: String,
+    pub cover_image: Option<String>,
+    pub body_html: String,
+    pub plain_text: String,
+}
+
+fn escape_x_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn is_bare_x_article_link(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    (low.contains("x.com/i/article/") || low.contains("twitter.com/i/article/"))
+        && !trimmed.contains('\n')
+        && trimmed.split_whitespace().count() <= 2
+}
+
+/// Converts a DraftJS UTF-16 code-unit offset into a valid UTF-8 byte index in `s`.
+fn utf16_offset_to_byte_idx(s: &str, utf16_off: usize) -> usize {
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_pos >= utf16_off {
+            return byte_idx;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    s.len()
+}
+
+/// Renders a single DraftJS block's text with inline styles (`Bold`, `Italic`, `Code`, `Strikethrough`)
+/// and `LINK` entity ranges into well-formed, non-overlapping HTML.
+fn render_draftjs_inline_html(
+    text: &str,
+    inline_styles: &[Value],
+    entity_ranges: &[Value],
+    entity_map: &HashMap<String, &Value>,
+) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let total_u16: usize = text.chars().map(char::len_utf16).sum();
+    if total_u16 == 0 {
+        return String::new();
+    }
+
+    let mut boundaries: Vec<usize> = vec![0, total_u16];
+    let mut styles: Vec<(usize, usize, &str)> = Vec::new();
+    for r in inline_styles {
+        let off = r.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let len = r.get("length").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let style = r.get("style").and_then(Value::as_str).unwrap_or("");
+        if len == 0 || style.is_empty() {
+            continue;
+        }
+        let s = off.min(total_u16);
+        let e = off.saturating_add(len).min(total_u16);
+        if s < e {
+            boundaries.push(s);
+            boundaries.push(e);
+            styles.push((s, e, style));
+        }
+    }
+
+    let mut links: Vec<(usize, usize, String)> = Vec::new();
+    for r in entity_ranges {
+        let off = r.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let len = r.get("length").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let key = match r.get("key") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        if len == 0 {
+            continue;
+        }
+        let Some(ent) = entity_map.get(&key) else {
+            continue;
+        };
+        let etype = ent.get("type").and_then(Value::as_str).unwrap_or("");
+        if !etype.eq_ignore_ascii_case("LINK") {
+            continue;
+        }
+        let Some(url) = ent
+            .pointer("/data/url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        else {
+            continue;
+        };
+        let s = off.min(total_u16);
+        let e = off.saturating_add(len).min(total_u16);
+        if s < e {
+            boundaries.push(s);
+            boundaries.push(e);
+            links.push((s, e, url.to_string()));
+        }
+    }
+
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut out = String::with_capacity(text.len() + 64);
+    for win in boundaries.windows(2) {
+        let (s, e) = (win[0], win[1]);
+        if s >= e {
+            continue;
+        }
+        let b_start = utf16_offset_to_byte_idx(text, s);
+        let b_end = utf16_offset_to_byte_idx(text, e);
+        let seg = &text[b_start..b_end];
+        if seg.is_empty() {
+            continue;
+        }
+        let mut bold = false;
+        let mut italic = false;
+        let mut code = false;
+        let mut strike = false;
+        for (ss, se, st) in &styles {
+            if *ss <= s && *se >= e {
+                match st.to_ascii_lowercase().as_str() {
+                    "bold" => bold = true,
+                    "italic" => italic = true,
+                    "code" => code = true,
+                    "strikethrough" => strike = true,
+                    _ => {}
+                }
+            }
+        }
+        let link_url = links
+            .iter()
+            .find(|(ls, le, _)| *ls <= s && *le >= e)
+            .map(|(_, _, u)| u.as_str());
+
+        if let Some(u) = link_url {
+            out.push_str(&format!(
+                r#"<a href="{}" target="_blank" rel="noopener noreferrer">"#,
+                escape_x_html(u)
+            ));
+        }
+        if bold {
+            out.push_str("<strong>");
+        }
+        if italic {
+            out.push_str("<em>");
+        }
+        if strike {
+            out.push_str("<s>");
+        }
+        if code {
+            out.push_str("<code>");
+        }
+        out.push_str(&escape_x_html(seg));
+        if code {
+            out.push_str("</code>");
+        }
+        if strike {
+            out.push_str("</s>");
+        }
+        if italic {
+            out.push_str("</em>");
+        }
+        if bold {
+            out.push_str("</strong>");
+        }
+        if link_url.is_some() {
+            out.push_str("</a>");
+        }
+    }
+    out
+}
+
+/// Extracts and renders an X Article (DraftJS `blocks` + `entityMap` + `media_entities` + `cover_media`)
+/// from either X GraphQL (`article.article_results.result`) or FxTwitter (`tweet.article`).
+pub fn extract_x_article(
+    art: &Value,
+    proxy_fn: &dyn Fn(&str) -> String,
+) -> Option<ExtractedXArticle> {
+    if !art.is_object() {
+        return None;
+    }
+    let title = art
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let preview_text = art
+        .get("preview_text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let cover_raw = art
+        .pointer("/cover_media/media_info/original_img_url")
+        .or_else(|| art.pointer("/cover_media/media_info/preview_image/original_img_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cover_image = cover_raw.map(proxy_fn);
+
+    // Build media_id -> (image_url, optional_video_url) lookup map
+    let mut media_map: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut register_media = |m: &Value| {
+        let Some(mid) = m
+            .get("media_id")
+            .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_i64().map(|n| n.to_string())))
+        else {
+            return;
+        };
+        let info = m.get("media_info").unwrap_or(&Value::Null);
+        let img = info
+            .get("original_img_url")
+            .or_else(|| info.pointer("/preview_image/original_img_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(proxy_fn);
+        let vid = info
+            .get("variants")
+            .and_then(Value::as_array)
+            .and_then(|arr| pick_best_mp4_from_variants(arr));
+        if img.is_some() || vid.is_some() {
+            media_map.insert(mid, (img, vid));
+        }
+    };
+    if let Some(arr) = art.get("media_entities").and_then(Value::as_array) {
+        for m in arr {
+            register_media(m);
+        }
+    }
+    if let Some(cm) = art.get("cover_media") {
+        register_media(cm);
+    }
+
+    // Locate DraftJS state (`content_state` in X GraphQL, `content` in FxTwitter)
+    let state_node = art
+        .get("content_state")
+        .or_else(|| art.get("content"))
+        .filter(|v| v.is_object());
+
+    let mut entity_map: HashMap<String, &Value> = HashMap::new();
+    if let Some(em) = state_node.and_then(|s| s.get("entityMap")) {
+        if let Some(arr) = em.as_array() {
+            for entry in arr {
+                let key = match entry.get("key") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => continue,
+                };
+                if let Some(val) = entry.get("value") {
+                    entity_map.insert(key, val);
+                }
+            }
+        } else if let Some(obj) = em.as_object() {
+            for (k, v) in obj {
+                let val = v.get("value").unwrap_or(v);
+                entity_map.insert(k.clone(), val);
+            }
+        }
+    }
+
+    let blocks = state_node
+        .and_then(|s| s.get("blocks"))
+        .and_then(Value::as_array);
+
+    let mut html_parts: Vec<String> = Vec::new();
+    let mut plain_parts: Vec<String> = Vec::new();
+
+    if let Some(ref cov) = cover_image {
+        html_parts.push(format!(
+            r#"<p><img src="{}" alt="{}" /></p>"#,
+            escape_x_html(cov),
+            escape_x_html(if title.is_empty() { "封面图" } else { &title })
+        ));
+    }
+
+    if let Some(blocks) = blocks {
+        let mut idx = 0usize;
+        while idx < blocks.len() {
+            let b = &blocks[idx];
+            let btype = b.get("type").and_then(Value::as_str).unwrap_or("unstyled");
+
+            if btype == "unordered-list-item" || btype == "ordered-list-item" {
+                let tag = if btype == "ordered-list-item" { "ol" } else { "ul" };
+                let mut items = Vec::new();
+                while idx < blocks.len()
+                    && blocks[idx].get("type").and_then(Value::as_str) == Some(btype)
+                {
+                    let tb = &blocks[idx];
+                    let txt = tb.get("text").and_then(Value::as_str).unwrap_or("");
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        plain_parts.push(trimmed.to_string());
+                        let inl = tb.get("inlineStyleRanges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                        let ent = tb.get("entityRanges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                        items.push(format!(
+                            "<li>{}</li>",
+                            render_draftjs_inline_html(txt, inl, ent, &entity_map)
+                        ));
+                    }
+                    idx += 1;
+                }
+                if !items.is_empty() {
+                    html_parts.push(format!("<{tag}>\n{}\n</{tag}>", items.join("\n")));
+                }
+                continue;
+            }
+
+            if btype == "code-block" {
+                let mut code_lines = Vec::new();
+                while idx < blocks.len()
+                    && blocks[idx].get("type").and_then(Value::as_str) == Some("code-block")
+                {
+                    let txt = blocks[idx].get("text").and_then(Value::as_str).unwrap_or("");
+                    code_lines.push(txt);
+                    idx += 1;
+                }
+                let joined = code_lines.join("\n");
+                if !joined.trim().is_empty() {
+                    plain_parts.push(joined.clone());
+                    html_parts.push(format!("<pre><code>{}</code></pre>", escape_x_html(&joined)));
+                }
+                continue;
+            }
+
+            idx += 1;
+
+            if btype == "atomic" {
+                let ent_ranges = b.get("entityRanges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                for er in ent_ranges {
+                    let key = match er.get("key") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => continue,
+                    };
+                    let Some(ent) = entity_map.get(&key) else {
+                        continue;
+                    };
+                    let etype = ent.get("type").and_then(Value::as_str).unwrap_or("");
+                    let data = ent.get("data").unwrap_or(&Value::Null);
+                    match etype.to_ascii_uppercase().as_str() {
+                        "MEDIA" => {
+                            let caption = data
+                                .get("caption")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            if let Some(items) = data.get("mediaItems").and_then(Value::as_array) {
+                                for mi in items {
+                                    let mid = match mi.get("mediaId").or_else(|| mi.get("media_id")) {
+                                        Some(Value::String(s)) => s.clone(),
+                                        Some(Value::Number(n)) => n.to_string(),
+                                        _ => continue,
+                                    };
+                                    if let Some((img_opt, vid_opt)) = media_map.get(&mid) {
+                                        if let Some(img) = img_opt {
+                                            html_parts.push(format!(
+                                                r#"<p><img src="{}" alt="{}" /></p>"#,
+                                                escape_x_html(img),
+                                                escape_x_html(if caption.is_empty() { "配图" } else { caption })
+                                            ));
+                                        }
+                                        if let Some(vid) = vid_opt {
+                                            html_parts.push(format!(
+                                                r#"<p><a href="{}" target="_blank" rel="noopener noreferrer">打开内嵌视频（MP4）</a></p>"#,
+                                                escape_x_html(vid)
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if !caption.is_empty() {
+                                plain_parts.push(caption.to_string());
+                                html_parts.push(format!("<p><em>{}</em></p>", escape_x_html(caption)));
+                            }
+                        }
+                        "MARKDOWN" => {
+                            if let Some(md) = data.get("markdown").and_then(Value::as_str) {
+                                let trimmed = md.trim();
+                                if !trimmed.is_empty() {
+                                    plain_parts.push(trimmed.to_string());
+                                    // Unwrap triple-backtick fenced code blocks cleanly
+                                    if let Some(rest) = trimmed.strip_prefix("```") {
+                                        let inner = rest
+                                            .find('\n')
+                                            .map(|pos| &rest[pos + 1..])
+                                            .unwrap_or(rest)
+                                            .strip_suffix("```")
+                                            .unwrap_or(rest)
+                                            .trim_end();
+                                        html_parts.push(format!(
+                                            "<pre><code>{}</code></pre>",
+                                            escape_x_html(inner)
+                                        ));
+                                    } else {
+                                        html_parts.push(plain_social_text_to_html(trimmed));
+                                    }
+                                }
+                            }
+                        }
+                        "DIVIDER" => {
+                            html_parts.push("<hr />".to_string());
+                        }
+                        "TWEET" => {
+                            if let Some(tid) = data
+                                .get("tweetId")
+                                .or_else(|| data.get("tweet_id"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let u = format!("https://x.com/i/web/status/{tid}");
+                                html_parts.push(format!(
+                                    r#"<p><a href="{u}" target="_blank" rel="noopener noreferrer">引用推文：{u}</a></p>"#
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            let txt = b.get("text").and_then(Value::as_str).unwrap_or("");
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            plain_parts.push(trimmed.to_string());
+            let inl = b.get("inlineStyleRanges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+            let ent = b.get("entityRanges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+            let rendered = render_draftjs_inline_html(txt, inl, ent, &entity_map);
+            let tag_html = match btype {
+                "header-one" => format!("<h1>{rendered}</h1>"),
+                "header-two" => format!("<h2>{rendered}</h2>"),
+                "header-three" => format!("<h3>{rendered}</h3>"),
+                "blockquote" => format!("<blockquote><p>{rendered}</p></blockquote>"),
+                _ => format!("<p>{rendered}</p>"),
+            };
+            html_parts.push(tag_html);
+        }
+    }
+
+    // Fallback to GraphQL `plain_text` if DraftJS blocks were not returned
+    if plain_parts.is_empty() {
+        if let Some(pt) = art
+            .get("plain_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            plain_parts.push(pt.to_string());
+            html_parts.push(plain_social_text_to_html(pt));
+        }
+    }
+
+    if plain_parts.is_empty() {
+        return None;
+    }
+
+    let plain_text = plain_parts.join("\n\n");
+    let body_html = format!("<div class=\"x-article-body\">\n{}\n</div>", html_parts.join("\n"));
+    Some(ExtractedXArticle {
+        title,
+        preview_text,
+        cover_image,
+        body_html,
+        plain_text,
+    })
+}
+
+/// Extracts an X Article from a GraphQL Tweet node (`article.article_results.result`).
+fn extract_x_article_from_graphql(
+    tw: &Value,
+    proxy_fn: &dyn Fn(&str) -> String,
+) -> Option<ExtractedXArticle> {
+    let art_node = tw
+        .pointer("/article/article_results/result")
+        .or_else(|| tw.get("article"))?;
+    extract_x_article(art_node, proxy_fn)
+}
+
 fn make_post_title(text: &str, author: &str) -> String {
     let first_line = text
         .lines()
@@ -1025,11 +1522,12 @@ pub fn parse_graphql_user_tweets(
                 })
             });
 
+        let x_article = extract_x_article_from_graphql(tw, &proxy_fn);
         let quoted_url = quoted.as_ref().and_then(|q| q.url.as_deref());
         let (expanded_text, links) = expand_x_urls_and_cards(tw, &raw_text, quoted_url);
         let clean_text = clean_social_text(
             &expanded_text,
-            !images.is_empty() || video.is_some() || quoted.is_some(),
+            !images.is_empty() || video.is_some() || quoted.is_some() || x_article.is_some(),
         );
         let link_urls: Vec<String> = links.iter().map(|l| l.url.clone()).collect();
         if crate::social_filter::is_nsfw_post_text(&clean_text, &link_urls) {
@@ -1062,28 +1560,64 @@ pub fn parse_graphql_user_tweets(
             ..Default::default()
         };
 
-        let summary_text = if !clean_text.is_empty() {
-            clean_text.chars().take(280).collect()
-        } else if let Some(ref q) = quoted {
-            format!("引用 {}：{}", q.author, q.text.chars().take(180).collect::<String>())
-        } else if let Some(c) = links.first() {
-            c.title.clone()
-        } else {
-            String::new()
-        };
+        let (article_title, summary_text, content_html, cover_img, reading_minutes, labels) =
+            if let Some(xa) = x_article {
+                let title = if !xa.title.is_empty() {
+                    xa.title
+                } else {
+                    make_post_title(&xa.plain_text, &name)
+                };
+                let summary = if !xa.preview_text.is_empty() {
+                    xa.preview_text.chars().take(280).collect()
+                } else {
+                    xa.plain_text.chars().take(280).collect()
+                };
+                let cover = xa
+                    .cover_image
+                    .or_else(|| images.first().cloned())
+                    .or_else(|| video.as_ref().and_then(|v| v.poster.clone()))
+                    .or_else(|| links.first().and_then(|c| c.thumb.clone()));
+                let mins = ((xa.plain_text.chars().count() / 350).max(1)) as i32;
+                (
+                    title,
+                    summary,
+                    Some(xa.body_html),
+                    cover,
+                    mins,
+                    vec!["X".to_string(), "X Article".to_string()],
+                )
+            } else {
+                let summary_text = if !clean_text.is_empty() {
+                    clean_text.chars().take(280).collect()
+                } else if let Some(ref q) = quoted {
+                    format!("引用 {}：{}", q.author, q.text.chars().take(180).collect::<String>())
+                } else if let Some(c) = links.first() {
+                    c.title.clone()
+                } else {
+                    String::new()
+                };
 
-        let cover_img = images
-            .first()
-            .cloned()
-            .or_else(|| video.as_ref().and_then(|v| v.poster.clone()))
-            .or_else(|| links.first().and_then(|c| c.thumb.clone()));
+                let cover_img = images
+                    .first()
+                    .cloned()
+                    .or_else(|| video.as_ref().and_then(|v| v.poster.clone()))
+                    .or_else(|| links.first().and_then(|c| c.thumb.clone()));
+                (
+                    make_post_title(&clean_text, &name),
+                    summary_text,
+                    Some(plain_social_text_to_html(&clean_text)),
+                    cover_img,
+                    ((clean_text.chars().count() / 350).max(1)) as i32,
+                    vec!["X".to_string()],
+                )
+            };
 
         out.push(RssArticle {
             id: format!("social:x:{tid}"),
             source_id: feed_id.to_string(),
             source_name: display_name.clone(),
             origin: "social".to_string(),
-            title: make_post_title(&clean_text, &name),
+            title: article_title,
             title_zh: None,
             summary: summary_text,
             link,
@@ -1092,7 +1626,7 @@ pub fn parse_graphql_user_tweets(
             video_url: video.as_ref().map(|v| v.url.clone()),
             published: Some(created_raw.to_string()),
             published_ts: ts,
-            content_html: Some(plain_social_text_to_html(&clean_text)),
+            content_html,
             rewrite_title: None,
             rewrite_body: None,
             translation_md: None,
@@ -1101,10 +1635,10 @@ pub fn parse_graphql_user_tweets(
             has_rewrite: false,
             has_translation: false,
             local_path: None,
-            labels: vec!["X".to_string()],
+            labels,
             doc_note: None,
             triage_status: String::new(),
-            reading_minutes: 1,
+            reading_minutes,
             highlight_count: 0,
             social_meta_json: serde_json::to_string(&meta).ok(),
         });
@@ -1258,7 +1792,11 @@ pub async fn fetch_x_user_via_cookie(
         "withV2Timeline": true
     })
     .to_string();
-    let tweet_toggles = json!({ "withArticlePlainText": false }).to_string();
+    let tweet_toggles = json!({
+        "withArticlePlainText": true,
+        "withArticleRichContentState": true
+    })
+    .to_string();
     let tweet_feats = tweets_features_json();
     let mut last_err = String::new();
     let mut saw_clean_empty_200 = false;
@@ -1461,15 +1999,28 @@ pub fn parse_graphql_bookmarks(
             views,
         });
 
+        let x_article = extract_x_article_from_graphql(tw, &proxy_fn);
+        let (article_title, article_html, final_text) = if let Some(xa) = x_article {
+            let t = (!xa.title.is_empty()).then_some(xa.title);
+            let txt = if is_bare_x_article_link(&text) {
+                String::new()
+            } else {
+                text
+            };
+            (t, Some(xa.body_html), txt)
+        } else {
+            (None, None, text)
+        };
+
         out.push(XBookmarkInput {
             tweet_id: tid.to_string(),
             account_handle: String::new(),
             author_name,
             author_handle,
             author_avatar,
-            text,
-            article_title: None,
-            article_html: None,
+            text: final_text,
+            article_title,
+            article_html,
             url,
             created_at: if created_raw.is_empty() {
                 None
@@ -1937,6 +2488,8 @@ fn build_clipped_x_article(
     avatar: Option<String>,
     clean_text: String,
     title_override: Option<String>,
+    content_html_override: Option<String>,
+    cover_override: Option<String>,
     images: Vec<String>,
     video: Option<SocialVideoMeta>,
     quoted: Option<SocialQuotedPost>,
@@ -1994,9 +2547,8 @@ fn build_clipped_x_article(
     } else {
         String::new()
     };
-    let cover_img = images
-        .first()
-        .cloned()
+    let cover_img = cover_override
+        .or_else(|| images.first().cloned())
         .or_else(|| video.as_ref().and_then(|v| v.poster.clone()))
         .or_else(|| links.first().and_then(|c| c.thumb.clone()));
     let title = title_override
@@ -2008,6 +2560,14 @@ fn build_clipped_x_article(
         crate::rss_api::sha256_short(&link)
     };
     let reading_minutes = ((clean_text.chars().count() / 350).max(1)) as i32;
+    let is_x_article = content_html_override
+        .as_deref()
+        .is_some_and(|h| h.contains("x-article-body"));
+    let labels = if is_x_article {
+        vec!["X".to_string(), "X Article".to_string()]
+    } else {
+        vec!["X".to_string()]
+    };
     let article = RssArticle {
         id: format!("clip:x:{id_suffix}"),
         source_id: format!("preview-clip:x:{id_suffix}"),
@@ -2022,7 +2582,7 @@ fn build_clipped_x_article(
         video_url: video.as_ref().map(|v| v.url.clone()),
         published: published_raw.or_else(|| Some(chrono::Utc::now().to_rfc3339())),
         published_ts: ts,
-        content_html: Some(plain_social_text_to_html(&clean_text)),
+        content_html: Some(content_html_override.unwrap_or_else(|| plain_social_text_to_html(&clean_text))),
         rewrite_title: None,
         rewrite_body: None,
         translation_md: None,
@@ -2031,7 +2591,7 @@ fn build_clipped_x_article(
         has_rewrite: false,
         has_translation: false,
         local_path: None,
-        labels: vec!["X".to_string()],
+        labels,
         doc_note: None,
         triage_status: String::new(),
         reading_minutes,
@@ -2076,7 +2636,7 @@ pub fn parse_fxtwitter_tweet(
         .filter(|s| !s.is_empty())
         .map(|u| proxy_fn(&u.replace("_normal", "_400x400")));
 
-    let (mut images, video, ext_card) = tw
+    let (images, video, ext_card) = tw
         .get("media")
         .map(|m| extract_fxtwitter_media(m, &proxy_fn))
         .unwrap_or_default();
@@ -2137,6 +2697,8 @@ pub fn parse_fxtwitter_tweet(
     });
 
     let mut title_override: Option<String> = None;
+    let mut content_html_override: Option<String> = None;
+    let mut cover_override: Option<String> = None;
     let mut raw_text = tw
         .get("text")
         .and_then(Value::as_str)
@@ -2144,34 +2706,17 @@ pub fn parse_fxtwitter_tweet(
         .trim()
         .to_string();
 
-    // Support X Articles embedded in FxTwitter payload when present
+    // Support X Articles embedded in FxTwitter payload with full rich DraftJS HTML & inline images
     if let Some(art) = tw.get("article").filter(|v| v.is_object()) {
-        if let Some(t) = art
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            title_override = Some(t.to_string());
-        }
-        if let Some(blocks) = art.pointer("/content/blocks").and_then(Value::as_array) {
-            let paras: Vec<&str> = blocks
-                .iter()
-                .filter_map(|b| b.get("text").and_then(Value::as_str).map(str::trim))
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !paras.is_empty() {
-                raw_text = paras.join("\n\n");
+        if let Some(xa) = extract_x_article(art, &proxy_fn) {
+            if !xa.title.is_empty() {
+                title_override = Some(xa.title);
             }
-        }
-        if images.is_empty() {
-            if let Some(cover) = art
-                .pointer("/cover_media/media_info/original_img_url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                images.push(proxy_fn(cover));
+            if !xa.plain_text.is_empty() {
+                raw_text = xa.plain_text;
             }
+            cover_override = xa.cover_image;
+            content_html_override = Some(xa.body_html);
         }
     }
 
@@ -2244,6 +2789,8 @@ pub fn parse_fxtwitter_tweet(
         avatar,
         clean_text,
         title_override,
+        content_html_override,
+        cover_override,
         images,
         video,
         quoted,
@@ -2482,6 +3029,8 @@ pub fn parse_syndication_tweet(
         avatar,
         clean_text,
         None,
+        None,
+        None,
         images,
         video,
         quoted,
@@ -2560,12 +3109,28 @@ pub fn parse_graphql_single_tweet(
                 ..Default::default()
             })
         });
+    let x_article = extract_x_article_from_graphql(tw, &proxy_fn);
     let quoted_url = quoted.as_ref().and_then(|q| q.url.as_deref());
     let (expanded_text, links) = expand_x_urls_and_cards(tw, &raw_text, quoted_url);
-    let clean_text = clean_social_text(
-        &expanded_text,
-        !images.is_empty() || video.is_some() || quoted.is_some(),
-    );
+    let (clean_text, title_override, content_html_override, cover_override) =
+        if let Some(xa) = x_article {
+            (
+                xa.plain_text,
+                (!xa.title.is_empty()).then_some(xa.title),
+                Some(xa.body_html),
+                xa.cover_image,
+            )
+        } else {
+            (
+                clean_social_text(
+                    &expanded_text,
+                    !images.is_empty() || video.is_some() || quoted.is_some(),
+                ),
+                None,
+                None,
+                None,
+            )
+        };
     if clean_text.is_empty() && images.is_empty() && video.is_none() && quoted.is_none() {
         return None;
     }
@@ -2580,7 +3145,9 @@ pub fn parse_graphql_single_tweet(
         uname,
         avatar,
         clean_text,
-        None,
+        title_override,
+        content_html_override,
+        cover_override,
         images,
         video,
         quoted,
@@ -2623,7 +3190,7 @@ async fn fetch_x_single_via_cookie(
     let feats = tweets_features_json_for("TweetResultByRestId");
     let field_toggles = json!({
         "withArticleRichContentState": true,
-        "withArticlePlainText": false
+        "withArticlePlainText": true
     })
     .to_string();
     for qid in qids {
@@ -2723,6 +3290,186 @@ pub(crate) async fn clip_x_single_post(state: &SipState, raw_url: &str) -> Resul
     Err(anyhow!("未能通过结构化接口提取该 X 推文"))
 }
 
+fn strip_html_tags_for_len(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns `true` when an X post / X bookmark is still a bare `x.com/i/article/<id>` stub
+/// that has not yet been hydrated with the full X Article body.
+pub(crate) fn needs_x_article_hydration(article: &RssArticle) -> bool {
+    let is_x = article.id.starts_with("social:x:")
+        || article.id.starts_with("x:")
+        || article.id.starts_with("clip:x:")
+        || extract_x_status_target(&article.link).is_some();
+    if !is_x {
+        return false;
+    }
+    let html = article.content_html.as_deref().unwrap_or("");
+    if html.contains("x-article-body") {
+        return false;
+    }
+    let html_low = html.to_ascii_lowercase();
+    let title_low = article.title.to_ascii_lowercase();
+    let summary_low = article.summary.to_ascii_lowercase();
+    let has_article_ref = html_low.contains("x.com/i/article/")
+        || html_low.contains("twitter.com/i/article/")
+        || title_low.contains("x.com/i/article/")
+        || title_low.contains("twitter.com/i/article/")
+        || summary_low.contains("x.com/i/article/")
+        || summary_low.contains("twitter.com/i/article/");
+    if !has_article_ref {
+        return false;
+    }
+    strip_html_tags_for_len(html).trim().chars().count() < 600
+}
+
+/// Fetches the full X Article (`ExtractedXArticle`) for a tweet via FxTwitter first (zero Cookie risk),
+/// falling back to logged-in X Cookie GraphQL `TweetResultByRestId`.
+async fn fetch_x_article_payload(
+    state: &SipState,
+    handle_opt: Option<&str>,
+    tweet_id: &str,
+) -> Result<ExtractedXArticle> {
+    let handle_seg = handle_opt.unwrap_or("i");
+    let fx_url = format!("https://api.fxtwitter.com/{handle_seg}/status/{tweet_id}");
+    if let Ok(resp) = state
+        .http()
+        .get(&fx_url)
+        .header("User-Agent", "Sip/1.0")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(art_node) = v.pointer("/tweet/article").filter(|n| n.is_object()) {
+                    if let Some(extracted) = extract_x_article(art_node, &normalize_social_media_url) {
+                        return Ok(extracted);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: logged-in X Cookie GraphQL TweetResultByRestId
+    let raw_secret = state
+        .local_keys
+        .lock()
+        .get(KEY_X_COOKIE)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(parsed) = parse_x_cookie(&raw_secret) {
+        let (open, _, _) = circuit_status();
+        if !open {
+            if let Ok((ct0, cookie_hdr)) = ensure_ct0(state, &parsed).await {
+                let _ = discover_live_query_ids(state, false).await;
+                let qids = tweet_result_qids();
+                let vars = json!({
+                    "tweetId": tweet_id,
+                    "withCommunity": false,
+                    "includePromotedContent": false,
+                    "withVoice": false
+                })
+                .to_string();
+                let feats = tweets_features_json_for("TweetResultByRestId");
+                let field_toggles = json!({
+                    "withArticleRichContentState": true,
+                    "withArticlePlainText": true
+                })
+                .to_string();
+                for qid in qids {
+                    let url = format!(
+                        "https://x.com/i/api/graphql/{qid}/TweetResultByRestId?variables={}&features={}&fieldToggles={}",
+                        urlencoding::encode(&vars),
+                        urlencoding::encode(&feats),
+                        urlencoding::encode(&field_toggles)
+                    );
+                    if let Ok((200, v)) = x_gql_get(state, &url, &cookie_hdr, &ct0).await {
+                        if let Some(res_node) = v.pointer("/data/tweetResult/result") {
+                            if let Some(outer_tw) = unwrap_tweet_result(res_node) {
+                                let outer_legacy = outer_tw.get("legacy").unwrap_or(&Value::Null);
+                                let tw = outer_legacy
+                                    .pointer("/retweeted_status_result/result")
+                                    .and_then(unwrap_tweet_result)
+                                    .unwrap_or(outer_tw);
+                                if let Some(extracted) =
+                                    extract_x_article_from_graphql(tw, &normalize_social_media_url)
+                                {
+                                    return Ok(extracted);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(anyhow!("未能获取该 X 长文的完整正文"))
+}
+
+/// On-demand hydrator for X Article stub rows (`x.com/i/article/<id>`): fetches the full
+/// rich DraftJS body + inline images + cover + title, persists to SQLite when `persist` is true,
+/// and returns the hydrated `RssArticle`.
+pub(crate) async fn hydrate_x_article(
+    state: &SipState,
+    existing: &RssArticle,
+    persist: bool,
+) -> Result<RssArticle> {
+    let (handle_opt, tweet_id) = extract_x_status_target(&existing.link)
+        .or_else(|| {
+            let tid = existing
+                .id
+                .strip_prefix("social:x:")
+                .or_else(|| existing.id.strip_prefix("x:"))
+                .or_else(|| existing.id.strip_prefix("clip:x:"))?;
+            if !tid.is_empty() && tid.chars().all(|c| c.is_ascii_digit()) {
+                Some((None, tid.to_string()))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow!("无法从该 X 长文中解析推文 ID"))?;
+
+    let extracted = fetch_x_article_payload(state, handle_opt.as_deref(), &tweet_id).await?;
+    let mut updated = existing.clone();
+    if !extracted.title.is_empty() {
+        let old_title_low = existing.title.to_ascii_lowercase();
+        if old_title_low.contains("x.com/i/article/") || old_title_low.contains("twitter.com/i/article/") {
+            updated.title_zh = None;
+        }
+        updated.title = extracted.title.clone();
+    }
+    updated.summary = if !extracted.preview_text.is_empty() {
+        extracted.preview_text.chars().take(280).collect()
+    } else {
+        extracted.plain_text.chars().take(280).collect()
+    };
+    updated.content_html = Some(extracted.body_html.clone());
+    if let Some(cov) = extracted.cover_image {
+        updated.image = Some(cov);
+    }
+    updated.reading_minutes = ((extracted.plain_text.chars().count() / 350).max(1)) as i32;
+    if !updated.labels.iter().any(|l| l == "X Article") {
+        updated.labels.push("X Article".to_string());
+    }
+
+    if persist {
+        let _ = state.rss_db.lock().upsert_articles(&[updated.clone()]);
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2738,6 +3485,18 @@ mod tests {
         let bare = parse_x_cookie("abc12345678901234567890").unwrap();
         assert_eq!(bare.auth_token, "abc12345678901234567890");
         assert_eq!(bare.ct0, None);
+
+        let header = parse_x_cookie("Cookie: guest_id=v1; auth_token=hdr12345678901234567890; ct0=csrf_hdr").unwrap();
+        assert_eq!(header.auth_token, "hdr12345678901234567890");
+        assert_eq!(header.ct0.as_deref(), Some("csrf_hdr"));
+
+        let header_lower = parse_x_cookie("cookie: auth_token=low12345678901234567890").unwrap();
+        assert_eq!(header_lower.auth_token, "low12345678901234567890");
+        assert_eq!(header_lower.ct0, None);
+
+        assert_eq!(parse_x_cookie(""), None);
+        assert_eq!(parse_x_cookie("not a cookie"), None);
+        assert_eq!(parse_x_cookie("guest_id=v1; lang=zh"), None);
     }
 
     #[test]
@@ -3220,5 +3979,103 @@ mod tests {
         let meta: SocialPostMeta =
             serde_json::from_str(art.social_meta_json.as_deref().unwrap()).unwrap();
         assert_eq!(meta.video.unwrap().duration_ms, Some(171933));
+    }
+
+    #[test]
+    fn extracts_x_article_rich_draftjs_blocks_links_and_inline_media() {
+        let article_json = json!({
+            "title": "TRAE Agent Team 深度实测",
+            "preview_text": "这是一篇关于未来公司的长文预览。",
+            "cover_media": {
+                "media_id": "cov1",
+                "media_info": {
+                    "__typename": "ApiImage",
+                    "original_img_url": "https://pbs.twimg.com/media/cover.jpg"
+                }
+            },
+            "media_entities": [
+                {
+                    "media_id": "img1",
+                    "media_info": {
+                        "__typename": "ApiImage",
+                        "original_img_url": "https://pbs.twimg.com/media/inline1.jpg"
+                    }
+                }
+            ],
+            "content": {
+                "blocks": [
+                    { "type": "header-two", "text": "核心观点", "inlineStyleRanges": [], "entityRanges": [] },
+                    {
+                        "type": "unstyled",
+                        "text": "火箭🚀测试加粗和官网链接。",
+                        "inlineStyleRanges": [{ "offset": 4, "length": 4, "style": "Bold" }],
+                        "entityRanges": [{ "offset": 9, "length": 4, "key": 0 }]
+                    },
+                    {
+                        "type": "atomic",
+                        "text": " ",
+                        "inlineStyleRanges": [],
+                        "entityRanges": [{ "offset": 0, "length": 1, "key": 1 }]
+                    },
+                    { "type": "blockquote", "text": "熟悉 + 意外 = 惊喜", "inlineStyleRanges": [], "entityRanges": [] },
+                    { "type": "unordered-list-item", "text": "要点一", "inlineStyleRanges": [], "entityRanges": [] },
+                    { "type": "unordered-list-item", "text": "要点二", "inlineStyleRanges": [], "entityRanges": [] }
+                ],
+                "entityMap": [
+                    { "key": "0", "value": { "type": "LINK", "data": { "url": "https://sip.qiaomu.ai/" } } },
+                    { "key": "1", "value": { "type": "MEDIA", "data": { "mediaItems": [{ "mediaId": "img1" }] } } }
+                ]
+            }
+        });
+
+        let extracted = extract_x_article(&article_json, &|u| u.to_string()).expect("extract x article");
+        assert_eq!(extracted.title, "TRAE Agent Team 深度实测");
+        assert_eq!(extracted.cover_image.as_deref(), Some("https://pbs.twimg.com/media/cover.jpg"));
+        assert!(extracted.body_html.contains("x-article-body"));
+        assert!(extracted.body_html.contains("https://pbs.twimg.com/media/cover.jpg"));
+        assert!(extracted.body_html.contains("<h2>核心观点</h2>"));
+        assert!(extracted.body_html.contains("<strong>测试加粗</strong>"));
+        assert!(extracted.body_html.contains(r#"<a href="https://sip.qiaomu.ai/" target="_blank" rel="noopener noreferrer">官网链接</a>"#));
+        assert!(extracted.body_html.contains("https://pbs.twimg.com/media/inline1.jpg"));
+        assert!(extracted.body_html.contains("<blockquote><p>熟悉 + 意外 = 惊喜</p></blockquote>"));
+        assert!(extracted.body_html.contains("<ul>\n<li>要点一</li>\n<li>要点二</li>\n</ul>"));
+    }
+
+    #[test]
+    fn detects_x_article_stubs_for_on_demand_hydration() {
+        let mut stub = RssArticle {
+            id: "social:x:2132689169956888861".into(),
+            source_id: "social:1".into(),
+            source_name: "Miller".into(),
+            origin: "social".into(),
+            title: "https://x.com/i/article/2133177420777746432".into(),
+            title_zh: None,
+            summary: "https://x.com/i/article/2133177420777746432".into(),
+            link: "https://x.com/TuyetloanP81840/status/2132689169956888861".into(),
+            image: None,
+            audio_url: None,
+            video_url: None,
+            published: None,
+            published_ts: 0,
+            content_html: Some(r#"<p><a href="https://x.com/i/article/2133177420777746432">x.com/i/article/2133177420777746432</a></p>"#.into()),
+            rewrite_title: None,
+            rewrite_body: None,
+            translation_md: None,
+            is_read: false,
+            is_bookmarked: false,
+            has_rewrite: false,
+            has_translation: false,
+            local_path: None,
+            labels: vec!["X".into()],
+            doc_note: None,
+            triage_status: String::new(),
+            reading_minutes: 1,
+            highlight_count: 0,
+            social_meta_json: None,
+        };
+        assert!(needs_x_article_hydration(&stub));
+
+        stub.content_html = Some("<div class=\"x-article-body\"><p>完整长文</p></div>".into());
+        assert!(!needs_x_article_hydration(&stub));
     }
 }

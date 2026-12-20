@@ -1,6 +1,6 @@
 /**
- * [INPUT]: SIP_ACCENT from "../utils/tokens", nsh primitives, Input from "nsh/base", sipApi, appStore (unifiedSettings, notify), videoArtifacts presets, Icons, SipButton
- * [OUTPUT]: exports SettingsVideoGenCard for configuring AI explainer video generation model routing (Agent CLI / API, e.g. Astra 6.3), aspect ratio, duration, resolution/FPS, TTS voiceover & bilingual subtitles, and creative style diversity
+ * [INPUT]: VideoChoices 选择制作方式、创作自由度和主副语言。SIP_ACCENT from "../utils/tokens", nsh primitives, Input from "nsh/base", sipApi, appStore (unifiedSettings, notify), videoArtifacts presets, Icons, SipButton
+ * [OUTPUT]: 配置制作模式、模型、画幅、时长、配音和字幕。保存与伴读栏共用的风格提示。
  * [POS]: Mounted inside SettingsAiPanel and SettingsAiScenarios right below SettingsImageGenCard
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,16 +10,21 @@ import { sipApi } from "../api/client";
 import { notify, unifiedSettings } from "../store/appStore";
 import { SIP_ACCENT } from "../utils/tokens";
 import {
+  DEFAULT_PRODUCTION_MODE,
+  EXPLORATION_MODES,
+  PRODUCTION_MODES,
+  readVideoDefaultsFromSettings,
+  type Exploration,
+  type ProductionMode,
+  type VideoLanguage,
   VIDEO_ASPECT_RATIOS,
-  VIDEO_CREATIVE_STYLES,
   VIDEO_DURATION_PRESETS,
   type VideoAspectRatio,
   type VideoQuality,
 } from "../utils/videoArtifacts";
 import { Clapperboard, Ico, Volume2 } from "./Icons";
 import { SipButton } from "./SipButton";
-
-const SECONDARY_LANGS = ["English", "日本語", "한국어", "Français"] as const;
+import { VideoChoice, VideoLanguages, VideoStylePicker } from "./VideoChoices";
 
 export function SettingsVideoGenCard() {
   const sub = computed(() => (unifiedSettings()?.subcast ?? {}) as Record<string, unknown>);
@@ -38,13 +43,16 @@ export function SettingsVideoGenCard() {
   const videoProvider = signal("");
   const videoModel = signal("");
   const aspectRatio = signal<VideoAspectRatio>("9:16");
-  const quality = signal<VideoQuality>("720p");
+  const quality = signal<VideoQuality>("1080p");
+  const productionMode = signal<ProductionMode>(DEFAULT_PRODUCTION_MODE);
+  const exploration = signal<Exploration>("auto");
   const fps = signal<24 | 30>(24);
   const durationSec = signal(0);
   const enableTts = signal(true);
   const showSubtitles = signal(true);
   const bilingualSubtitles = signal(true);
-  const secondaryLang = signal("English");
+  const primaryLang = signal<VideoLanguage>("zh");
+  const secondaryLang = signal<VideoLanguage>("en");
   const creativeStyle = signal("auto");
   const enableKeyArt = signal(true);
   const enableVlmCritique = signal(true);
@@ -57,30 +65,23 @@ export function SettingsVideoGenCard() {
     const s = sub();
     if (hydrated || !unifiedSettings()) return;
     hydrated = true;
-    videoProvider.set(typeof s.videoProvider === "string" ? s.videoProvider : "");
-    videoModel.set(typeof s.videoModel === "string" ? s.videoModel : "");
-    const r = typeof s.videoAspectRatio === "string" ? s.videoAspectRatio : "9:16";
-    aspectRatio.set(r === "3:4" || r === "16:9" || r === "1:1" ? r : "9:16");
-    quality.set(s.videoQuality === "1080p" ? "1080p" : "720p");
-    fps.set(s.videoFps === 30 ? 30 : 24);
-    if (typeof s.videoDurationSec === "number" && Number.isFinite(s.videoDurationSec)) {
-      durationSec.set(s.videoDurationSec <= 0 ? 0 : s.videoDurationSec);
-    }
-    enableTts.set(typeof s.videoEnableTts === "boolean" ? s.videoEnableTts : true);
-    showSubtitles.set(typeof s.videoShowSubtitles === "boolean" ? s.videoShowSubtitles : true);
-    bilingualSubtitles.set(
-      typeof s.videoBilingualSubtitles === "boolean" ? s.videoBilingualSubtitles : true
-    );
-    if (typeof s.videoSecondaryLang === "string" && s.videoSecondaryLang.trim()) {
-      secondaryLang.set(s.videoSecondaryLang.trim());
-    }
-    if (typeof s.videoCreativeStyle === "string" && s.videoCreativeStyle.trim()) {
-      creativeStyle.set(s.videoCreativeStyle.trim());
-    }
-    enableKeyArt.set(typeof s.videoEnableKeyArt === "boolean" ? s.videoEnableKeyArt : true);
-    enableVlmCritique.set(
-      typeof s.videoEnableVlmCritique === "boolean" ? s.videoEnableVlmCritique : true
-    );
+    const defaults = readVideoDefaultsFromSettings(s);
+    videoProvider.set(defaults.providerId ?? "");
+    videoModel.set(defaults.model ?? "");
+    aspectRatio.set(defaults.aspectRatio);
+    quality.set(defaults.quality);
+    productionMode.set(defaults.productionMode);
+    exploration.set(defaults.exploration);
+    fps.set(defaults.fps);
+    durationSec.set(defaults.durationSec);
+    enableTts.set(defaults.enableTts);
+    showSubtitles.set(defaults.showSubtitles);
+    bilingualSubtitles.set(defaults.bilingualSubtitles);
+    primaryLang.set(defaults.primaryLang);
+    secondaryLang.set(defaults.secondaryLang);
+    creativeStyle.set(defaults.creativeHint);
+    enableKeyArt.set(defaults.enableKeyArt ?? true);
+    enableVlmCritique.set(defaults.enableVlmCritique ?? true);
   });
 
   const activeTtsSummary = computed(() => {
@@ -101,6 +102,9 @@ export function SettingsVideoGenCard() {
         videoModel: videoModel().trim(),
         videoAspectRatio: aspectRatio(),
         videoQuality: quality(),
+        videoProductionMode: productionMode(),
+        videoExploration: exploration(),
+        videoPrimaryLang: primaryLang(),
         videoFps: fps(),
         videoDurationSec: durationSec(),
         videoEnableTts: enableTts(),
@@ -129,17 +133,27 @@ export function SettingsVideoGenCard() {
         <View class="flex-row items-center gap-2">
           <Ico icon={Clapperboard} size={15} class={SIP_ACCENT.icon} />
           <Text class="text-[14px] font-semibold text-foreground">
-            AI 讲解视频生成（纯客户端 MP4）
+            AI 讲解视频生成
           </Text>
         </View>
         <Text class="text-[11px] text-muted-foreground">
-          HTML/SVG 自由创意舞台 · 原生硬件编码 · 可直接转发小红书/微信
+          本机输出 MP4 · 联网搜索逐次开启
         </Text>
       </View>
 
+      <View class="flex-row gap-2">
+        <VideoChoice label="默认制作" items={PRODUCTION_MODES}
+          selected={productionMode} onSelect={(value) => productionMode.set(value)} />
+        <VideoChoice label="创作自由度" items={EXPLORATION_MODES}
+          selected={exploration} onSelect={(value) => exploration.set(value)} />
+      </View>
+      <Text class="text-[11px] text-muted-foreground">
+        {PRODUCTION_MODES.find((item) => item.id === productionMode())?.hint}
+      </Text>
+
       {/* 模型路由 */}
       <View class="gap-2">
-        <Text class="text-[12px] font-medium text-foreground">创意导演与舞台模型</Text>
+        <Text class="text-[12px] font-medium text-foreground">视频生成模型</Text>
         <View class="flex-row flex-wrap gap-1.5">
           <View
             role="button"
@@ -186,7 +200,7 @@ export function SettingsVideoGenCard() {
               <Input
                 value={videoModel()}
                 onChange={(e) => videoModel.set(e.value)}
-                placeholder="留空则使用该服务默认模型（如 Astra 6.3）"
+                placeholder="留空使用默认模型"
                 class="text-[12px] text-foreground"
               />
             </View>
@@ -284,9 +298,14 @@ export function SettingsVideoGenCard() {
             <Text class="text-[12px] font-medium text-foreground">配音与双语字幕</Text>
           </View>
           <Text class="text-[11px] text-muted-foreground">
-            {`复用朗读语音：${activeTtsSummary()}`}
+            {primaryLang() === "zh" ? `朗读语音 · ${activeTtsSummary()}` : "自动匹配音色"}
           </Text>
         </View>
+        <VideoLanguages
+          primary={primaryLang} secondary={secondaryLang} above
+          bilingual={() => showSubtitles() && bilingualSubtitles()} voice={enableTts}
+          onChange={(value) => { primaryLang.set(value.primaryLang); secondaryLang.set(value.secondaryLang); }}
+        />
         <View class="flex-row flex-wrap items-center gap-2">
           <View
             role="button"
@@ -299,7 +318,7 @@ export function SettingsVideoGenCard() {
             onPress={() => enableTts.set(!enableTts())}
           >
             <Text class="text-[12px] font-medium text-foreground">
-              {enableTts() ? "✓ 开启 TTS 配音" : "静音模式（仅动效+文字）"}
+              {enableTts() ? "✓ 开启配音" : "静音模式"}
             </Text>
           </View>
           <View
@@ -328,28 +347,11 @@ export function SettingsVideoGenCard() {
               onPress={() => bilingualSubtitles.set(!bilingualSubtitles())}
             >
               <Text class="text-[12px] font-medium text-foreground">
-                {bilingualSubtitles() ? "✓ 双语字幕" : "仅中文单语字幕"}
+                {bilingualSubtitles() ? "✓ 双语字幕" : "仅主语言字幕"}
               </Text>
             </View>
           </If>
-          <If when={showSubtitles() && bilingualSubtitles()}>
-            <View class="flex-row items-center gap-1">
-              {SECONDARY_LANGS.map((lang) => (
-                <View
-                  role="button"
-                  style={{ cursor: "pointer" }}
-                  class={
-                    secondaryLang() === lang
-                      ? "px-2 py-1 rounded-md border border-primary/50 bg-primary/10 active:opacity-75"
-                      : "px-2 py-1 rounded-md border border-border/60 bg-secondary/25 hover:bg-secondary/50 active:opacity-75"
-                  }
-                  onPress={() => secondaryLang.set(lang)}
-                >
-                  <Text class="text-[11px] text-foreground">{lang}</Text>
-                </View>
-              ))}
-            </View>
-          </If>
+
           <View
             role="button"
             style={{ cursor: "pointer" }}
@@ -361,7 +363,7 @@ export function SettingsVideoGenCard() {
             onPress={() => enableKeyArt.set(!enableKeyArt())}
           >
             <Text class="text-[12px] font-medium text-foreground">
-              {enableKeyArt() ? "✓ 核心镜 AI 原创主视觉插画" : "仅使用纯代码 SVG/原图"}
+              {enableKeyArt() ? "✓ AI 生成插画" : "不生成插画"}
             </Text>
           </View>
           <View
@@ -375,7 +377,7 @@ export function SettingsVideoGenCard() {
             onPress={() => enableVlmCritique.set(!enableVlmCritique())}
           >
             <Text class="text-[12px] font-medium text-foreground">
-              {enableVlmCritique() ? "✓ 离屏接触表 AI 视觉审稿" : "关闭视觉审稿（仅 DOM 体检）"}
+              {enableVlmCritique() ? "✓ AI 视觉审稿" : "不调用视觉审稿模型"}
             </Text>
           </View>
         </View>
@@ -384,24 +386,9 @@ export function SettingsVideoGenCard() {
       {/* 默认创意策略 */}
       <View class="gap-1.5 pt-2 border-t border-border/50">
         <Text class="text-[12px] font-medium text-foreground">
-          默认创意与叙事策略（每次自动规避最近 5 条重复套路）
+          默认导演提示
         </Text>
-        <View class="flex-row flex-wrap gap-1.5">
-          {VIDEO_CREATIVE_STYLES.map((st) => (
-            <View
-              role="button"
-              style={{ cursor: "pointer" }}
-              class={
-                creativeStyle() === st.id
-                  ? "px-2.5 py-1.5 rounded-lg border border-primary/50 bg-primary/10 active:opacity-75"
-                  : "px-2.5 py-1.5 rounded-lg border border-border/70 bg-secondary/30 hover:bg-secondary/60 active:opacity-75"
-              }
-              onPress={() => creativeStyle.set(st.id)}
-            >
-              <Text class="text-[12px] font-medium text-foreground">{st.label}</Text>
-            </View>
-          ))}
-        </View>
+        <VideoStylePicker above selected={creativeStyle} onSelect={(hint) => creativeStyle.set(hint)} />
       </View>
 
       <View class="flex-row items-center justify-end gap-2 pt-1">

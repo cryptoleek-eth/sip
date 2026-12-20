@@ -10,6 +10,8 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
+import { createPdfjsPatchPlugin } from "./pdfjs-patch-plugin.mjs";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const qiaomuReaderRoot = path.resolve(repoRoot, "..", "qiaomu-reader");
@@ -30,6 +32,7 @@ await esbuild.build({
   minify: true,
   outfile: path.join(outDir, "book-engine.js"),
   nodePaths: [qiaomuNodeModules],
+  plugins: [createPdfjsPatchPlugin()],
   define: {
     "process.env.NODE_ENV": '"production"',
   },

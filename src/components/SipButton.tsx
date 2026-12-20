@@ -1,7 +1,7 @@
 /**
  * [INPUT]: SIP_ACCENT 提供品牌橙。depends on nsh primitives (Text, View), Icons (Check, Ico), SipArt (SipSpinner), and SipTooltip
  * [OUTPUT]: exports SipButton enforcing universal 5-state interaction feedback (hover, active press, pointer cursor, 60fps SipSpinner loading lock, danger variant, inline done state, and optional custom SipTooltip) with zero layout jitter
- * [POS]: Shared interactive button primitive across Settings, Discover, Reader, and Media panels
+ * [POS]: 设置、发现、阅读与媒体共用按钮。仅在进入加载期后计时和复位。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { activeThemePalette, SIP_ACCENT } from "../utils/tokens";
@@ -75,14 +75,14 @@ const SIZE_CLASS: Record<SipButtonSize, { box: string; text: string; ico: number
   md: { box: "rounded-xl px-3.5 py-2 gap-1.5", text: "text-[12px]", ico: 13 },
 };
 
-function variantClasses(v: SipButtonVariant, inactive: boolean): {
+function variantClasses(v: SipButtonVariant, inactive: boolean, isHardDisabled: boolean): {
   box: string;
   text: string;
   ico: string;
   spinnerColor: string;
   spinnerTrack: string;
 } {
-  const interactive = inactive ? "opacity-75" : "active:opacity-70";
+  const interactive = isHardDisabled ? "opacity-45" : inactive ? "opacity-80" : "active:opacity-70";
   const pal = activeThemePalette(colorScheme());
   switch (v) {
     case "primary":
@@ -179,8 +179,9 @@ export function SipButton(props: SipButtonProps) {
           }, 1000);
         }
       }
-    } else {
+    } else if (startedAt !== 0) {
       stopTimer();
+      startedAt = 0;
       loadingElapsedMs.set(-1);
     }
   });
@@ -215,6 +216,7 @@ export function SipButton(props: SipButtonProps) {
     if (isDone() && props.doneLabel) return props.doneLabel;
     return typeof props.label === "function" ? props.label() : props.label;
   };
+  const hasLabel = () => resolvedLabel().trim().length > 0;
   const resolvedA11yLabel = () => {
     if (props.accessibilityLabel) {
       return typeof props.accessibilityLabel === "function"
@@ -223,7 +225,8 @@ export function SipButton(props: SipButtonProps) {
     }
     return resolvedLabel();
   };
-  const styleSet = () => variantClasses(resolvedVariant(), isDisabled());
+  const isHardDisabled = () => !isLoading() && Boolean(props.disabled?.());
+  const styleSet = () => variantClasses(resolvedVariant(), isDisabled(), isHardDisabled());
 
   return (
     <View
@@ -251,6 +254,7 @@ export function SipButton(props: SipButtonProps) {
       class={`flex-row items-center justify-center ${sz.box} ${styleSet().box}`}
       style={{
         flexShrink: 0,
+        ...(hasLabel() ? {} : { gap: 0 }),
         ...(props.fixedWidth ? { width: props.fixedWidth } : {}),
         ...(props.minWidth ? { minWidth: props.minWidth } : {}),
         cursor: isDisabled() ? "not-allowed" : "pointer",
@@ -277,12 +281,14 @@ export function SipButton(props: SipButtonProps) {
           trackColor={styleSet().spinnerTrack}
         />
       </If>
-      <Text
-        class={`${sz.text} ${styleSet().text}`}
-        style={loadingPhase() === "slow" ? { fontVariant: ["tabular-nums"] } : undefined}
-      >
-        {resolvedLabel()}
-      </Text>
+      <If when={hasLabel()}>
+        <Text
+          class={`${sz.text} ${styleSet().text}`}
+          style={loadingPhase() === "slow" ? { fontVariant: ["tabular-nums"] } : undefined}
+        >
+          {resolvedLabel()}
+        </Text>
+      </If>
     </View>
   );
 }

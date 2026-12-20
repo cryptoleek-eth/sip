@@ -1,7 +1,7 @@
 /**
- * [INPUT]: SubCast 的 SQLite 译文缓存、Google 短文本翻译和指定的翻译模型。
+ * [INPUT]: SubCast 的 SQLite 译文缓存、分片工具、免费翻译和指定模型。
  * [OUTPUT]: translate 按需返回漫步标题和摘要的中文译文；translate_lines_batch、translate_paragraphs 与 translate_titles_with_llm 提供 AI 优先+Google 兜底的批量翻译（适配本机 CLI Agent 冷启动与推理超时预算），允许单项成功。
- * [POS]: 只接收当前条目的预览。与信息流共用标题缓存，不启动字幕或全文任务。
+ * [POS]: 漫步、文章和评论共用。逐片缓存，齐全后按原段落交付。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::state::SipState;
@@ -12,7 +12,7 @@ use subcast_core::{
     ctx::{CoreCtx, NoopSink},
     db, llm,
     model::{Segment, short_hash},
-    ops, settings,
+    ops, settings, translate::{self as core_translate, LineParts, request_groups},
 };
 use tokio::time::timeout;
 
@@ -277,6 +277,9 @@ async fn translate_paragraphs_with_llm(
     if lines.is_empty() {
         return Some(Vec::new());
     }
+    if llm::needs_numbered_translation(&provider.provider) {
+        return core_translate::translate_numbered(ctx, &provider.provider, lines, "zh-CN", &NoopSink).await.ok();
+    }
     let req_id = format!("bilingual-{}", short_hash(&lines.join("|"), 12));
     let ctx_header = match (author.trim().is_empty(), title.trim().is_empty()) {
         (false, false) => format!("上下文参考：作者 {author} · 标题「{title}」\n"),
@@ -374,6 +377,13 @@ pub(crate) async fn translate_titles_with_llm(
 ) -> Option<Vec<String>> {
     if titles.is_empty() {
         return Some(Vec::new());
+    }
+    if llm::needs_numbered_translation(&provider.provider)
+        || (llm::is_hosted_index_translate(&provider.provider)
+            && (titles.len() > core_translate::INDEX_TRANSLATE_BATCH_ITEMS
+                || titles.iter().map(|s| s.chars().count()).sum::<usize>() > core_translate::INDEX_TRANSLATE_BATCH_CHARS))
+    {
+        return core_translate::translate_numbered(ctx, &provider.provider, titles, "zh-CN", &NoopSink).await.ok();
     }
     let req_id = format!("titles-{}", short_hash(&titles.join("|"), 12));
     let system_prompt = "你是资深科技与人文媒体双语编辑，请将输入数组中的每一条外文播客/视频/文章标题翻译为自然、准确、简洁的简体中文标题：\n\
@@ -481,17 +491,17 @@ pub(crate) async fn translate_lines_batch(
     let prefer_ai = ai_provider.is_some();
     let precision = state.rss_read().get_sip_settings().bilingual_translate_style == "precision";
 
-    let mut results: Vec<Option<String>> = vec![None; raw_list.len()];
+    let hosted = ai_provider.as_ref().is_some_and(|p| llm::is_hosted_index_translate(&p.provider));
+    let chars = if hosted { core_translate::INDEX_TRANSLATE_BATCH_CHARS } else { 2400 };
+    let parts = LineParts::new(raw_list, chars);
+    let mut results: Vec<Option<String>> = vec![None; parts.texts.len()];
     let mut pending: Vec<(usize, String)> = Vec::new();
     let mut used_engine = "cache".to_string();
 
     {
         let conn = ctx.db.lock();
-        for (idx, text) in raw_list.iter().enumerate() {
-            let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.chars().count() > 2400 {
-                continue;
-            }
+        for (idx, text) in parts.texts.iter().enumerate() {
+            let trimmed = text.as_str();
             if !force {
                 let hit = if prefer_ai {
                     db::tr_get(&conn, &ai_cache_key(trimmed, precision))
@@ -522,10 +532,16 @@ pub(crate) async fn translate_lines_batch(
             let ai_is_cli = ai_provider
                 .as_ref()
                 .is_some_and(|p| p.provider.protocol == "cli");
-            for chunk in pending.clone().chunks(10) {
-                let lines: Vec<String> = chunk.iter().map(|(_, s)| s.clone()).collect();
+            let texts: Vec<String> = pending.iter().map(|(_, text)| text.clone()).collect();
+            let batch_chars = if engine == Model { chars } else { 10 * chars };
+            let mut offset = 0;
+            for lines in request_groups(&texts, 10, batch_chars) {
+                let chunk = &pending[offset..offset + lines.len()];
+                offset += lines.len();
                 let limit = if engine == Google {
                     20
+                } else if hosted {
+                    15
                 } else if ai_is_cli {
                     95
                 } else {
@@ -534,19 +550,19 @@ pub(crate) async fn translate_lines_batch(
                 let result = timeout(Duration::from_secs(limit), async {
                     if engine == Model {
                         if let Some(ref prov) = ai_provider {
-                            translate_paragraphs_with_llm(ctx, prov, title, author, &lines, precision).await
+                            translate_paragraphs_with_llm(ctx, prov, title, author, lines, precision).await
                         } else {
                             None
                         }
                     } else {
-                        ops::translate_texts(ctx, &lines, Some("zh-CN")).await.ok()
+                        ops::translate_texts(ctx, lines, Some("zh-CN")).await.ok()
                     }
                 })
                 .await;
                 let Ok(Some(translated)) = result else {
                     continue;
                 };
-                used_engine = if engine == Model { "model" } else { "google" }.to_string();
+                used_engine = if engine == Model { "model" } else { "free" }.to_string();
                 let conn = ctx.db.lock();
                 for ((idx, original), zh) in chunk.iter().zip(translated) {
                     let clean_zh = zh.trim();
@@ -565,7 +581,7 @@ pub(crate) async fn translate_lines_batch(
         }
     }
 
-    (results, used_engine)
+    (parts.restore(&results, "zh-CN"), used_engine)
 }
 
 /// Batch paragraph translation endpoint for automatic immersive bilingual reading.

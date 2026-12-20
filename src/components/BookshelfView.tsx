@@ -6,6 +6,7 @@
  */
 import { Popup, popupAnchor } from "./Popup";
 import { SIP_ACCENT } from "../utils/tokens";
+import { t } from "../utils/i18n";
 import { Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
 import { WeReadSettings } from "./WeReadSettings";
 import { Input } from "nsh/base";
@@ -64,6 +65,7 @@ import { SIP_BACKDROP, SIP_LAYOUT } from "../utils/tokens";
 import { SipSpinner } from "./SipArt";
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
+import { SipTooltip } from "./SipTooltip";
 import { WebDavSettings } from "./WebDavSettings";
 import { WeReadShelfPanel } from "./WeReadShelfPanel";
 
@@ -114,7 +116,15 @@ function ShelfContent(props: { onDiscover: () => void }) {
   let lastClose=escapeDismissTick();
   effect(()=>{
     const tick=escapeDismissTick();
-    if(tick!==lastClose){lastClose=tick;options.set(false);}
+    if(tick!==lastClose){
+      lastClose=tick;
+      options.set(false);
+      importMenuOpen.set(false);
+      pathImportOpen.set(false);
+      searchOpen.set(false);
+      editingBook.set(null);
+      confirmDeleteBook.set(null);
+    }
   });
   const width=signal(1100);
   const selectedId=signal("");
@@ -304,6 +314,8 @@ function ShelfContent(props: { onDiscover: () => void }) {
             testID="shelf-sidebar-toggle"
             onPress={() => sidebarVisible.update((v) => !v)}
             role="button"
+            accessibilityLabel={sidebarVisible() ? "收起侧栏" : "展开侧栏"}
+            tooltip={<SipTooltip label={() => (sidebarVisible() ? "收起侧栏" : "展开侧栏")} />}
             style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
             class="items-center justify-center rounded-md hover:bg-accent active:opacity-75"
           >
@@ -315,49 +327,49 @@ function ShelfContent(props: { onDiscover: () => void }) {
           </View>
           <If
             when={hasWeReadShelf()}
-            else={<Text class="text-[12px] text-muted-foreground">本地书架 ({books().length})</Text>}
+            else={<Text class="text-[14.5px] font-semibold text-foreground">{`${t("bookshelf.localShelf")} (${books().length})`}</Text>}
           >
             <View class="flex-row items-center gap-0.5 rounded-lg bg-muted p-0.5">
               <View
                 testID="bookshelf-tab-local"
                 onPress={() => shelfTab.set("local")}
                 role="button"
-                style={{ cursor: "pointer" }}
+                style={{ cursor: "pointer", height: 24 }}
                 class={
                   shelfTab() === "local"
-                    ? "rounded-md bg-white dark:bg-[#2A2825] px-2.5 py-0.5"
-                    : "rounded-md px-2.5 py-0.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                    ? "justify-center rounded-md bg-background px-2.5 shadow-xs"
+                    : "justify-center rounded-md px-2.5 hover:bg-background/50 active:opacity-75"
                 }
               >
                 <Text
                   class={
                     shelfTab() === "local"
                       ? "text-[11.5px] font-medium text-foreground"
-                      : "text-[11.5px] text-muted-foreground"
+                      : "text-[11.5px] font-medium text-muted-foreground"
                   }
                 >
-                  本地书架 ({books().length})
+                  {`${t("bookshelf.localShelf")} (${books().length})`}
                 </Text>
               </View>
               <View
                 testID="bookshelf-tab-weread"
                 onPress={() => shelfTab.set("weread")}
                 role="button"
-                style={{ cursor: "pointer" }}
+                style={{ cursor: "pointer", height: 24 }}
                 class={
                   shelfTab() === "weread"
-                    ? "rounded-md bg-white dark:bg-[#2A2825] px-2.5 py-0.5"
-                    : "rounded-md px-2.5 py-0.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.05]"
+                    ? "justify-center rounded-md bg-background px-2.5 shadow-xs"
+                    : "justify-center rounded-md px-2.5 hover:bg-background/50 active:opacity-75"
                 }
               >
                 <Text
                   class={
                     shelfTab() === "weread"
                       ? "text-[11.5px] font-medium text-foreground"
-                      : "text-[11.5px] text-muted-foreground"
+                      : "text-[11.5px] font-medium text-muted-foreground"
                   }
                 >
-                  微信读书 ({weReadBooks().length})
+                  {`${t("bookshelf.weread")} (${weReadBooks().length})`}
                 </Text>
               </View>
             </View>
@@ -378,6 +390,18 @@ function ShelfContent(props: { onDiscover: () => void }) {
               }}
               onContextMenu={() => webDavModalOpen.set(true)}
               role="button"
+              accessibilityLabel="书籍云同步"
+              tooltip={
+                <SipTooltip
+                  label={() =>
+                    webDavStatus()?.config.lastSyncError
+                      ? `云同步异常：${webDavStatus()?.config.lastSyncError}（点击打开设置）`
+                      : webDavSyncing()
+                        ? "正在同步书库…"
+                        : "点击同步书库（右键打开云同步设置）"
+                  }
+                />
+              }
               style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
               class="items-center justify-center rounded-md relative hover:bg-accent active:opacity-75"
             >
@@ -389,16 +413,16 @@ function ShelfContent(props: { onDiscover: () => void }) {
                     size={14}
                     class={
                       webDavStatus()?.config.lastSyncError
-                        ? "text-[#C44234] dark:text-[#F08074]"
+                        ? "text-red-600 dark:text-red-400"
                         : "text-muted-foreground"
                     }
                   />
                 }
               >
-                <SipSpinner size={13} color="#E96F1A" />
+                <SipSpinner size={13} color={SIP_ACCENT.mark} />
               </If>
               <If when={Boolean(webDavStatus()?.config.lastSyncError) && !webDavSyncing()}>
-                <View class="w-1.5 h-1.5 rounded-full bg-[#C44234] absolute top-1 right-1" />
+                <View class="w-1.5 h-1.5 rounded-full bg-red-600 dark:bg-red-400 absolute top-1 right-1" />
               </If>
             </View>
           </If>
@@ -411,6 +435,8 @@ function ShelfContent(props: { onDiscover: () => void }) {
                 testID="bookshelf-search-btn"
                 onPress={() => searchOpen.set(true)}
                 role="button"
+                accessibilityLabel="搜索书架"
+                tooltip={<SipTooltip label="搜索书架" />}
                 style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
                 class="items-center justify-center rounded-md hover:bg-accent active:opacity-75"
               >
@@ -425,7 +451,7 @@ function ShelfContent(props: { onDiscover: () => void }) {
                   autoFocus
                   onChange={(e) => { const v = e.value; query.set(v) }}
                   placeholder={shelfTab()==="local"?"搜书名、作者或格式…":"搜书名、作者或分类…"}
-                  class="h-7 rounded-lg bg-[#F5F4F1] dark:bg-[#1B1A18] border border-border px-2.5 text-[12px] text-foreground"
+                  class="h-7 rounded-lg bg-muted border border-border px-2.5 text-[12px] text-foreground"
                 />
               </View>
               <View
@@ -434,6 +460,8 @@ function ShelfContent(props: { onDiscover: () => void }) {
                   searchOpen.set(false);
                 }}
                 role="button"
+                accessibilityLabel="清除搜索"
+                tooltip={<SipTooltip label="清除搜索" />}
                 style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
                 class="items-center justify-center rounded-md hover:bg-accent active:opacity-75"
               >
@@ -471,6 +499,8 @@ function ShelfContent(props: { onDiscover: () => void }) {
               testID="bookshelf-import-more-btn"
               onPress={() => importMenuOpen.update((v) => !v)}
               role="button"
+              accessibilityLabel="更多导入选项"
+              tooltip={<SipTooltip label="更多导入与同步选项" disabled={importMenuOpen} />}
               style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
               class={
                 importMenuOpen()
@@ -632,12 +662,20 @@ function ShelfContent(props: { onDiscover: () => void }) {
       {/* Optional Path / Link-Mode Import Strip */}
       <If when={pathImportOpen()}>
         <View class="px-6 py-3 bg-muted/45 border-b border-border flex-row items-center gap-3">
+          <SipButton
+            label="浏览文件…"
+            icon={FolderOpen}
+            size="sm"
+            variant="secondary"
+            loading={() => importing()}
+            onPress={() => void handleImportPicker()}
+          />
           <View class="flex-1">
             <Input
               value={localPathInput()}
               onChange={(e) => { const v = e.value; localPathInput.set(v) }}
               onSubmit={() => void handleImportLocalPath()}
-              placeholder="粘贴本地 EPUB / PDF / MOBI / AZW3 / FB2 / CBZ / MD / TXT / HTML 文件路径…"
+              placeholder="粘贴本地电子书文件路径…"
               class="h-8 rounded-lg bg-card border border-border px-3 text-[12.5px] text-foreground"
             />
           </View>
@@ -733,7 +771,7 @@ function ShelfContent(props: { onDiscover: () => void }) {
       <If
         when={shelfTab() === "weread" && hasWeReadShelf()}
         else={
-          <LocalShelfPanel width={width} selectedId={selectedId} query={query} formatFilter={formatFilter} viewMode={viewMode}
+          <LocalShelfPanel width={width} selectedId={selectedId} query={query} onClearQuery={() => query.set("")} formatFilter={formatFilter} viewMode={viewMode}
             onDiscover={discover} handleImportPicker={() => handleImportPicker()} openBookContextMenu={openBookContextMenu}/>
         }
       >
@@ -847,10 +885,10 @@ function ShelfContent(props: { onDiscover: () => void }) {
               </View>
             </If>
             <View class="flex-row justify-end gap-2 mt-1">
-              <SipButton label="取消" variant="secondary" onPress={() => confirmDeleteBook.set(null)} />
+              <SipButton label="取消" variant="ghost" onPress={() => confirmDeleteBook.set(null)} />
               <SipButton
                 label="确认移除"
-                variant="accent"
+                variant="danger"
                 onPress={() => {
                   const b = confirmDeleteBook();
                   if (b) void removeBookFromLibrary(b.id, deleteFileToo());

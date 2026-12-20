@@ -4,14 +4,15 @@
  * [POS]: 发现、订阅设置和侧栏共用本地文件夹流程。确认添加后才读取正文。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { Scroll, signal, Text, View } from "nsh";
+import { Clipboard, openUrl, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
   addLocalFolder, editLocalFolder, notify, obsidianSources, selectChannel, unmountObsidianSource,
 } from "../store/appStore";
 import type { ObsidianSource, SuggestedFolder } from "../types";
-import { FolderOpen, FolderPlus, Plus } from "./Icons";
+import { Check, Copy, ExternalLink, FolderOpen, FolderPlus, Plus } from "./Icons";
+import { QIAOMU_CLIPPER_STORE_URL } from "./SettingsClipperCard";
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
 
@@ -146,7 +147,7 @@ export function LocalFolderDialog() {
           <Text class={hint}>文章将从 Sip 移除。已保存的划线和电脑上的文件会保留。</Text>
         </If>
         <If when={!path()}>
-          <Text class={hint}>选择保存 Markdown 文章或笔记的文件夹，例如乔木剪藏的保存位置。支持添加多个仓库或子目录，Sip 会自动读取其中的文章和划线。</Text>
+          <Text class={hint}>选择本地 Markdown 文件夹或 Obsidian 仓库，支持添加多个。</Text>
           <If when={obsidianSources().length > 0}>
             <View class="rounded-lg bg-muted/60 px-3 py-1.5">
               <Text class="text-[11.5px] text-muted-foreground">
@@ -189,13 +190,13 @@ export function LocalFolderDialog() {
             </View>
           </View>
           <If when={!editing()}>
-            <Text class={hint}>包含子文件夹。Sip 只读取文件，划线和笔记保存在 Sip 中。</Text>
+            <Text class={hint}>含子文件夹；仅读取文件，笔记保存在 Sip。</Text>
           </If>
           <If when={editing()}>
             <View class={row}>
               <View class="flex-1 gap-1">
                 <Text class={title}>将笔记写入原文件</Text>
-                <Text class={hint}>开启后，划线、笔记和阅读状态会写入 Markdown 文件。</Text>
+                <Text class={hint}>开启后，划线与阅读状态会同步写回 Markdown。</Text>
               </View>
               <SipButton size="xs" label={()=>write()?"已开启":"已关闭"} variant={()=>write()?"primary":"secondary"} onPress={()=>write.update(v=>!v)}/>
             </View>
@@ -212,6 +213,30 @@ export function SettingsObsidianSection(props:{compact?:boolean}={}) {
   const clipFolderPath = signal("");
   const clipIsDefault = signal(true);
   const savingClipFolder = signal(false);
+  const copyingConnectCode = signal(false);
+  const copiedConnectCode = signal(false);
+
+  async function copyClipperConnectCode() {
+    if (copyingConnectCode()) return;
+    copyingConnectCode.set(true);
+    try {
+      const st = await sipApi.getMcpStatus();
+      if (!st.running || !st.port || !st.token) {
+        notify("本地连接服务未就绪，请稍后重试", "error");
+        return;
+      }
+      const bridgeUrl = `http://127.0.0.1:${st.port}`;
+      const code = `sip://connect?url=${encodeURIComponent(bridgeUrl)}&token=${encodeURIComponent(st.token)}`;
+      await Clipboard.write({ text: code });
+      copiedConnectCode.set(true);
+      notify("已复制连接码，去 Chrome 乔木剪藏「设置 → Sip · 细品」粘贴即可");
+      setTimeout(() => copiedConnectCode.set(false), 2200);
+    } catch (e) {
+      notify(`复制连接码失败：${String(e)}`, "error");
+    } finally {
+      copyingConnectCode.set(false);
+    }
+  }
 
   if (!props.compact) {
     void sipApi.getClipFolder().then((res) => {
@@ -293,11 +318,37 @@ export function SettingsObsidianSection(props:{compact?:boolean}={}) {
             />
           </View>
         </View>
+        <View class="flex-row items-center gap-3 pb-2.5 border-b border-border">
+          <View class="flex-1 min-w-0 gap-1">
+            <Text class={title}>连接乔木剪藏 Chrome 扩展</Text>
+            <Text class={hint}>安装扩展后自动连接本机 Sip，手动配对可复制连接码。</Text>
+          </View>
+          <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
+            <SipButton
+              testID="clipper-obsidian-store-btn"
+              label="去 Chrome 商店安装"
+              size="xs"
+              variant="ghost"
+              icon={ExternalLink}
+              onPress={() => void openUrl(QIAOMU_CLIPPER_STORE_URL)}
+            />
+            <SipButton
+              testID="clipper-copy-connect-code"
+              label={() => (copiedConnectCode() ? "已复制连接码" : "复制连接码")}
+              loadingLabel="读取中…"
+              loading={copyingConnectCode}
+              size="xs"
+              variant={() => (copiedConnectCode() ? "success" : "secondary")}
+              icon={copiedConnectCode() ? Check : Copy}
+              onPress={() => void copyClipperConnectCode()}
+            />
+          </View>
+        </View>
       </If>
       <View class="flex-row items-center gap-2">
         <View class="flex-1 gap-1">
           <Text class={title}>本地文件夹</Text>
-          <If when={!props.compact}><Text class={hint}>支持添加多个 Obsidian 仓库或本地 Markdown 文件夹，可在左侧「本地文件夹」随时新增。</Text></If>
+          <If when={!props.compact}><Text class={hint}>支持同时订阅多个仓库或子目录，可在左侧随时添加。</Text></If>
         </View>
         <SipButton label="添加文件夹" testID="folder-add" icon={Plus} variant="secondary" onPress={()=>showFolderDialog()} />
       </View>

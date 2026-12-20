@@ -271,7 +271,7 @@ export function ShadowingBar(props: {
     <If when={shadowMode()}>
       <View
         testID="shadowing-bar"
-        class="mx-2 mb-1.5 rounded-xl border border-border bg-card p-3 gap-2.5"
+        class="border-b border-border bg-sip-dot/8 px-3 py-2 gap-2"
       >
         {/* Header Row: Mode + Engine Badge + Session Stats */}
         <View class="flex-row flex-wrap items-center justify-between gap-2">
@@ -319,7 +319,10 @@ export function ShadowingBar(props: {
           </View>
 
           <If when={sessionStats().count > 0}>
-            <Text class="text-[11px] font-medium text-muted-foreground tabular-nums">
+            <Text
+              class="text-[11px] font-medium text-muted-foreground"
+              style={{ fontVariant: ["tabular-nums"] }}
+            >
               已练 {sessionStats().count} 句 · 均分 {sessionStats().avgPct}%
             </Text>
           </If>

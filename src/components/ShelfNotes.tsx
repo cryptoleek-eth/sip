@@ -249,10 +249,11 @@ export function ShelfNotes(p: {
               role="button"
               testID="shelf-close"
               onPress={p.close}
+              accessibilityLabel="关闭书摘"
               style={{ cursor: "pointer" }}
-              class="p-1 rounded hover:bg-black/[0.05]"
+              class="p-1 rounded hover:bg-accent active:opacity-75"
             >
-              <Ico icon={X} size={14} class="text-[#88837C]" />
+              <Ico icon={X} size={14} class="text-muted-foreground" />
             </View>
           </View>
           <View class="flex-row gap-4 items-center">
@@ -305,7 +306,7 @@ export function ShelfNotes(p: {
               ? "flex-1 bg-[#F9F5EB] dark:bg-[#221E19]"
               : prefs().articlePaper === "mist"
                 ? "flex-1 bg-[#F4F5F6] dark:bg-[#1E2124]"
-                : "flex-1 bg-white dark:bg-[#161514]"
+                : "flex-1 bg-background"
           }
         >
           <If when={p.popular}>
@@ -339,7 +340,7 @@ export function ShelfNotes(p: {
                   when={!busy() && !error() && popular().length > 0}
                   else={
                     <View class="p-5 gap-2 items-center">
-                      <Text class="text-[12px] text-[#837E76]">
+                      <Text class="text-[12px] text-muted-foreground">
                         {busy() ? "正在读取热门划线…" : error() || "暂无热门划线"}
                       </Text>
                       <If when={error()}>
@@ -372,11 +373,13 @@ export function ShelfNotes(p: {
                 </If>
               }
             >
-              <Text class="px-4 py-2 text-[11px] text-[#807B74]">
+              <Text class="px-4 py-2 text-[11px] text-muted-foreground">
                 {directoryBusy() ? "正在读取目录…" : directoryError() || "全书和每章分别按热度展示，最多 20 条。"}
               </Text>
               <If when={directoryError()}>
-                <SipButton size="xs" label="重新获取" onPress={showChapters} />
+                <View class="px-4 pb-2 items-start">
+                  <SipButton size="xs" label="重新获取" onPress={showChapters} />
+                </View>
               </If>
               <List
                 class="flex-1"

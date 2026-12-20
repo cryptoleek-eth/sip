@@ -21,7 +21,15 @@ pub fn list_highlights(
     kind: Option<&str>,
     query: Option<&str>,
 ) -> Result<Value> {
-    let items = state.rss_read().list_highlights(kind, query)?;
+    let db = state.rss_read();
+    let mut items = if kind == Some("doc_note") {
+        Vec::new()
+    } else {
+        db.list_highlights(kind, query)?
+    };
+    let mut doc_notes = db.list_article_doc_notes_as_highlights(kind, query, 200)?;
+    items.append(&mut doc_notes);
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(json!({ "highlights": items }))
 }
 
@@ -138,9 +146,26 @@ pub fn add_highlight(state: &SipState, payload: &Value) -> Result<Value> {
 }
 
 pub fn update_highlight_note(state: &SipState, id: &str, note: &str) -> Result<Value> {
+    let trimmed = note.trim();
+    if let Some(article_id) = id.strip_prefix("docnote:") {
+        state.rss_db.lock().upsert_article_meta(
+            article_id,
+            None,
+            None,
+            Some(trimmed),
+            None,
+            None,
+            None,
+        )?;
+        state.update_preview_article_meta(article_id, None, Some(trimmed), None);
+        if !article_id.is_empty() {
+            let _ = crate::obsidian_source::writeback_article_to_obsidian(state, article_id);
+        }
+        return Ok(json!({ "ok": true }));
+    }
     let existing = state.rss_db.lock().get_highlight(id)?;
     let source_id = existing.as_ref().map(|h| h.source_id.clone()).unwrap_or_default();
-    state.rss_db.lock().update_highlight_note(id, note.trim())?;
+    state.rss_db.lock().update_highlight_note(id, trimmed)?;
     if existing.as_ref().is_some_and(|h| h.source_kind == "book") {
         state.book_db.lock().mark_sync_dirty();
     }
@@ -151,6 +176,22 @@ pub fn update_highlight_note(state: &SipState, id: &str, note: &str) -> Result<V
 }
 
 pub fn delete_highlight(state: &SipState, id: &str) -> Result<Value> {
+    if let Some(article_id) = id.strip_prefix("docnote:") {
+        state.rss_db.lock().upsert_article_meta(
+            article_id,
+            None,
+            None,
+            Some(""),
+            None,
+            None,
+            None,
+        )?;
+        state.update_preview_article_meta(article_id, None, Some(""), None);
+        if !article_id.is_empty() {
+            let _ = crate::obsidian_source::writeback_article_to_obsidian(state, article_id);
+        }
+        return Ok(json!({ "ok": true }));
+    }
     let existing = state.rss_db.lock().get_highlight(id)?;
     let source_id = existing.as_ref().map(|h| h.source_id.clone()).unwrap_or_default();
     state.rss_db.lock().delete_highlight(id)?;
@@ -181,12 +222,30 @@ pub fn delete_highlight(state: &SipState, id: &str) -> Result<Value> {
 }
 
 pub fn export_highlights_markdown(state: &SipState) -> Result<Value> {
-    let items = state.rss_db.lock().list_highlights(None, None)?;
-    let mut md = String::from("# Sip · 细品金句笔记库\n\n");
+    let (mut items, mut doc_notes) = {
+        let db = state.rss_db.lock();
+        (
+            db.list_highlights(None, None)?,
+            db.list_article_doc_notes_as_highlights(None, None, 500)?,
+        )
+    };
+    items.append(&mut doc_notes);
+    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    let mut md = String::from("# Sip · 细品笔记库\n\n");
     for h in items {
+        let is_doc_note = h.id.starts_with("docnote:");
         md.push_str(&format!("## {}\n", h.source_title));
         if !h.source_author.is_empty() {
             md.push_str(&format!("- 来源：{}\n", h.source_author));
+        }
+        if !h.tags.is_empty() {
+            let tag_line = h
+                .tags
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            md.push_str(&format!("- 标签：{tag_line}\n"));
         }
         if !h.time_label.is_empty() {
             md.push_str(&format!("- 时间点：`{}`\n", h.time_label));
@@ -195,15 +254,22 @@ pub fn export_highlights_markdown(state: &SipState) -> Result<Value> {
             md.push_str(&format!("- 链接：{}\n", h.source_url));
         }
         md.push('\n');
-        if !h.quote_orig.is_empty() {
-            md.push_str(&format!("> {}\n", h.quote_orig.replace('\n', "\n> ")));
-        }
-        if !h.quote_zh.is_empty() {
-            md.push_str(&format!(">\n> {}\n", h.quote_zh.replace('\n', "\n> ")));
-        }
-        let (_, clean_note) = crate::rss_db::clean_highlight_color_and_note(&h.color, &h.note);
-        if !clean_note.is_empty() {
-            md.push_str(&format!("\n**思考笔记**：{}\n", clean_note));
+        if is_doc_note && h.quote_orig.is_empty() {
+            md.push_str("### 整篇笔记\n\n");
+            if !h.note.trim().is_empty() {
+                md.push_str(&format!("{}\n", h.note.trim()));
+            }
+        } else {
+            if !h.quote_orig.is_empty() {
+                md.push_str(&format!("> {}\n", h.quote_orig.replace('\n', "\n> ")));
+            }
+            if !h.quote_zh.is_empty() {
+                md.push_str(&format!(">\n> {}\n", h.quote_zh.replace('\n', "\n> ")));
+            }
+            let (_, clean_note) = crate::rss_db::clean_highlight_color_and_note(&h.color, &h.note);
+            if !clean_note.is_empty() {
+                md.push_str(&format!("\n**思考笔记**：{}\n", clean_note));
+            }
         }
         md.push_str("\n---\n\n");
     }

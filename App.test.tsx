@@ -1,6 +1,6 @@
 /**
- * [INPUT]: depends on open/expect/test from "nsh/test" and App.tsx / tests/Subscriptions.tsx, PixelFriends scene data, Hacker Books 完整或示例快照、相对模块定位的 EPUB、resolveFontFamily
- * [OUTPUT]: 检查侧栏和阅读设置中的选文工具位置。 验证启动直达阅读、四季指南翻页、快捷键、发现入口与弹层拦截、本机字体选择弹窗与搜索。full end-to-end headless verification of Sip (细品): WeChat channel sync, Tw93 RSS discovery/subscribe, SubCast companion panel underline tabs (字幕/导读/问答), Aa in-video bilingual overlay settings, 书架内发现与返回、draggable Splitters, zero-reload Fullscreen toggle, Knowledge Studio, MCP 安装指引、自动导入与 Cmd+K
+ * [INPUT]: 中文界面断言指定 zh-CN。depends on open/expect/test from "nsh/test" and App.tsx / tests/Subscriptions.tsx, PixelFriends scene data, Hacker Books 完整或示例快照、相对模块定位的 EPUB、resolveFontFamily
+ * [OUTPUT]: 检查含精读或仅含速览的简报及再次进入。验证 macOS 关窗与重开。检查侧栏和阅读设置中的选文工具位置。 验证启动直达阅读、四季指南翻页、快捷键、发现入口与弹层拦截、本机字体选择弹窗与搜索。full end-to-end headless verification of Sip (细品): WeChat channel sync, Tw93 RSS discovery/subscribe, SubCast companion panel underline tabs (字幕/导读/问答), Aa in-video bilingual overlay settings, 书架内发现与返回、draggable Splitters, zero-reload Fullscreen toggle, Knowledge Studio, MCP 安装指引、自动导入与 Cmd+K
  * [POS]: Automated regression suite run via `nsh test`
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -68,9 +68,9 @@ test("Sip (细品) E2E 1: Icon-Only Sidebar Chrome, WeChat Channel & Full-Page D
   await app.press("text:探索发现");
   await app.waitFor("id:discover-view");
   await app.waitFor("id:discover-folder");
-  await app.waitFor("text:乔木精选推荐栏目");
+  await app.waitFor("text:乔木精选 · 栏目");
   await app.waitFor("text:视频与播客精选");
-  await app.waitFor("text:潮流周刊 · Tw93");
+  await app.waitFor("text:潮流周刊 · Tw93 >> nth=0");
 
   // 4. Search "lex" -> MUST run SubCast live+curated search (NEVER fail with tls handshake eof!)
   await app.type("id:discover-search-input", "lex");
@@ -86,8 +86,8 @@ test("Sip (细品) E2E 1: Icon-Only Sidebar Chrome, WeChat Channel & Full-Page D
 
   // 6. Preview Tw93 RSS feed directly before subscribing
   await app.press("id:discover-tab-overview");
-  await app.waitFor("text:潮流周刊 · Tw93");
-  await app.press("text:潮流周刊 · Tw93");
+  await app.waitFor("text:潮流周刊 · Tw93 >> nth=0");
+  await app.press("text:潮流周刊 · Tw93 >> nth=0");
   await app.waitFor("id:discover-preview-panel");
   await app.waitFor("text:返回探索发现");
   await app.press("id:preview-back-btn");
@@ -95,7 +95,7 @@ test("Sip (细品) E2E 1: Icon-Only Sidebar Chrome, WeChat Channel & Full-Page D
 });
 
 test("Sip (细品) E2E 2: SubCast Underline Tabs, Aa In-Video Bilingual Overlay, Draggable Splitters, Fullscreen, Knowledge Studio & Cmd+K", async () => {
-  using app = await open("./tests/Subscriptions.tsx");
+  using app = await open("./tests/Subscriptions.tsx", { locale: "zh-CN" });
   await app.setViewport(1380, 860);
 
   await app.waitFor("id:sidebar-all-subs");
@@ -158,7 +158,7 @@ test("Sip (细品) E2E 2: SubCast Underline Tabs, Aa In-Video Bilingual Overlay,
   await app.waitFor("id:settings-nav-ai");
   await app.press("id:settings-nav-appearance");
   await app.waitFor("text:侧栏与书房栏目");
-  await app.waitFor("text:「知识本」显示「生词本」标签页");
+  await app.waitFor("text:「知识本」显示「生词本」");
   expect(app.shows("text:显示「稍后再读」")).toBe(false);
   await app.press("id:settings-nav-reading");
   await app.waitFor("text:双语对照与划词翻译");
@@ -207,7 +207,7 @@ test("Sip (细品) E2E 2: SubCast Underline Tabs, Aa In-Video Bilingual Overlay,
   await app.waitFor("text:一键网络诊断");
 
   await app.press("id:settings-nav-about");
-  await app.waitFor("text:检查增量更新");
+  await app.waitFor("text:检查更新");
   expect(app.shows("text:关注公众号")).toBe(true);
   expect(app.shows("text:请我喝杯咖啡")).toBe(true);
   expect(app.shows("text:使用指南")).toBe(true);
@@ -247,7 +247,7 @@ test("Sip (细品) E2E 2: SubCast Underline Tabs, Aa In-Video Bilingual Overlay,
   await app.press("id:onboarding-chapter-2");
   await app.waitFor("text:离线转写");
   await app.press("id:onboarding-skip-btn");
-  await app.waitFor("text:检查增量更新");
+  await app.waitFor("text:检查更新");
 
   // Open Knowledge Hub views via Sidebar「知识本」tabs (if visible) or Cmd+K (always accessible)
   if (app.shows("id:sidebar-knowledge-btn")) {
@@ -271,8 +271,8 @@ test("Sip (细品) E2E 2: SubCast Underline Tabs, Aa In-Video Bilingual Overlay,
     await app.press("id:knowledge-tab-vocab");
   } else {
     await app.press("id:sidebar-cmd-btn");
-    await app.waitFor("text:打开生词本与间隔复习闪卡");
-    await app.press("text:打开生词本与间隔复习闪卡");
+    await app.waitFor("text:生词与闪卡");
+    await app.press("text:生词与闪卡");
   }
   await app.waitFor("id:vocab-view");
   await app.press("id:vocab-export-btn");
@@ -280,11 +280,13 @@ test("Sip (细品) E2E 2: SubCast Underline Tabs, Aa In-Video Bilingual Overlay,
   await app.press("id:popup-dismiss");
 
   await app.press("id:sidebar-cmd-btn");
-  await app.waitFor("text:前往精选栏目（收件箱）");
+  await app.waitFor("text:精选栏目");
+  await app.type("id:command-input", "> memory");
+  await app.waitFor("text:编辑 AI 阅读记忆");
 });
 
 test("Sip (细品) E2E 3: Ebook Bookshelf (6 Starter Books), BookReader HUD/Inspector/Aa, Discover Books, Highlights Book Filter, Vocab AnkiConnect & Settings Books", async () => {
-  using app = await open("./App.tsx", { platform: "macos" });
+  using app = await open("./App.tsx", { platform: "macos", locale: "zh-CN" });
   await app.setViewport(1380, 860);
 
   // 1. Open Bookshelf from Sidebar and verify 6 bundled public-domain starter EPUBs + Finder Drop Zone + Split Import Menu
@@ -301,11 +303,15 @@ test("Sip (细品) E2E 3: Ebook Bookshelf (6 Starter Books), BookReader HUD/Insp
   await app.keyboard.press("escape");
   expect(app.shows("id:popup-content")).toBe(false);
 
-  // 1b. Open "今日细品" (Daily Briefing 3+10 + More Recommendations), verify 3+10 renders and cache-hit re-entry never deadlocks
+  // 首次同步可能只有速览。确认有实际内容，再验证缓存命中后的再次进入。
+  async function waitForBriefingContent() {
+    await app.waitFor("id:briefing-masthead-video");
+    expect(app.shows("text:必精读") || app.shows("text:速览摘要")).toBe(true);
+  }
   await app.press("text:今日细品");
   await app.waitFor("id:for-you-view");
   await app.waitFor("text:重新编排");
-  await app.waitFor("text:必精读");
+  await waitForBriefingContent();
   await app.press("text:更多推荐");
   await app.waitFor("text:换一批");
   expect(app.shows("text:全部精选")).toBe(true);
@@ -314,7 +320,7 @@ test("Sip (细品) E2E 3: Ebook Bookshelf (6 Starter Books), BookReader HUD/Insp
   await app.press("text:换一批");
   await app.waitFor("text:全部精选");
   await app.press("text:每日简报");
-  await app.waitFor("text:必精读");
+  await waitForBriefingContent();
   await app.press("text:电子书架");
   await app.waitFor("text:道德经");
 
@@ -386,8 +392,8 @@ test("Sip (细品) E2E 3: Ebook Bookshelf (6 Starter Books), BookReader HUD/Insp
     await app.press("id:knowledge-tab-vocab");
   } else {
     await app.press("id:sidebar-cmd-btn");
-    await app.waitFor("text:打开生词本与间隔复习闪卡");
-    await app.press("text:打开生词本与间隔复习闪卡");
+    await app.waitFor("text:生词与闪卡");
+    await app.press("text:生词与闪卡");
   }
   await app.waitFor("id:vocab-export-btn");
   await app.press("id:vocab-export-btn");
@@ -460,7 +466,7 @@ test("四季指南在小窗口直达博客、节目、书目和探索首页", as
   await app.waitFor("id:sidebar-add-btn");
   for (const [tab, chapter, target] of [
     ["blogs", "1", "id:discover-blogs-tab"], ["media", "0", "id:discover-media-tab"],
-    ["books", "2", "text:Hacker Books 榜单"], ["overview", "3", "text:乔木精选推荐栏目"],
+    ["books", "2", "text:Hacker Books 榜单"], ["overview", "3", "text:乔木精选 · 栏目"],
   ]) {
     await app.keyboard.press("mod+,");
     await app.waitFor("id:settings-nav-about");
@@ -472,5 +478,18 @@ test("四季指南在小窗口直达博客、节目、书目和探索首页", as
     await app.press(tab === "overview" ? "id:onboarding-next" : "id:guide-open-" + tab);
     await app.waitFor(target);
     expect(app.shows("id:onboarding-overlay")).toBe(false);
+  }
+});
+
+test("macOS 反复关窗并从 Dock 重开同一主窗口", async () => {
+  using app = await open("./App.tsx", { platform: "macos", locale: "zh-CN" });
+  const main = app.window("main");
+  for (let i = 0; i < 2; i++) {
+    await main.pressClose();
+    expect(main.state()?.visible).toBe(false);
+    await app.reopen();
+    expect(main.state()?.visible).toBe(true);
+    expect(main.state()?.focused).toBe(true);
+    expect(app.windowIds().join(",")).toBe("main");
   }
 });

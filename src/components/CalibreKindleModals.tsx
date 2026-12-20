@@ -4,7 +4,7 @@
  * [POS]: Desktop power-tool modals mounted globally inside SipShell
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { effect, Scroll, signal, Text, View } from "nsh";
+import { effect, Picker, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import { loadHighlights, notify } from "../store/appStore";
@@ -108,7 +108,7 @@ export function CalibreImportModal() {
                 <Input
                   value={libPath()}
                   onChange={(e) => { const v = e.value; libPath.set(v) }}
-                  placeholder="本机 Calibre 书库路径（如 ~/Calibre Library）"
+                  placeholder="Calibre 书库路径（如 ~/Calibre Library）"
                   class="h-8 rounded-lg border border-border bg-card px-3 text-[12px] text-foreground"
                 />
               </View>
@@ -126,7 +126,7 @@ export function CalibreImportModal() {
                   value={query()}
                   onChange={(e) => { const v = e.value; query.set(v) }}
                   onSubmit={() => void runSearch()}
-                  placeholder="搜书名、作者或语法 title: / author: / tag: / format: …"
+                  placeholder="搜书名、作者或标签…"
                   class="h-8 rounded-lg border border-border bg-card px-3 text-[12.5px] text-foreground"
                 />
               </View>
@@ -290,7 +290,7 @@ export function KindleSendModal() {
         width={580}
         height={620}
         maxWidth="92%"
-        title="Kindle / KOReader 无线传书与双向同步"
+        title="Kindle 无线传书与同步"
         bodyClass="p-0 flex-1 flex-col overflow-hidden"
         closeDisabled={kindleBusy}
         onClose={() => kindleModalBookId.set(null)}
@@ -416,7 +416,7 @@ export function KindleSendModal() {
                 <Input
                   value={cfg().host}
                   onChange={(e) => { const v = e.value; cfg.update((c) => ({ ...c, host: v })) }}
-                  placeholder="Kindle 局域网 IP（如 192.168.1.88）"
+                  placeholder="Kindle IP（如 192.168.1.88）"
                   class="h-9 rounded-lg border border-border bg-sidebar px-3 text-[12.5px] text-foreground"
                 />
               </View>
@@ -536,24 +536,72 @@ export function KindleSendModal() {
               </If>
             </View>
 
-            {/* Optional Local My Clippings.txt Direct Import */}
-            <View class="flex-row items-center gap-2 pt-0.5">
-              <View class="flex-1">
+            {/* Picker-First Kindle Clippings.txt / Notebook HTML Import */}
+            <View class="flex-row items-center gap-2 pt-0.5 flex-wrap">
+              <SipButton
+                label="选择 Clippings / 笔记 HTML…"
+                loading={() => importingClippings()}
+                icon={FolderOpen}
+                size="xs"
+                variant="secondary"
+                onPress={async () => {
+                  const picked = await Picker.pickFiles({
+                    multiple: false,
+                    maxSize: 20 * 1024 * 1024,
+                    filters: [{ name: "Kindle 剪贴与笔记", extensions: ["txt", "html", "htm"] }],
+                  }).catch(() => []);
+                  const first = picked[0];
+                  if (!first || first.status !== "read" || !first.file) return;
+                  importingClippings.set(true);
+                  statusMsg.set(null);
+                  try {
+                    const buf = await first.file.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let bin = "";
+                    for (let i = 0; i < bytes.length; i += 0x8000) {
+                      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                    }
+                    const res = await sipApi.runLibraryImport({
+                      fileName: first.file.name || "My Clippings.txt",
+                      base64: btoa(bin),
+                    });
+                    await loadHighlights();
+                    statusTone.set("ok");
+                    const matchedArts = res.matchedArticles?.length
+                      ? ` · 匹配文章 ${res.matchedArticles.length} 篇`
+                      : "";
+                    const matchedBks = res.matchedBooks?.length
+                      ? ` · 匹配书籍 ${res.matchedBooks.length} 本`
+                      : "";
+                    statusMsg.set(
+                      `✓ 已导入 ${res.highlightsAdded} 条划线（跳过重复 ${res.highlightsSkipped}）${matchedBks}${matchedArts}`
+                    );
+                    notify(`已导入 ${res.highlightsAdded} 条 Kindle 划线`);
+                  } catch (e) {
+                    statusTone.set("err");
+                    statusMsg.set(String(e));
+                  } finally {
+                    importingClippings.set(false);
+                  }
+                }}
+              />
+              <View class="flex-1 min-w-[160px]">
                 <Input
                   value={clippingsPath()}
                   onChange={(e) => {
                     const v = e.value;
                     clippingsPath.set(v);
                   }}
-                  placeholder="或粘贴本机 My Clippings.txt 路径直接导入划线…"
+                  placeholder="或粘贴 My Clippings.txt / HTML 路径…"
                   class="h-8 rounded-lg border border-border bg-card px-2.5 text-[11.5px] text-foreground"
                 />
               </View>
               <SipButton
-                label="导入 Clippings"
+                label="按路径导入"
                 loading={() => importingClippings()}
                 size="xs"
-                variant="secondary"
+                variant="ghost"
+                disabled={() => !clippingsPath().trim()}
                 onPress={() => void runPullSync("clippingsPath")}
               />
             </View>

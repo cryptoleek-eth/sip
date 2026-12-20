@@ -1,37 +1,55 @@
 /**
- * [INPUT]: study 保存待播队列。Popup 在根层显示菜单。SipTooltip 提供自定义图标悬停提示。SIP_ACCENT 提供品牌橙。PlatformIcon、SocialAvatar、extractArticleThumbnail、extractArticleMediaFlags 与 dedupeSocialSummary 渲染统一平台品牌图标、媒体微标、摘要去重与多级缩略图。depends on nsh primitives, Input from "nsh/base", appStore signals/actions, formatters, Lucide icons, SipEmptyState, SipSpinner
- * [OUTPUT]: 文章/动态/收藏/X书签与音视频节目列表统一采用原生虚拟 `<List>` 按视口绘制，滚到底部无感加载下一页（`loadOlderArticles` / `loadOlderEpisodes`），动态条目以矢量品牌图标、媒体微标、去重摘要、兼容紧凑/舒适模式的缩略图与轻文本附件呈现，仅在聚合「全部动态」顶栏轻量化展示发现博主按钮；Hacker News 频道展示点数/评论热度排序。exports StreamList quiet Readwise-style triage column with custom icon tooltips, self-evident view customization drawer, and conditional filter bar
+ * [INPUT]: listedUnreadIds 为菜单数量与操作提供同一范围。appStore 提供 visibleArticles 和 clearStreamSearch。study 保存待播队列。Popup 在根层显示菜单。SipTooltip 提供自定义图标悬停提示。SIP_ACCENT 提供品牌橙。MediaStreamDialogs 提供统一样式的音视频链接导入、单集重命名与本地删除弹窗。PlatformIcon、SocialAvatar、extractArticleThumbnail、extractArticleMediaFlags、resolveSocialMediaUrl 与 dedupeSocialSummary 渲染统一平台品牌图标、媒体微标、防盗链封面代理、摘要去重与多级缩略图。depends on nsh primitives, Input from "nsh/base", appStore signals/actions, formatters, Lucide icons, SipEmptyState, SipSpinner
+ * [OUTPUT]: 仅在目标条目离开视口时滚动。回车立即查找，清空后保留输入焦点。文章/动态/收藏/X书签与音视频节目列表统一采用原生虚拟 `<List>` 按视口绘制，滚到底部无感加载下一页（`loadOlderArticles` / `loadOlderEpisodes`），动态条目以矢量品牌图标、媒体微标、去重摘要、兼容紧凑/舒适模式的缩略图与轻文本附件呈现，仅在聚合「全部动态」顶栏轻量化展示发现博主按钮；「链接导入 / 本地文件」将轻量 `+ 导入` 入口收口至顶栏并将链接平台筛选条与动态/书签芯片样式统一，音视频单集封面按视/音比例自适应并经 `resolveSocialMediaUrl` 代理与图标兜底；二级工具栏极简呈现排序分段（`最新 | 推荐` 或 Hacker News `默认 | 高分 | 热议`）、条数与筛选漏斗 Popover（收口未读/收藏/有划线/有字幕/仅原创及一键重置）。exports StreamList quiet Readwise-style triage column with custom icon tooltips, self-evident view customization drawer, and minimalist sort + filter popover bar
  * [POS]: Middle column of SipShell providing calm scannable reading/listening triage with progressive disclosure
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import {enqueue,upNext} from "../store/study";
 import { Popup, popupAnchor } from "./Popup";
 import { SIP_ACCENT } from "../utils/tokens";
-import { cleanup, computed, effect, Image, List, openUrl, Scroll, signal, Text, View } from "nsh";
+import { t } from "../utils/i18n";
+import { cleanup, computed, effect, Image, type InputRef, List, type ListRef, openUrl, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import {
   activeChannel,
   articles,
+  clearStreamSearch,
+  closeStreamSearch,
+  visibleArticles,
+  deleteMediaEpisodeById,
   episodes,
   escapeDismissTick,
+  feedbackStreamArticle,
   groupIndex,
+  hnSort,
+  importLocalMediaViaPicker,
   isEffectiveMediaView,
   isUnifiedStreamChannel,
   loadCurrentStream,
   loadOlderArticles,
+  listedUnreadIds,
   markCurrentAllRead,
   moreArticles,
+  muteSourceForRecommendation,
+  notify,
   openArticle,
   openDiscoverPage,
   openEpisode, loadOlderEpisodes, moreEpisodes, pagingArticles, pagingEpisodes,
   openSettingsPage,
+  queueArticleImpressions,
+  registerStreamSearchTimerClearer,
+  relocateLocalMediaViaPicker,
+  renameMediaEpisodeById,
+  rerankRecommendedStream,
+  revealLocalMediaById,
   searchOpen,
   searchQuery,
   selectChannel,
   selectedArticleId,
   selectedEpisodeId,
   setStreamModality,
+  setStreamSortMode,
   sidebarVisible,
   sipSettings,
   socialFeeds,
@@ -40,12 +58,16 @@ import {
   streamFilter,
   streamLoading,
   streamModality,
+  streamSortMode,
   streamWidth,
   subscribedShows,
+  subscribeSmart,
+  supportsRecommendedSort,
+  retranslateTitles,
   translatedTitles,
   updateSipTypography,
 } from "../store/appStore";
-import type { StreamModality } from "../types";
+import type { MediaEpisode, StreamModality } from "../types";
 import { formatDuration, formatRelativeTime, isEpisodeWatched } from "../utils/format";
 import {
   dedupeSocialSummary,
@@ -55,13 +77,27 @@ import {
   parseSocialMeta,
   PLATFORM_ORDER,
   platformBadgeMeta,
+  resolveSocialMediaUrl,
   stripLegacyQuotedTail,
 } from "../utils/socialMeta";
 import { PlatformIcon } from "./PlatformIcon";
 import { SocialAvatar } from "./SocialAvatar";
 import { SipTooltip } from "./SipTooltip";
+import { EpubMakerDialog } from "./EpubMakerDialog";
+import {
+  addEpubBasketItems,
+  clearEpubBasket,
+  epubBasketItems,
+  epubSelectMode,
+  exitEpubSelectMode,
+  isInEpubBasket,
+  openEpubMakerDialog,
+  startEpubSelectMode,
+  toggleEpubBasketItem,
+} from "../store/epubBasket";
 import { SIP_BACKDROP, SIP_LAYOUT } from "../utils/tokens";
 import {
+  BookOpen,
   Bookmark,
   Check,
   CheckCircle2,
@@ -81,25 +117,87 @@ import {
   Plus,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Subtitles,
   Tv,
   X,
 } from "./Icons";
 import { SipListSkeleton, SipSpinner } from "./SipArt";
+import { SipButton } from "./SipButton";
+import { MediaDeleteDialog, MediaLinkImportDialog, MediaRenameDialog } from "./MediaStreamDialogs";
 import { SipEmptyState } from "./SipEmptyState";
 import { xBookmarkCount, xDeleteDialogTarget, xFolders } from "../store/xBookmarks";
 
 export function StreamList() {
   const menuOpenAnchor = popupAnchor();
   const menuOpen = signal(false);
-  const hnSort = signal<"default" | "points" | "comments">("default");
+  const filterMenuAnchor = popupAnchor();
+  const filterMenuOpen = signal(false);
+  const linkPlatformFilter = signal<"all" | "youtube" | "bilibili" | "xiaoyuzhou" | "other">("all");
+  let articleListRef: ListRef | null = null;
+  let mediaListRef: ListRef | null = null;
+  const linkImportOpen = signal(false);
+  const linkImportUrl = signal("");
+  const linkImportBusy = signal(false);
+  const linkImportErr = signal<string | null>(null);
+  const renameTarget = signal<MediaEpisode | null>(null);
+  const renameDraft = signal("");
+  const renameBusy = signal(false);
+  const deleteTarget = signal<MediaEpisode | null>(null);
+  const deleteBusy = signal(false);
   let lastEscTick = escapeDismissTick();
+
+  const mediaCollection = computed(() => {
+    const ch = activeChannel();
+    return ch.mode === "media" ? (ch.collection ?? null) : null;
+  });
+
+  async function submitLinkImport() {
+    const raw = linkImportUrl().trim();
+    if (!raw || linkImportBusy()) return;
+    linkImportBusy.set(true);
+    linkImportErr.set(null);
+    try {
+      await subscribeSmart(raw, "media", undefined, true);
+      linkImportUrl.set("");
+      linkImportOpen.set(false);
+    } catch (e) {
+      linkImportErr.set(String(e));
+    } finally {
+      linkImportBusy.set(false);
+    }
+  }
+
+  async function submitRenameEpisode() {
+    const target = renameTarget();
+    if (!target || renameBusy()) return;
+    renameBusy.set(true);
+    try {
+      const ok = await renameMediaEpisodeById(target.id, renameDraft());
+      if (ok) renameTarget.set(null);
+    } finally {
+      renameBusy.set(false);
+    }
+  }
+
+  async function submitDeleteEpisode(deleteManagedFile: boolean) {
+    const target = deleteTarget();
+    if (!target || deleteBusy()) return;
+    deleteBusy.set(true);
+    try {
+      const ok = await deleteMediaEpisodeById(target.id, deleteManagedFile);
+      if (ok) deleteTarget.set(null);
+    } finally {
+      deleteBusy.set(false);
+    }
+  }
 
   effect(() => {
     const t = escapeDismissTick();
     if (t !== lastEscTick) {
       lastEscTick = t;
       menuOpen.set(false);
+      filterMenuOpen.set(false);
     }
   });
 
@@ -159,21 +257,61 @@ export function StreamList() {
     () => Boolean(activeHnFeed()) || (isSocial() && socialPlatformFilter() === "hn")
   );
 
-  let lastChannelKey = "";
+  let lastScrolledArtId: string | null = null;
+  let lastScrolledEpId: string | null = null;
+  let visibleArticleIds = new Set<string>();
+  let visibleEpisodeIds = new Set<string>();
+  let lastChannel: ReturnType<typeof activeChannel> | null = null;
   effect(() => {
     const ch = activeChannel();
-    const key = `${ch.mode}:${"feedId" in ch ? ch.feedId ?? "" : ""}:${"platform" in ch ? ch.platform ?? "" : ""}`;
-    if (key !== lastChannelKey) {
-      lastChannelKey = key;
+    if (ch !== lastChannel) {
+      lastChannel = ch;
+      lastScrolledArtId = lastScrolledEpId = null;
+      visibleArticleIds.clear();
+      visibleEpisodeIds.clear();
       hnSort.set("default");
+      linkPlatformFilter.set("all");
+      articleListRef?.scrollTo({ y: 0, animated: false });
+      mediaListRef?.scrollTo({ y: 0, animated: false });
     }
   });
 
+  let searchRef: InputRef | null = null;
   let streamSearchTimer: ReturnType<typeof setTimeout> | null = null;
-  cleanup(() => {
+  const clearStreamSearchTimer = () => {
     if (streamSearchTimer) {
       clearTimeout(streamSearchTimer);
       streamSearchTimer = null;
+    }
+  };
+  registerStreamSearchTimerClearer(clearStreamSearchTimer);
+  cleanup(() => {
+    clearStreamSearchTimer();
+    registerStreamSearchTimerClearer(null);
+  });
+
+  // 已经看得见的行不移动，连续按键时避开原生滚动动画排队。
+  effect(() => {
+    const id = selectedArticleId();
+    const list = visibleArticles();
+    if (!id || id === lastScrolledArtId) return;
+    const index = list.findIndex((article) => article.id === id);
+    if (index < 0 || !articleListRef) return;
+    lastScrolledArtId = id;
+    if (!visibleArticleIds.has(id)) {
+      articleListRef.scrollToIndex({ index, animated: false, viewPosition: 0.3 });
+    }
+  });
+
+  effect(() => {
+    const id = selectedEpisodeId();
+    const list = filteredEpisodes();
+    if (!id || id === lastScrolledEpId) return;
+    const index = list.findIndex((ep) => ep.id === id);
+    if (index < 0 || !mediaListRef) return;
+    lastScrolledEpId = id;
+    if (!visibleEpisodeIds.has(id)) {
+      mediaListRef.scrollToIndex({ index, animated: false, viewPosition: 0.3 });
     }
   });
 
@@ -195,47 +333,112 @@ export function StreamList() {
     return map;
   });
 
-  const visibleArticles = computed(() => {
-    const list = articles();
-    if (!isSocial()) return list;
-    const ch = activeChannel();
-    const channelPlat = ch.mode === "social" && !ch.feedId ? ch.platform : undefined;
-    const pf = channelPlat || socialPlatformFilter();
-    const originalOnly = Boolean(sipSettings().socialOriginalOnly);
-    const filtered = list.filter((a) => {
-      const m = parseSocialMeta(a.socialMetaJson);
-      if (pf && pf !== "all" && m?.platform !== pf) return false;
-      if (originalOnly && m?.isRepost) return false;
-      return true;
-    });
-    if (isHnView() && hnSort() !== "default") {
-      const sortBy = hnSort();
-      return [...filtered].sort((a, b) => {
-        const ma = parseSocialMeta(a.socialMetaJson);
-        const mb = parseSocialMeta(b.socialMetaJson);
-        if (sortBy === "points") return (mb?.likes ?? 0) - (ma?.likes ?? 0);
-        return (mb?.replies ?? 0) - (ma?.replies ?? 0);
-      });
-    }
-    return filtered;
-  });
-
   const showFilterRow = computed(() => {
     if (searchOpen()) return false;
     const m = activeChannel().mode;
     return m !== "bookmarks";
   });
 
-  const unreadArticleCount = computed(
-    () => articles().filter((a) => !a.isRead).length
+  const canRecommendSort = computed(
+    () =>
+      !isMedia() &&
+      !isHnView() &&
+      !searchOpen() &&
+      !searchQuery().trim() &&
+      supportsRecommendedSort(activeChannel())
   );
+
+  const reranking = signal(false);
+
+  function SortModeSegmented() {
+    return (
+      <View class="flex-row items-center gap-1">
+        <View class="flex-row items-center rounded-md bg-muted/75 p-0.5 border border-border/60">
+          <View
+            testID="stream-sort-latest"
+            role="button"
+            style={{ cursor: "pointer" }}
+            onPress={() => void setStreamSortMode("latest")}
+            class={
+              streamSortMode() === "latest"
+                ? "rounded px-1.5 py-0.5 bg-card border border-border/80"
+                : "rounded px-1.5 py-0.5 border border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06] active:opacity-75"
+            }
+          >
+            <Text
+              class={
+                streamSortMode() === "latest"
+                  ? "text-[10.5px] font-medium text-foreground"
+                  : "text-[10.5px] text-muted-foreground"
+              }
+            >
+              {t("stream.latest")}
+            </Text>
+          </View>
+          <View
+            testID="stream-sort-recommended"
+            role="button"
+            style={{ cursor: "pointer" }}
+            onPress={() => void setStreamSortMode("recommended")}
+            class={
+              streamSortMode() === "recommended"
+                ? "rounded px-1.5 py-0.5 bg-card border border-border/80"
+                : "rounded px-1.5 py-0.5 border border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06] active:opacity-75"
+            }
+          >
+            <Text
+              class={
+                streamSortMode() === "recommended"
+                  ? "text-[10.5px] font-medium text-sip-accent"
+                  : "text-[10.5px] text-muted-foreground"
+              }
+            >
+              {t("stream.recommended")}
+            </Text>
+          </View>
+        </View>
+        <If when={streamSortMode() === "recommended"}>
+          <View
+            testID="stream-sort-rerank"
+            role="button"
+            tooltip={<SipTooltip label={() => t("stream.rerankTooltip")} placement="bottom" />}
+            style={{ cursor: reranking() ? "default" : "pointer" }}
+            onPress={() => {
+              if (reranking()) return;
+              reranking.set(true);
+              void rerankRecommendedStream().finally(() => reranking.set(false));
+            }}
+            class={
+              reranking()
+                ? "rounded-md p-1 opacity-50"
+                : "rounded-md p-1 hover:bg-accent active:opacity-75"
+            }
+          >
+            <Ico icon={RefreshCw} size={11} class="text-muted-foreground" />
+          </View>
+        </If>
+      </View>
+    );
+  }
+
+  const unreadArticleCount = () => listedUnreadIds().length;
 
   const filteredEpisodes = computed(() => {
     const q = searchQuery().trim().toLowerCase();
     const f = streamFilter();
+    const col = mediaCollection();
+    const plat = linkPlatformFilter();
     return episodes().filter((ep) => {
       if (f === "transcribed" && !ep.hasTranscript) return false;
       if (f === "unread" && isEpisodeWatched(ep)) return false;
+      if (col === "link" && plat !== "all") {
+        const p = (ep.platform ?? "").toLowerCase();
+        if (plat === "other") {
+          if (p === "youtube" || p === "bilibili" || p === "xiaoyuzhou") return false;
+        } else if (p !== plat) {
+          return false;
+        }
+      }
       if (q) {
         const hay = `${ep.title} ${translatedTitles()[ep.id] ?? ""} ${ep.showTitle ?? ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -244,30 +447,76 @@ export function StreamList() {
     });
   });
 
-  function FilterPill(props: { id: "all" | "unread" | "bookmarked" | "transcribed" | "highlighted"; label: string }) {
+  const hasActiveFilter = computed(
+    () =>
+      streamFilter() !== "all" ||
+      (isSocial() && Boolean(sipSettings().socialOriginalOnly)) ||
+      (mediaCollection() === "link" && linkPlatformFilter() !== "all")
+  );
+
+  const activeFilterTooltip = computed(() => {
+    const parts: string[] = [];
+    const f = streamFilter();
+    if (f === "unread") parts.push(t("stream.unreadOnly"));
+    else if (f === "bookmarked") parts.push(t("stream.bookmarkedOnly"));
+    else if (f === "highlighted") parts.push(t("stream.withHighlights"));
+    else if (f === "transcribed") parts.push(t("stream.withSubtitles"));
+    if (isSocial() && sipSettings().socialOriginalOnly) parts.push(t("stream.originalOnly"));
+    if (mediaCollection() === "link" && linkPlatformFilter() !== "all") {
+      const platNames: Record<string, string> = {
+        youtube: "YouTube",
+        bilibili: t("stream.platformBilibili"),
+        xiaoyuzhou: t("stream.platformXiaoyuzhou"),
+        other: t("stream.platformOther"),
+      };
+      parts.push(platNames[linkPlatformFilter()] ?? linkPlatformFilter());
+    }
+    return parts.length > 0 ? t("stream.filterActive", { items: parts.join(" · ") }) : t("stream.filterList");
+  });
+
+  const streamCountText = computed(() =>
+    streamLoading()
+      ? t("stream.syncing")
+      : isMedia()
+        ? t("stream.episodesCount", { n: filteredEpisodes().length })
+        : isSocial()
+          ? t("stream.postsCount", { n: visibleArticles().length })
+          : t("stream.articlesCount", { n: visibleArticles().length })
+  );
+
+  function FilterMenuRow(props: {
+    id: "all" | "unread" | "bookmarked" | "transcribed" | "highlighted";
+    label: string;
+    testID?: string;
+  }) {
     const active = () => streamFilter() === props.id;
     return (
       <View
+        testID={props.testID}
         onPress={() => {
           streamFilter.set(props.id);
           if (!isMedia()) void loadCurrentStream(false);
         }}
         role="button"
+        style={{ cursor: "pointer" }}
         class={
           active()
-            ? "rounded-md bg-card border border-border px-2.5 py-0.5"
-            : "rounded-md border border-transparent px-2.5 py-0.5 hover:bg-accent"
+            ? "flex-row items-center justify-between rounded-md bg-muted/70 px-2 py-1.5"
+            : "flex-row items-center justify-between rounded-md px-2 py-1.5 hover:bg-accent active:opacity-75"
         }
       >
         <Text
           class={
             active()
-              ? "text-[11px] font-medium text-foreground"
-              : "text-[11px] text-muted-foreground"
+              ? "text-[12px] font-medium text-foreground"
+              : "text-[12px] text-foreground/90"
           }
         >
           {props.label}
         </Text>
+        <If when={active()}>
+          <Ico icon={Check} size={12} class={SIP_ACCENT.icon} />
+        </If>
       </View>
     );
   }
@@ -294,12 +543,40 @@ export function StreamList() {
             {activeChannel().label}
           </Text>
           <View class="flex-row items-center gap-0.5">
+            <If when={mediaCollection() === "link" || mediaCollection() === "local"}>
+              <View
+                testID="media-collection-import-btn"
+                onPress={() => {
+                  if (mediaCollection() === "local") {
+                    void importLocalMediaViaPicker("managed");
+                  } else {
+                    linkImportErr.set(null);
+                    linkImportOpen.set(true);
+                  }
+                }}
+                role="button"
+                tooltip={
+                  <SipTooltip
+                    label={() =>
+                      mediaCollection() === "local"
+                        ? t("stream.importLocalMediaTooltip")
+                        : t("stream.importUrlTooltip")
+                    }
+                  />
+                }
+                style={{ cursor: "pointer", height: 24 }}
+                class="flex-row items-center gap-1 rounded-md border border-border bg-card px-2 mr-1 hover:bg-accent active:opacity-75"
+              >
+                <Ico icon={Plus} size={12} class="text-foreground/80" />
+                <Text class="text-[11.5px] font-medium text-foreground">{t("stream.import")}</Text>
+              </View>
+            </If>
             <If when={isSocialAggregate()}>
               <View
                 testID="social-add-btn"
                 onPress={() => openDiscoverPage("social")}
                 role="button"
-                tooltip={<SipTooltip label="发现与订阅博主" />}
+                tooltip={<SipTooltip label={() => t("stream.discoverCreatorsTooltip")} />}
                 style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
                 class="items-center justify-center rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:opacity-75"
               >
@@ -312,11 +589,11 @@ export function StreamList() {
                 onPress={() => {
                   void updateSipTypography({ socialViewMode: "cards" });
                   if (activeChannel().mode !== "social") {
-                    void selectChannel({ mode: "social", label: "全部动态" });
+                    void selectChannel({ mode: "social", label: t("nav.allSocial") });
                   }
                 }}
                 role="button"
-                tooltip={<SipTooltip label="切换卡片速览" />}
+                tooltip={<SipTooltip label={() => t("stream.switchCardViewTooltip")} />}
                 style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
                 class="items-center justify-center rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:opacity-75"
               >
@@ -326,14 +603,17 @@ export function StreamList() {
             <View
               onPress={() => {
                 menuOpen.set(false);
-                searchOpen.update((v) => !v);
-                if (!searchOpen()) {
-                  searchQuery.set("");
-                  if (!isMedia()) void loadCurrentStream(false);
+                filterMenuOpen.set(false);
+                if (searchOpen()) {
+                  closeStreamSearch();
+                } else {
+                  searchOpen.set(true);
                 }
               }}
               role="button"
-              tooltip={<SipTooltip label={() => (searchOpen() ? "关闭搜索" : "搜索当前列表")} />}
+              testID="stream-search-toggle"
+              accessibilityLabel={searchOpen() ? t("stream.closeSearch") : t("stream.searchCurrentList")}
+              tooltip={<SipTooltip label={() => (searchOpen() ? t("stream.closeSearch") : t("stream.searchCurrentList"))} shortcut={() => searchOpen() ? "Esc" : isMedia() ? "/" : "Mod+F"} />}
               style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
               class="items-center justify-center rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:opacity-75"
             >
@@ -349,7 +629,7 @@ export function StreamList() {
                 void loadCurrentStream(true);
               }}
               role="button"
-              tooltip={<SipTooltip label={() => (streamLoading() ? "正在刷新…" : "刷新当前列表")} />}
+              tooltip={<SipTooltip label={() => (streamLoading() ? t("stream.refreshing") : t("stream.refreshCurrentList"))} />}
               style={{ cursor: streamLoading() ? "default" : "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
               class="items-center justify-center rounded-md hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:opacity-75"
             >
@@ -361,9 +641,12 @@ export function StreamList() {
               </If>
             </View>
             <View ref={menuOpenAnchor.ref} testID="stream-options"
-              onPress={() => menuOpen.update((v) => !v)}
+              onPress={() => {
+                filterMenuOpen.set(false);
+                menuOpen.update((v) => !v);
+              }}
               role="button"
-              tooltip={<SipTooltip label="列表视图与批量操作" disabled={menuOpen} />}
+              tooltip={<SipTooltip label={() => t("stream.listViewAndBatch")} disabled={menuOpen} />}
               style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
               class={
                 menuOpen()
@@ -384,29 +667,31 @@ export function StreamList() {
               style={{ width: 244 }}
             >
               <View class="flex-row items-center justify-between">
-                <Text class="text-[11px] text-muted-foreground">列表密度</Text>
+                <Text class="text-[11px] text-muted-foreground">{t("stream.listDensity")}</Text>
                 <View class="flex-row items-center gap-1 rounded-md bg-muted p-0.5">
                   <View
                     onPress={() => void updateSipTypography({ listDensity: "comfortable" })}
                     role="button"
+                    style={{ cursor: "pointer" }}
                     class={
                       !isCompact()
-                        ? "rounded bg-background px-2 py-0.5"
-                        : "rounded px-2 py-0.5"
+                        ? "rounded bg-background px-2 py-0.5 active:opacity-75"
+                        : "rounded px-2 py-0.5 hover:bg-background/60 active:opacity-75"
                     }
                   >
-                    <Text class="text-[11px] text-foreground">舒适</Text>
+                    <Text class="text-[11px] text-foreground">{t("stream.densityComfortable")}</Text>
                   </View>
                   <View
                     onPress={() => void updateSipTypography({ listDensity: "compact" })}
                     role="button"
+                    style={{ cursor: "pointer" }}
                     class={
                       isCompact()
-                        ? "rounded bg-background px-2 py-0.5"
-                        : "rounded px-2 py-0.5"
+                        ? "rounded bg-background px-2 py-0.5 active:opacity-75"
+                        : "rounded px-2 py-0.5 hover:bg-background/60 active:opacity-75"
                     }
                   >
-                    <Text class="text-[11px] text-foreground">紧凑</Text>
+                    <Text class="text-[11px] text-foreground">{t("stream.densityCompact")}</Text>
                   </View>
                 </View>
               </View>
@@ -417,9 +702,10 @@ export function StreamList() {
                     void updateSipTypography({ showThumbnails: !sipSettings().showThumbnails })
                   }
                   role="button"
-                  class="flex-1 flex-row items-center justify-between rounded-md border border-border px-2.5 py-1"
+                  style={{ cursor: "pointer" }}
+                  class="flex-1 flex-row items-center justify-between rounded-md border border-border px-2.5 py-1 hover:bg-accent active:opacity-75"
                 >
-                  <Text class="text-[11px] text-muted-foreground">封面缩略图</Text>
+                  <Text class="text-[11px] text-muted-foreground">{t("stream.coverThumbnails")}</Text>
                   <If when={sipSettings().showThumbnails}>
                     <Ico icon={Check} size={11} class={SIP_ACCENT.icon} />
                   </If>
@@ -429,9 +715,10 @@ export function StreamList() {
                     void updateSipTypography({ showSummary: !sipSettings().showSummary })
                   }
                   role="button"
-                  class="flex-1 flex-row items-center justify-between rounded-md border border-border px-2.5 py-1"
+                  style={{ cursor: "pointer" }}
+                  class="flex-1 flex-row items-center justify-between rounded-md border border-border px-2.5 py-1 hover:bg-accent active:opacity-75"
                 >
-                  <Text class="text-[11px] text-muted-foreground">文章摘要</Text>
+                  <Text class="text-[11px] text-muted-foreground">{t("stream.articleSummary")}</Text>
                   <If when={sipSettings().showSummary}>
                     <Ico icon={Check} size={11} class={SIP_ACCENT.icon} />
                   </If>
@@ -442,18 +729,80 @@ export function StreamList() {
                 <If when={!isMedia() && activeChannel().mode !== "bookmarks"}>
                   <View
                     onPress={() => {
+                      if (unreadArticleCount() === 0) return;
                       menuOpen.set(false);
-                      void markCurrentAllRead();
+                      void markCurrentAllRead("listed");
                     }}
+                    testID="stream-mark-read"
                     role="button"
-                    class="flex-row items-center gap-2 rounded-md px-2 py-1.5 active:bg-muted"
+                    accessibilityState={{ disabled: unreadArticleCount() === 0 }}
+                    style={{ cursor: unreadArticleCount() === 0 ? "not-allowed" : "pointer" }}
+                    class={
+                      unreadArticleCount() === 0
+                        ? "flex-row items-center gap-2 rounded-md px-2 py-1.5 opacity-45"
+                        : "flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent active:opacity-75"
+                    }
                   >
                     <Ico icon={CheckCircle2} size={13} class="text-muted-foreground" />
                     <Text class="text-[12px] text-foreground">
-                      将当前 {unreadArticleCount()} 篇未读标为已读
+                      {t("stream.markUnreadRead", { n: unreadArticleCount() })}
                     </Text>
                   </View>
                 </If>
+                <If when={mediaCollection() === "link"}>
+                  <View
+                    onPress={() => {
+                      menuOpen.set(false);
+                      linkImportErr.set(null);
+                      linkImportOpen.set(true);
+                    }}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent active:bg-muted"
+                  >
+                    <Ico icon={Link2} size={13} class="text-muted-foreground" />
+                    <Text class="text-[12px] text-foreground">{t("stream.pasteMediaUrl")}</Text>
+                  </View>
+                </If>
+                <If when={mediaCollection() === "local"}>
+                  <View
+                    onPress={() => {
+                      menuOpen.set(false);
+                      void importLocalMediaViaPicker("managed");
+                    }}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent active:bg-muted"
+                  >
+                    <Ico icon={Plus} size={13} class="text-muted-foreground" />
+                    <Text class="text-[12px] text-foreground">{t("stream.pickLocalMedia")}</Text>
+                  </View>
+                  <View
+                    onPress={() => {
+                      menuOpen.set(false);
+                      void importLocalMediaViaPicker("reference");
+                    }}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent active:bg-muted"
+                  >
+                    <Ico icon={FolderSync} size={13} class="text-muted-foreground" />
+                    <Text class="text-[12px] text-foreground">{t("stream.linkLocalMedia")}</Text>
+                  </View>
+                </If>
+                <View
+                  onPress={() => {
+                    menuOpen.set(false);
+                    startEpubSelectMode();
+                  }}
+                  testID="stream-make-epub"
+                  role="button"
+                  style={{ cursor: "pointer" }}
+                  class="flex-row items-center gap-2 rounded-md px-2 py-1.5 hover:bg-accent active:opacity-75"
+                >
+                  <Ico icon={BookOpen} size={13} class="text-muted-foreground" />
+                  <Text class="text-[12px] text-foreground">制作电子书（EPUB）…</Text>
+                </View>
                 <View
                   onPress={() => {
                     menuOpen.set(false);
@@ -465,7 +814,7 @@ export function StreamList() {
                 >
                   <Ico icon={Plus} size={13} class="text-muted-foreground" />
                   <Text class="text-[12px] text-foreground">
-                    {isSocial() ? "发现更多博主…" : "添加新订阅源或视频频道"}
+                    {isSocial() ? t("stream.discoverMoreCreators") : t("stream.addNewSource")}
                   </Text>
                 </View>
               </View>
@@ -515,7 +864,7 @@ export function StreamList() {
             <View class="flex-row items-center gap-0.5 rounded-lg bg-muted/75 p-0.5 border border-border/60">
               <View
                 testID="saved-tab-bookmarks"
-                onPress={() => void selectChannel({ mode: "bookmarks", label: "收藏" })}
+                onPress={() => void selectChannel({ mode: "bookmarks", label: t("nav.saved") })}
                 role="button"
                 style={{ cursor: "pointer", minHeight: 25 }}
                 class={
@@ -531,12 +880,12 @@ export function StreamList() {
                       : "text-[11.5px] text-muted-foreground"
                   }
                 >
-                  站内收藏
+                  {t("nav.siteSaved")}
                 </Text>
               </View>
               <View
                 testID="saved-tab-x-bookmarks"
-                onPress={() => void selectChannel({ mode: "x_bookmarks", label: "X 书签" })}
+                onPress={() => void selectChannel({ mode: "x_bookmarks", label: t("nav.xBookmarks") })}
                 role="button"
                 style={{ cursor: "pointer", minHeight: 25 }}
                 class={
@@ -552,7 +901,7 @@ export function StreamList() {
                       : "text-[11.5px] text-muted-foreground"
                   }
                 >
-                  X 书签
+                  {t("nav.xBookmarks")}
                 </Text>
                 <If when={xBookmarkCount() > 0}>
                   <Text class="text-[10.5px] text-muted-foreground/80">
@@ -568,75 +917,210 @@ export function StreamList() {
         <If when={searchOpen()}>
           <View class="px-3.5 py-2 border-b border-border gap-1.5">
             <View class="flex-row items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5">
+              <Ico icon={Search} size={13} class="text-muted-foreground" />
               <Input
+                testID="stream-search-input"
+                ref={(r: InputRef) => { searchRef = r; }}
                 value={searchQuery()}
                 placeholder={
                   isMedia()
-                    ? "搜索节目单集…"
-                    : "搜索标题或摘要…"
+                    ? t("stream.searchEpisodesPlaceholder")
+                    : t("stream.searchArticlesPlaceholder")
                 }
                 autoFocus
                 onChange={(e) => {
+                  const prev = searchQuery().trim();
+                  const next = e.value.trim();
                   searchQuery.set(e.value);
-                  if (!isMedia()) {
-                    if (streamSearchTimer) clearTimeout(streamSearchTimer);
-                    streamSearchTimer = setTimeout(() => {
-                      streamSearchTimer = null;
-                      void loadCurrentStream(false);
-                    }, 160);
+                  if (isMedia() || next === prev) return;
+                  clearStreamSearchTimer();
+                  if (!next) {
+                    void loadCurrentStream(false, selectedArticleId() ?? undefined);
+                    return;
                   }
+                  streamSearchTimer = setTimeout(() => {
+                    streamSearchTimer = null;
+                    void loadCurrentStream(false);
+                  }, 160);
+                }}
+                onSubmit={() => {
+                  if (!streamSearchTimer) return;
+                  clearStreamSearchTimer();
+                  void loadCurrentStream(false);
                 }}
                 class="flex-1 text-[12px] text-foreground"
               />
+              <If when={searchQuery().length > 0}>
+                <View
+                  testID="stream-search-clear"
+                  role="button"
+                  accessibilityLabel={t("common.clearSearch")}
+                  onPress={() => { clearStreamSearch(); searchRef?.focus(); }}
+                  class="rounded-md p-1 hover:bg-accent active:opacity-75"
+                  style={{ cursor: "pointer" }}
+                >
+                  <Ico icon={X} size={13} class="text-muted-foreground" />
+                </View>
+              </If>
             </View>
           </View>
         </If>
 
-        {/* Conditional Filter Row (hidden during search or inside Bookmarks) */}
+        {/* Minimalist Sort & Filter Bar (all filters tucked into popover) */}
         <If when={showFilterRow()}>
-          <View class="flex-row items-center gap-1 px-3.5 py-1.5 border-b border-border">
-            <FilterPill id="all" label="全部" />
-            <FilterPill id="unread" label="未读" />
-            <If when={activeChannel().mode === "obsidian"}>
-              <FilterPill id="highlighted" label="有划线" />
+          <View class="flex-row items-center gap-1.5 px-3.5 py-1.5 border-b border-border">
+            <If when={canRecommendSort()}>
+              <SortModeSegmented />
             </If>
-            <If when={isMedia()} else={<FilterPill id="bookmarked" label="收藏" />}>
-              <FilterPill id="transcribed" label="有字幕" />
-            </If>
-            <If when={isSocial()}>
-              <View
-                testID="social-original-only-btn"
-                onPress={() =>
-                  void updateSipTypography({
-                    socialOriginalOnly: !sipSettings().socialOriginalOnly,
-                  })
-                }
-                role="button"
-                style={{ cursor: "pointer" }}
-                class={
-                  sipSettings().socialOriginalOnly
-                    ? "rounded-md bg-card border border-border px-2 py-0.5 ml-0.5"
-                    : "rounded-md border border-transparent px-2 py-0.5 hover:bg-accent ml-0.5"
-                }
-              >
-                <Text
-                  class={
-                    sipSettings().socialOriginalOnly
-                      ? "text-[11px] font-medium text-foreground"
-                      : "text-[11px] text-muted-foreground"
-                  }
-                >
-                  仅原创
-                </Text>
+            <If when={!canRecommendSort() && isHnView()}>
+              <View class="flex-row items-center rounded-md bg-muted/75 p-0.5 border border-border/60">
+                <Each of={[{ id: "default", label: () => t("stream.hnDefault") }, { id: "points", label: () => t("stream.hnTop") }, { id: "comments", label: () => t("stream.hnHot") }] as const}>
+                  {(s) => {
+                    const active = () => hnSort() === s().id;
+                    return (
+                      <View
+                        role="button"
+                        style={{ cursor: "pointer" }}
+                        onPress={() => hnSort.set(s().id)}
+                        class={
+                          active()
+                            ? "rounded px-1.5 py-0.5 bg-card border border-border/80"
+                            : "rounded px-1.5 py-0.5 border border-transparent hover:bg-black/[0.04] dark:hover:bg-white/[0.06] active:opacity-75"
+                        }
+                      >
+                        <Text class={active() ? "text-[10.5px] font-medium text-foreground" : "text-[10.5px] text-muted-foreground"}>
+                          {s().label()}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
               </View>
             </If>
+            <If when={!canRecommendSort() && !isHnView()}>
+              <Text class="text-[11px] text-muted-foreground">
+                {streamCountText()}
+              </Text>
+            </If>
             <View class="flex-1" />
+            <If when={canRecommendSort() || isHnView()}>
+              <Text class="text-[11px] text-muted-foreground">
+                {streamCountText()}
+              </Text>
+            </If>
+            <View
+              ref={filterMenuAnchor.ref}
+              testID="stream-filter-btn"
+              role="button"
+              tooltip={<SipTooltip label={activeFilterTooltip} placement="bottom" disabled={filterMenuOpen} />}
+              style={{ cursor: "pointer", height: 22, width: 22 }}
+              onPress={() => {
+                menuOpen.set(false);
+                filterMenuOpen.update((v) => !v);
+              }}
+              class={
+                filterMenuOpen() || hasActiveFilter()
+                  ? "relative items-center justify-center rounded-md bg-sip-accent/10 border border-sip-accent/30"
+                  : "relative items-center justify-center rounded-md border border-transparent hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:opacity-75"
+              }
+            >
+              <Ico
+                icon={SlidersHorizontal}
+                size={12}
+                class={hasActiveFilter() ? SIP_ACCENT.icon : "text-muted-foreground"}
+              />
+              <If when={hasActiveFilter()}>
+                <View
+                  class="absolute rounded-full"
+                  style={{
+                    width: 5,
+                    height: 5,
+                    top: 2,
+                    right: 2,
+                    backgroundColor: SIP_ACCENT.mark,
+                  }}
+                />
+              </If>
+            </View>
+          </View>
+        </If>
+        <If when={filterMenuOpen()}>
+          <Popup anchor={filterMenuAnchor} close={() => filterMenuOpen.set(false)}>
+            <View
+              class="rounded-xl border border-border bg-card p-2 gap-1 shadow-lg"
+              style={{ width: 176 }}
+            >
+              <View class="flex-row items-center justify-between px-2 py-0.5">
+                <Text class="text-[11px] font-medium text-muted-foreground">{t("stream.filterLabel")}</Text>
+                <If when={hasActiveFilter()}>
+                  <View
+                    testID="stream-filter-reset"
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    onPress={() => {
+                      streamFilter.set("all");
+                      if (mediaCollection() === "link") {
+                        linkPlatformFilter.set("all");
+                      }
+                      if (isSocial() && sipSettings().socialOriginalOnly) {
+                        void updateSipTypography({ socialOriginalOnly: false });
+                      }
+                      if (!isMedia()) void loadCurrentStream(false);
+                    }}
+                    class="rounded px-1 py-0.5 hover:bg-accent active:opacity-75"
+                  >
+                    <Text class="text-[11px] font-medium text-sip-accent">{t("stream.reset")}</Text>
+                  </View>
+                </If>
+              </View>
+              <FilterMenuRow id="all" label={t("stream.all")} testID="stream-filter-all" />
+              <FilterMenuRow id="unread" label={t("stream.unreadOnly")} testID="stream-filter-unread" />
+              <If when={activeChannel().mode === "obsidian"}>
+                <FilterMenuRow id="highlighted" label={t("stream.withHighlights")} testID="stream-filter-highlighted" />
+              </If>
+              <If when={isMedia()} else={<FilterMenuRow id="bookmarked" label={t("stream.bookmarkedOnly")} testID="stream-filter-bookmarked" />}>
+                <FilterMenuRow id="transcribed" label={t("stream.withSubtitles")} testID="stream-filter-transcribed" />
+              </If>
+              <If when={isSocial()}>
+                <View class="border-t border-border pt-1 mt-0.5">
+                  <View
+                    testID="social-original-only-btn"
+                    onPress={() =>
+                      void updateSipTypography({
+                        socialOriginalOnly: !sipSettings().socialOriginalOnly,
+                      })
+                    }
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class={
+                      sipSettings().socialOriginalOnly
+                        ? "flex-row items-center justify-between rounded-md bg-muted/70 px-2 py-1.5"
+                        : "flex-row items-center justify-between rounded-md px-2 py-1.5 hover:bg-accent active:opacity-75"
+                    }
+                  >
+                    <Text
+                      class={
+                        sipSettings().socialOriginalOnly
+                          ? "text-[12px] font-medium text-foreground"
+                          : "text-[12px] text-foreground/90"
+                      }
+                    >
+                      {t("stream.originalOnly")}
+                    </Text>
+                    <If when={sipSettings().socialOriginalOnly}>
+                      <Ico icon={Check} size={12} class={SIP_ACCENT.icon} />
+                    </If>
+                  </View>
+                </View>
+              </If>
+            </View>
+          </Popup>
+        </If>
+        <If when={!showFilterRow() && canRecommendSort()}>
+          <View class="flex-row items-center justify-between px-3.5 py-1.5 border-b border-border">
+            <SortModeSegmented />
             <Text class="text-[11px] text-muted-foreground">
-              {streamLoading()
-                ? "同步中…"
-                : isMedia()
-                  ? `${filteredEpisodes().length} 集`
-                  : `${visibleArticles().length} ${isSocial() ? "条" : "篇"}`}
+              {streamLoading() ? t("stream.syncing") : t("stream.articlesCount", { n: visibleArticles().length })}
             </Text>
           </View>
         </If>
@@ -653,7 +1137,7 @@ export function StreamList() {
                   : "rounded-md border border-transparent px-2 py-0.5 hover:bg-accent"
               }
             >
-              <Text class="text-[11px] text-muted-foreground">全部平台</Text>
+              <Text class={socialPlatformFilter() === "all" ? "text-[11px] font-medium text-foreground" : "text-[11px] text-muted-foreground"}>全部平台</Text>
             </View>
             <Each of={subscribedPlatforms()}>
               {(pid) => {
@@ -677,42 +1161,13 @@ export function StreamList() {
                       variant="glyph"
                       class={on() ? "text-foreground" : "text-muted-foreground"}
                     />
-                    <Text class="text-[11px] text-muted-foreground">
+                    <Text class={on() ? "text-[11px] font-medium text-foreground" : "text-[11px] text-muted-foreground"}>
                       {unread() > 0 ? `${badge().label} ${unread()}` : badge().label}
                     </Text>
                   </View>
                 );
               }}
             </Each>
-          </View>
-        </If>
-        {/* Hacker News Sort Bar */}
-        <If when={isHnView()}>
-          <View class="flex-row items-center justify-between px-3.5 py-1.5 border-b border-border">
-            <Text class="text-[10.5px] text-muted-foreground">排序</Text>
-            <View class="flex-row items-center gap-1">
-              <Each of={[{ id: "default", label: "默认" }, { id: "points", label: "高分" }, { id: "comments", label: "热议" }] as const}>
-                {(s) => {
-                  const active = () => hnSort() === s().id;
-                  return (
-                    <View
-                      role="button"
-                      style={{ cursor: "pointer" }}
-                      onPress={() => hnSort.set(s().id)}
-                      class={
-                        active()
-                          ? "rounded bg-card border border-border px-1.5 py-0.5"
-                          : "rounded border border-transparent px-1.5 py-0.5 hover:bg-accent"
-                      }
-                    >
-                      <Text class={active() ? "text-[10.5px] font-medium text-foreground" : "text-[10.5px] text-muted-foreground"}>
-                        {s().label}
-                      </Text>
-                    </View>
-                  );
-                }}
-              </Each>
-            </View>
           </View>
         </If>
         {/* X Bookmarks Folder Filter Chips */}
@@ -728,7 +1183,7 @@ export function StreamList() {
                   : "rounded-md border border-transparent px-2 py-0.5 hover:bg-accent"
               }
             >
-              <Text class="text-[11px] text-muted-foreground">全部文件夹</Text>
+              <Text class={activeChannel().mode === "x_bookmarks" && !(activeChannel() as { folder?: string }).folder ? "text-[11px] font-medium text-foreground" : "text-[11px] text-muted-foreground"}>全部文件夹</Text>
             </View>
             <Each of={xFolders().slice(0, 8)}>
               {(f) => {
@@ -752,7 +1207,7 @@ export function StreamList() {
                         : "rounded-md border border-transparent px-2 py-0.5 hover:bg-accent"
                     }
                   >
-                    <Text class="text-[11px] text-muted-foreground">
+                    <Text class={active() ? "text-[11px] font-medium text-foreground" : "text-[11px] text-muted-foreground"}>
                       {f().name} ({f().count})
                     </Text>
                   </View>
@@ -761,13 +1216,140 @@ export function StreamList() {
             </Each>
           </View>
         </If>
+        {/* Quiet Platform Filter Strip for 链接导入 (matches Social & X Bookmarks chip aesthetic) */}
+        <If when={mediaCollection() === "link" && episodes().length > 0}>
+          <View class="flex-row items-center flex-wrap gap-1 px-3.5 py-1.5 border-b border-border">
+            {(
+              [
+                ["all", "全部"],
+                ["youtube", "YouTube"],
+                ["bilibili", "B站"],
+                ["xiaoyuzhou", "小宇宙"],
+                ["other", "其他"],
+              ] as const
+            ).map(([key, label]) => (
+              <View
+                role="button"
+                style={{ cursor: "pointer" }}
+                onPress={() => linkPlatformFilter.set(key)}
+                class={
+                  linkPlatformFilter() === key
+                    ? "rounded-md bg-card border border-border px-2 py-0.5"
+                    : "rounded-md border border-transparent px-2 py-0.5 hover:bg-accent active:opacity-75"
+                }
+              >
+                <Text
+                  class={
+                    linkPlatformFilter() === key
+                      ? "text-[11px] font-medium text-foreground"
+                      : "text-[11px] text-muted-foreground"
+                  }
+                >
+                  {label}
+                </Text>
+              </View>
+            ))}
+          </View>
+        </If>
       </View>
+
+      {/* Cross-Channel & Cross-Modality EPUB Curation Basket Bar */}
+      <If when={epubSelectMode()}>
+        <View
+          testID="epub-basket-bar"
+          class="bg-muted/85 border-b border-border px-3 py-2 gap-1.5"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-row items-center gap-1.5 flex-1 min-w-0">
+              <Ico icon={BookOpen} size={13} class={SIP_ACCENT.icon} />
+              <Text class="text-[12px] font-semibold text-foreground">
+                制书篮 · 已选 {epubBasketItems().length} 篇
+              </Text>
+              <Text class="text-[10.5px] text-muted-foreground line-clamp-1">
+                可切其他栏目继续加选
+              </Text>
+            </View>
+            <SipButton
+              size="xs"
+              variant="primary"
+              label={() => `制作电子书 (${epubBasketItems().length})`}
+              disabled={() => epubBasketItems().length === 0}
+              onPress={openEpubMakerDialog}
+            />
+          </View>
+          <View class="flex-row items-center gap-1.5 flex-wrap">
+            <SipButton
+              size="xs"
+              variant="secondary"
+              label="全选本栏"
+              onPress={() => {
+                if (isMedia()) {
+                  const eligible = filteredEpisodes().filter((e) => e.deep || e.hasTranscript);
+                  if (eligible.length === 0) {
+                    notify("当前栏目暂无已转写或已精读的音视频");
+                    return;
+                  }
+                  addEpubBasketItems(
+                    eligible.map((e) => ({
+                      kind: "episode" as const,
+                      id: e.id,
+                      title: e.title,
+                      sourceName: e.showTitle || "播客与视频",
+                      publishedTs: (e.published || 0) * 1000,
+                      badge: e.deep ? "精读" : "字幕",
+                    }))
+                  );
+                } else {
+                  addEpubBasketItems(
+                    visibleArticles().map((a) => ({
+                      kind: "article" as const,
+                      id: a.id,
+                      title: a.titleZh || a.title,
+                      sourceName: a.sourceName || "文章",
+                      publishedTs: a.publishedTs || 0,
+                      badge: "文章",
+                    }))
+                  );
+                }
+              }}
+            />
+            <SipButton
+              size="xs"
+              variant="ghost"
+              label="清空"
+              disabled={() => epubBasketItems().length === 0}
+              onPress={clearEpubBasket}
+            />
+            <SipButton
+              size="xs"
+              variant="ghost"
+              label="退出"
+              onPress={exitEpubSelectMode}
+            />
+          </View>
+        </View>
+      </If>
 
       {/* Error Strip */}
       <If when={streamError()}>
         {(err) => (
-          <View class="bg-red-50 dark:bg-red-950/50 border-b border-red-200 dark:border-red-900 px-3 py-2">
-            <Text class="text-[12px] text-red-700 dark:text-red-300">{err()}</Text>
+          <View class="bg-red-50 dark:bg-red-950/50 border-b border-red-200 dark:border-red-900 px-3 py-2 flex-col gap-2">
+            <Text class="text-[12px] text-red-700 dark:text-red-300 leading-[17px]">{err()}</Text>
+            <View class="flex-row items-center gap-1.5">
+              <SipButton
+                label="重试"
+                size="xs"
+                variant="secondary"
+                icon={RefreshCw}
+                onPress={() => void loadCurrentStream(false)}
+              />
+              <SipButton
+                label="关闭"
+                size="xs"
+                variant="ghost"
+                onPress={() => streamError.set(null)}
+              />
+            </View>
           </View>
         )}
       </If>
@@ -781,43 +1363,76 @@ export function StreamList() {
                 <If
                   when={streamLoading()}
                   else={
-                    <SipEmptyState
-                      compact
-                      kind={activeChannel().mode === "bookmarks" ? "bookmarks" : "inbox"}
-                      title={
-                        activeChannel().mode === "x_bookmarks"
-                          ? "尚未同步 X 书签"
-                          : activeChannel().mode === "social"
-                            ? "还没有动态"
-                            : activeChannel().mode === "bookmarks"
-                              ? "收藏夹为空"
-                              : "暂无内容"
+                    <If
+                      when={
+                        streamFilter() !== "all" ||
+                        searchQuery().trim() !== "" ||
+                        (isSocial() && (socialPlatformFilter() !== "all" || Boolean(sipSettings().socialOriginalOnly)))
                       }
-                      hint={
-                        activeChannel().mode === "x_bookmarks"
-                          ? "连接乔木剪藏扩展、本机 CLI 或 X API v2 自动导入"
-                          : activeChannel().mode === "social"
-                            ? "feedId" in activeChannel() && (activeChannel() as { feedId?: string }).feedId
-                              ? "该博主暂时还没有可显示的动态"
-                              : "前往「探索发现」订阅 X / 微博 / Bluesky / 即刻"
-                            : activeChannel().mode === "bookmarks"
-                              ? "阅读时按 S 收藏好文"
-                              : "换个筛选或去「探索发现」订阅"
+                      else={
+                        <SipEmptyState
+                          compact
+                          kind={activeChannel().mode === "bookmarks" ? "bookmarks" : "inbox"}
+                          title={
+                            activeChannel().mode === "x_bookmarks"
+                              ? "尚未同步 X 书签"
+                              : activeChannel().mode === "social"
+                                ? "还没有动态"
+                                : activeChannel().mode === "bookmarks"
+                                  ? "收藏夹为空"
+                                  : "暂无内容"
+                          }
+                          hint={
+                            activeChannel().mode === "x_bookmarks"
+                              ? "连接乔木剪藏扩展、本机 CLI 或 X API v2 自动导入"
+                              : activeChannel().mode === "social"
+                                ? "feedId" in activeChannel() && (activeChannel() as { feedId?: string }).feedId
+                                  ? "该博主暂时还没有可显示的动态"
+                                  : "前往「探索发现」订阅 X / 微博 / Bluesky / 即刻"
+                                : activeChannel().mode === "bookmarks"
+                                  ? "阅读时按 S 收藏好文"
+                                  : "换个筛选或去「探索发现」订阅"
+                          }
+                        >
+                          <If when={activeChannel().mode === "x_bookmarks"}>
+                            <View
+                              onPress={() => openSettingsPage("x_bookmarks")}
+                              role="button"
+                              style={{ cursor: "pointer" }}
+                              class="rounded-lg bg-primary hover:opacity-90 active:opacity-75 px-3.5 py-1.5"
+                            >
+                              <Text class="text-[12px] font-medium text-primary-foreground">
+                                配置 X 书签同步
+                              </Text>
+                            </View>
+                          </If>
+                        </SipEmptyState>
                       }
                     >
-                      <If when={activeChannel().mode === "x_bookmarks"}>
-                        <View
-                          onPress={() => openSettingsPage("x_bookmarks")}
-                          role="button"
-                          style={{ cursor: "pointer" }}
-                          class="rounded-lg bg-primary hover:opacity-90 active:opacity-75 px-3.5 py-1.5"
-                        >
-                          <Text class="text-[12px] font-medium text-primary-foreground">
-                            配置 X 书签同步
-                          </Text>
-                        </View>
-                      </If>
-                    </SipEmptyState>
+                      <SipEmptyState
+                        compact
+                        kind={activeChannel().mode === "bookmarks" ? "bookmarks" : "inbox"}
+                        title="没有匹配的内容"
+                        hint="当前筛选或搜索条件下暂无结果"
+                      >
+                        <SipButton
+                          label="重置筛选"
+                          size="sm"
+                          variant="secondary"
+                          onPress={() => {
+                            streamFilter.set("all");
+                            socialPlatformFilter.set("all");
+                            clearStreamSearchTimer();
+                            searchQuery.set("");
+                            searchOpen.set(false);
+                            if (isSocial() && sipSettings().socialOriginalOnly) {
+                              void updateSipTypography({ socialOriginalOnly: false });
+                            }
+                            void loadCurrentStream(false);
+                          }}
+                        />
+                      </SipEmptyState>
+                    </If>
                   }
                 >
                   <SipListSkeleton rows={6} />
@@ -826,8 +1441,13 @@ export function StreamList() {
             }
           >
             <List
+              ref={(r) => { articleListRef = r; }}
               class="flex-1"
               testID="article-stream-list"
+              viewabilityConfig={{ itemVisibleThreshold: 0.95 }}
+              onViewableItemsChange={({ viewableItems }) => {
+                visibleArticleIds = new Set(viewableItems.map((row) => row.key));
+              }}
               contentClass="py-1.5 pb-10"
               each={visibleArticles()}
               keyExtractor={(a) => a.id}
@@ -889,38 +1509,114 @@ export function StreamList() {
                     if (!ms || ms <= 0) return "";
                     return formatDuration(Math.round(ms / 1000));
                   };
+                  // Real viewport dwell impression (800ms) for virtualized <List> rows in recommended mode
+                  effect(() => {
+                    if (streamSortMode() !== "recommended" || !canRecommendSort()) return;
+                    const art = item();
+                    if (!art.id) return;
+                    const timer = setTimeout(() => {
+                      queueArticleImpressions([{ id: art.id, sourceId: art.sourceId }]);
+                    }, 800);
+                    cleanup(() => clearTimeout(timer));
+                  });
+                  const inBasket = () => epubSelectMode() && isInEpubBasket("article", item().id);
                   return (
                     <View class="px-2 py-0.5">
                       <View
-                        onPress={() => void openArticle(item().id)}
+                        onPress={() => {
+                          if (epubSelectMode()) {
+                            const art = item();
+                            toggleEpubBasketItem({
+                              kind: "article",
+                              id: art.id,
+                              title: art.titleZh || art.title,
+                              sourceName: art.sourceName || "文章",
+                              publishedTs: art.publishedTs || 0,
+                              badge: "文章",
+                            });
+                            return;
+                          }
+                          void openArticle(item().id);
+                        }}
                         onContextMenu={(e) => {
-                          if (item().origin !== "x_bookmark") return;
                           const art = item();
-                          const items: MenuItem[] = [
-                            {
-                              label: "在 X 查看原帖",
-                              onSelect: () => {
-                                if (art.link) void openUrl(art.link);
+                          const epubMenuItem: MenuItem = {
+                            label: "制作电子书（EPUB）…",
+                            onSelect: () =>
+                              startEpubSelectMode({
+                                kind: "article",
+                                id: art.id,
+                                title: art.titleZh || art.title,
+                                sourceName: art.sourceName || "文章",
+                                publishedTs: art.publishedTs || 0,
+                                badge: "文章",
+                              }),
+                          };
+                          if (art.origin === "x_bookmark") {
+                            const items: MenuItem[] = [
+                              epubMenuItem,
+                              { type: "separator" },
+                              {
+                                label: "在 X 查看原帖",
+                                onSelect: () => {
+                                  if (art.link) void openUrl(art.link);
+                                },
                               },
-                            },
+                              { type: "separator" },
+                              {
+                                label: "移除 / 取消 X 书签…",
+                                onSelect: () => xDeleteDialogTarget.set(art),
+                              },
+                              { type: "separator" },
+                              {
+                                label: "X 书签同步设置…",
+                                onSelect: () => openSettingsPage("x_bookmarks"),
+                              },
+                            ];
+                            void Menu.popup(items, e.pagePosition);
+                            return;
+                          }
+                          const items: MenuItem[] = [
+                            epubMenuItem,
                             { type: "separator" },
                             {
-                              label: "移除 / 取消 X 书签…",
-                              onSelect: () => xDeleteDialogTarget.set(art),
+                              label: "多看这类内容",
+                              onSelect: () => void feedbackStreamArticle(art, "more_like"),
                             },
-                            { type: "separator" },
                             {
-                              label: "X 书签同步设置…",
-                              onSelect: () => openSettingsPage("x_bookmarks"),
+                              label: "少看这类 / 隐藏此条",
+                              onSelect: () => void feedbackStreamArticle(art, "not_interested"),
+                            },
+                            {
+                              label: `暂不看「${art.sourceName}」`,
+                              onSelect: () => void muteSourceForRecommendation(art),
                             },
                           ];
+                          if (!art.titleZh && (translatedTitles()[art.id] || /[A-Za-z]{4,}/.test(art.title))) {
+                            items.push({
+                              label: "重新翻译标题",
+                              onSelect: () =>
+                                void retranslateTitles([{ id: art.id, text: art.title }]),
+                            });
+                          }
+                          if (art.link) {
+                            items.push(
+                              { type: "separator" },
+                              {
+                                label: "在浏览器打开原文",
+                                onSelect: () => void openUrl(art.link),
+                              }
+                            );
+                          }
                           void Menu.popup(items, e.pagePosition);
                         }}
                         role="button"
                         class={
-                          selected()
-                            ? "rounded-xl bg-card border border-border px-3 active:opacity-85"
-                            : "rounded-xl border border-transparent hover:bg-accent active:opacity-80 px-3"
+                          inBasket()
+                            ? "rounded-xl bg-card border border-[#C2410C]/60 px-3 active:opacity-85"
+                            : selected()
+                              ? "rounded-xl bg-card border border-border px-3 active:opacity-85"
+                              : "rounded-xl border border-transparent hover:bg-accent active:opacity-80 px-3"
                         }
                         style={{
                           cursor: "pointer",
@@ -928,7 +1624,21 @@ export function StreamList() {
                           paddingBottom: isCompact() ? 8 : 11,
                         }}
                       >
-                        <View class="gap-1">
+                        <View class="flex-row items-start gap-2.5">
+                          <If when={epubSelectMode()}>
+                            <View
+                              class={
+                                inBasket()
+                                  ? "mt-0.5 h-4 w-4 rounded items-center justify-center bg-[#C2410C] shrink-0"
+                                  : "mt-0.5 h-4 w-4 rounded border border-border bg-background shrink-0"
+                              }
+                            >
+                              <If when={inBasket()}>
+                                <Ico icon={Check} size={11} class="text-white" />
+                              </If>
+                            </View>
+                          </If>
+                          <View class="flex-1 min-w-0 gap-1">
                           {/* Quiet Meta Line: Social rows anchor cleanly on SocialAvatar; RSS rows align on unread dot + source */}
                           <View class="flex-row items-center justify-between gap-2">
                             <If
@@ -1134,12 +1844,23 @@ export function StreamList() {
                               </If>
                               <If
                                 when={
+                                  Boolean(streamSortMode() === "recommended" && item().recommendReason) ||
                                   item().origin === "obsidian" ||
                                   (item().highlightCount ?? 0) > 0 ||
                                   (item().origin !== "social" && (item().labels?.length ?? 0) > 0)
                                 }
                               >
                                 <View class="flex-row items-center flex-wrap gap-1.5 pt-0.5">
+                                  <If when={streamSortMode() === "recommended" && Boolean(item().recommendReason)}>
+                                    <View
+                                      testID="stream-recommend-reason"
+                                      class="rounded bg-[#FFF3EB] dark:bg-[#2F2117] px-1.5 py-0.5"
+                                    >
+                                      <Text class="text-[10px] font-medium text-[#C85A17] dark:text-[#FFA266]">
+                                        {item().recommendReason ?? ""}
+                                      </Text>
+                                    </View>
+                                  </If>
                                   <If when={item().origin === "obsidian"}>
                                     <View class="flex-row items-center gap-1 rounded bg-muted px-1.5 py-0.5">
                                       <Ico icon={FolderSync} size={9.5} class="text-muted-foreground" />
@@ -1235,6 +1956,7 @@ export function StreamList() {
                           </View>
                         </View>
                       </View>
+                      </View>
                     </View>
                   );
                 }}
@@ -1248,30 +1970,87 @@ export function StreamList() {
               <If
                 when={streamLoading()}
                 else={
-                  <SipEmptyState
-                    compact
-                    kind="media"
-                    title="暂无节目单集"
-                    hint="去「探索发现」订阅 YouTube 或播客"
+                  <If
+                    when={
+                      streamFilter() !== "all" ||
+                      searchQuery().trim() !== "" ||
+                      (mediaCollection() === "link" && linkPlatformFilter() !== "all")
+                    }
+                    else={
+                      <SipEmptyState
+                        compact
+                        kind="media"
+                        title={
+                          mediaCollection() === "local"
+                            ? "还没有本地音视频"
+                            : mediaCollection() === "link"
+                              ? "还没有链接导入单集"
+                              : "暂无节目单集"
+                        }
+                        hint={
+                          mediaCollection() === "local"
+                            ? "导入 MP3 / M4A / WAV / MP4 / MOV，支持离线播放与字幕转写"
+                            : mediaCollection() === "link"
+                              ? "粘贴 YouTube、B站、小宇宙、TED、Vimeo、X 等单集链接即可导入"
+                              : "去「探索发现」订阅 YouTube 或播客"
+                        }
+                      >
+                        <View
+                          onPress={() => {
+                            if (mediaCollection() === "local") {
+                              void importLocalMediaViaPicker("managed");
+                            } else if (mediaCollection() === "link") {
+                              linkImportErr.set(null);
+                              linkImportOpen.set(true);
+                            } else {
+                              openDiscoverPage();
+                            }
+                          }}
+                          role="button"
+                          style={{ cursor: "pointer" }}
+                          class="rounded-lg bg-primary hover:opacity-90 active:opacity-75 px-3.5 py-1.5"
+                        >
+                          <Text class="text-[12px] font-medium text-primary-foreground">
+                            {mediaCollection() === "local"
+                              ? "选择本地音视频…"
+                              : mediaCollection() === "link"
+                                ? "粘贴链接导入…"
+                                : "探索发现"}
+                          </Text>
+                        </View>
+                      </SipEmptyState>
+                    }
                   >
-                    <View
-                      onPress={() => openDiscoverPage()}
-                      role="button"
-                      style={{ cursor: "pointer" }}
-                      class="rounded-lg bg-primary hover:opacity-90 active:opacity-75 px-3.5 py-1.5"
+                    <SipEmptyState
+                      compact
+                      kind="media"
+                      title="没有匹配的节目"
+                      hint="当前筛选或搜索条件下暂无单集"
                     >
-                      <Text class="text-[12px] font-medium text-primary-foreground">
-                        探索发现
-                      </Text>
-                    </View>
-                  </SipEmptyState>
+                      <SipButton
+                        label="重置筛选"
+                        size="sm"
+                        variant="secondary"
+                        onPress={() => {
+                          streamFilter.set("all");
+                          linkPlatformFilter.set("all");
+                          searchQuery.set("");
+                          searchOpen.set(false);
+                        }}
+                      />
+                    </SipEmptyState>
+                  </If>
                 }
               >
                 <SipListSkeleton rows={5} />
               </If>
             }
           >
-            <List class="flex-1" each={filteredEpisodes()} keyExtractor={ep=>ep.id}
+            <List ref={(r) => { mediaListRef = r; }} class="flex-1" each={filteredEpisodes()} keyExtractor={ep=>ep.id}
+              viewabilityConfig={{ itemVisibleThreshold: 0.95 }}
+              onViewableItemsChange={({ viewableItems }) => {
+                visibleEpisodeIds = new Set(viewableItems.map((row) => row.key));
+              }}
               estimatedItemSize={108} onLoadMore={()=>void loadOlderEpisodes()}
               footer={<If when={moreEpisodes()}><View role="button" style={{ cursor: pagingEpisodes() ? "default" : "pointer" }} class="py-4 items-center flex-row justify-center gap-1.5 hover:opacity-85 active:opacity-75" onPress={()=>void loadOlderEpisodes()}>
                 <If when={pagingEpisodes()}><SipSpinner size={12} color={SIP_ACCENT.mark} /></If>
@@ -1279,23 +2058,153 @@ export function StreamList() {
               </View></If>}>
               {(ep) => {
                 const selected = () => selectedEpisodeId() === ep().id;
+                const eligible = () => Boolean(ep().deep || ep().hasTranscript);
+                const inBasket = () => epubSelectMode() && isInEpubBasket("episode", ep().id);
                 return (
                   <View class="px-2 py-0.5">
                     <View
-                      onPress={() => void openEpisode(ep().id)}
+                      onPress={() => {
+                        if (epubSelectMode()) {
+                          const item = ep();
+                          if (!item.deep && !item.hasTranscript) {
+                            notify("该节目尚未转写或生成精读，请先打开转写/精读后再加入电子书");
+                            return;
+                          }
+                          toggleEpubBasketItem({
+                            kind: "episode",
+                            id: item.id,
+                            title: item.title,
+                            sourceName: item.showTitle || "播客与视频",
+                            publishedTs: (item.published || 0) * 1000,
+                            badge: item.deep ? "精读" : "字幕",
+                          });
+                          return;
+                        }
+                        void openEpisode(ep().id);
+                      }}
+                      onContextMenu={(e) => {
+                        const item = ep();
+                        const isLocal = item.origin === "local" || item.guid.startsWith("local:");
+                        const isSingle = item.showId === "single";
+                        const inQueue = upNext().some((e) => e.id === item.id);
+                        const menuItems: MenuItem[] = [];
+                        if (item.deep || item.hasTranscript) {
+                          menuItems.push({
+                            label: "制作电子书（EPUB）…",
+                            onSelect: () =>
+                              startEpubSelectMode({
+                                kind: "episode",
+                                id: item.id,
+                                title: item.title,
+                                sourceName: item.showTitle || "播客与视频",
+                                publishedTs: (item.published || 0) * 1000,
+                                badge: item.deep ? "精读" : "字幕",
+                              }),
+                          });
+                        }
+                        if (!selected()) {
+                          menuItems.push({
+                            label: inQueue ? "移出待播队列" : "加入待播队列",
+                            onSelect: () => {
+                              if (inQueue) {
+                                upNext.set(upNext().filter((e) => e.id !== item.id));
+                              } else {
+                                enqueue({ id: item.id, title: item.title }, true);
+                              }
+                            },
+                          });
+                        }
+                        menuItems.push({
+                          label: "重命名标题…",
+                          onSelect: () => {
+                            renameTarget.set(item);
+                            renameDraft.set(item.title);
+                          },
+                        });
+                        if (
+                          translatedTitles()[item.id] ||
+                          /[A-Za-z]{4,}/.test(item.title)
+                        ) {
+                          menuItems.push({
+                            label: "重新翻译标题",
+                            onSelect: () =>
+                              void retranslateTitles([{ id: item.id, text: item.title }]),
+                          });
+                        }
+                        if (isLocal) {
+                          menuItems.push(
+                            {
+                              label: "在 Finder 中显示文件",
+                              onSelect: () => void revealLocalMediaById(item.id),
+                            },
+                            {
+                              label: "重新定位本地文件…",
+                              onSelect: () => void relocateLocalMediaViaPicker(item.id),
+                            }
+                          );
+                        } else if (item.link) {
+                          menuItems.push({
+                            label: "在浏览器打开原链接",
+                            onSelect: () => {
+                              if (item.link) void openUrl(item.link);
+                            },
+                          });
+                        }
+                        if (isSingle) {
+                          menuItems.push(
+                            { type: "separator" },
+                            {
+                              label: isLocal ? "移除本地条目…" : "从链接导入中移除",
+                              onSelect: () => {
+                                if (isLocal) {
+                                  deleteTarget.set(item);
+                                } else {
+                                  void deleteMediaEpisodeById(item.id, false);
+                                }
+                              },
+                            }
+                          );
+                        }
+                        void Menu.popup(menuItems, e.pagePosition);
+                      }}
                       role="button"
                       class={
-                        selected()
-                          ? "rounded-xl bg-card border border-border px-3 active:opacity-85"
-                          : "rounded-xl border border-transparent hover:bg-accent active:opacity-80 px-3"
+                        inBasket()
+                          ? "rounded-xl bg-card border border-[#C2410C]/60 px-3 active:opacity-85"
+                          : epubSelectMode() && !eligible()
+                            ? "rounded-xl border border-transparent opacity-55 px-3"
+                            : selected()
+                              ? "rounded-xl bg-card border border-border px-3 active:opacity-85"
+                              : "rounded-xl border border-transparent hover:bg-accent active:opacity-80 px-3"
                       }
                       style={{
-                        cursor: "pointer",
+                        cursor: epubSelectMode() && !eligible() ? "not-allowed" : "pointer",
                         paddingTop: isCompact() ? 8 : 11,
                         paddingBottom: isCompact() ? 8 : 11,
                       }}
                     >
-                      <View class="gap-1">
+                      <View class="flex-row items-start gap-2.5">
+                        <If when={epubSelectMode()}>
+                          <View
+                            class={
+                              inBasket()
+                                ? "mt-0.5 h-4 w-4 rounded items-center justify-center bg-[#C2410C] shrink-0"
+                                : eligible()
+                                  ? "mt-0.5 h-4 w-4 rounded border border-border bg-background shrink-0"
+                                  : "mt-0.5 h-4 w-4 rounded border border-border bg-muted opacity-50 shrink-0"
+                            }
+                          >
+                            <If when={inBasket()}>
+                              <Ico icon={Check} size={11} class="text-white" />
+                            </If>
+                          </View>
+                        </If>
+                        <View class="flex-1 min-w-0 gap-1">
+                          <If when={epubSelectMode() && !eligible()}>
+                            <View class="self-start rounded bg-muted px-1.5 py-0.5">
+                              <Text class="text-[9.5px] text-muted-foreground">需先转写或生成精读</Text>
+                            </View>
+                          </If>
                         <View class="flex-row items-center justify-between gap-2">
                           <View class="flex-row items-center gap-1.5 flex-1 overflow-hidden">
                             <Ico
@@ -1317,15 +2226,6 @@ export function StreamList() {
                               {ep().showTitle || "单集"}
                             </Text>
                           </View>
-                          <If when={!selected()}>
-                            <View testID={"queue-"+ep().id} role="button" accessibilityLabel="下一集播放" style={{ cursor: "pointer" }} class="px-1.5 py-0.5 hover:bg-muted active:opacity-75 rounded" onPress={()=>{
-                              const item=ep();
-                              if(upNext().some(e=>e.id===item.id))upNext.set(upNext().filter(e=>e.id!==item.id));
-                              else enqueue({id:item.id,title:item.title},true);
-                            }}>
-                              <Text class="text-[11px] text-muted-foreground">{upNext().some(e=>e.id===ep().id)?"已排队":"＋待播"}</Text>
-                            </View>
-                          </If>
                           <Text class="text-[11px] text-muted-foreground">
                             {formatRelativeTime(ep().published)}
                           </Text>
@@ -1370,16 +2270,35 @@ export function StreamList() {
                               Boolean(ep().cover)
                             }
                           >
-                            <View class="rounded-lg overflow-hidden border border-border bg-muted" style={{ flexShrink: 0 }}>
-                              <Image
-                                src={ep().cover!}
-                                class="object-cover"
-                                style={{ width: isCompact() ? 48 : 62, height: isCompact() ? 36 : 46 }}
-                              />
-                            </View>
+                            {(() => {
+                              const isVideo = Boolean(ep().videoId);
+                              const thumbW = isVideo ? (isCompact() ? 52 : 64) : (isCompact() ? 40 : 48);
+                              const thumbH = isVideo ? (isCompact() ? 34 : 40) : (isCompact() ? 40 : 48);
+                              const coverSrc = resolveSocialMediaUrl(ep().cover, "image");
+                              return (
+                                <View
+                                  class="relative rounded-lg overflow-hidden border border-border/80 bg-muted/70 items-center justify-center"
+                                  style={{ width: thumbW, height: thumbH, flexShrink: 0 }}
+                                >
+                                  <Ico
+                                    icon={isVideo ? Tv : Headphones}
+                                    size={15}
+                                    class="text-muted-foreground/45"
+                                  />
+                                  <If when={Boolean(coverSrc)}>
+                                    <Image
+                                      src={coverSrc}
+                                      class="absolute inset-0 object-cover"
+                                      style={{ width: thumbW, height: thumbH }}
+                                    />
+                                  </If>
+                                </View>
+                              );
+                            })()}
                           </If>
                         </View>
                       </View>
+                    </View>
                     </View>
                   </View>
                 );
@@ -1387,9 +2306,40 @@ export function StreamList() {
             </List>
           </If>
           <If when={!filteredEpisodes().length && moreEpisodes()}>
-            <View onPress={()=>void loadOlderEpisodes()} class="py-4 items-center" role="button"><Text>{pagingEpisodes()?"加载中…":"查看更早的节目"}</Text></View>
+            <View
+              onPress={() => void loadOlderEpisodes()}
+              role="button"
+              style={{ cursor: pagingEpisodes() ? "default" : "pointer" }}
+              class="py-4 items-center flex-row justify-center gap-1.5 hover:opacity-85 active:opacity-75"
+            >
+              <If when={pagingEpisodes()}><SipSpinner size={12} color={SIP_ACCENT.mark} /></If>
+              <Text class="text-[12px] text-muted-foreground">{pagingEpisodes() ? "加载中…" : "查看更早的节目"}</Text>
+            </View>
           </If>
         </If>
+
+        <MediaLinkImportDialog
+          open={linkImportOpen}
+          url={linkImportUrl}
+          busy={linkImportBusy}
+          error={linkImportErr}
+          onSubmit={() => void submitLinkImport()}
+        />
+
+        <MediaRenameDialog
+          target={renameTarget}
+          draft={renameDraft}
+          busy={renameBusy}
+          onSubmit={() => void submitRenameEpisode()}
+        />
+
+        <MediaDeleteDialog
+          target={deleteTarget}
+          busy={deleteBusy}
+          onDelete={(deleteManagedCopy) => void submitDeleteEpisode(deleteManagedCopy)}
+        />
+
+        <EpubMakerDialog />
     </View>
   );
 }

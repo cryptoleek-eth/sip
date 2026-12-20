@@ -1,6 +1,6 @@
 /**
- * [INPUT]: FontPicker 提供全局本机字体选择器。自定义选文工具时屏蔽页面快捷键。 study 区分字幕搜索和弹窗。playback 在节目页接收快捷键。MediaLightbox 提供全局全屏图片灯箱。depends on nsh primitives (keymap), appStore, FeedGroupDialog, LocalFolderDialog, SelectionTools, WordCard, WalkView, walk, Sidebar, StreamList, ArticleReader, MediaWorkspace, DiscoverView, HighlightsView, VocabView, SettingsView, CommandModal, PosterModal, OnboardingOverlay
- * [OUTPUT]: 窗口前后台切换同步触发阅读心跳刷盘（`handleAppLifecycleChange`）。L 仅在媒体页快进，灯箱激活时 ←/→/H/L/Home/End 切图、=/−/0 缩放、O 打开原图、Esc 优先退出灯箱。Toast 用底色区分错误。T 键在阅读与动态页循环切换双语模式。漫步页支持 ←/→、J/K 与空格切换并受弹层守卫拦截。启动直接进入工作区。使用指南仅手动打开。exports SipShell borderless Readwise-style desktop workspace with global keyboard shortcuts and zero redundant top TitleBar
+ * [INPUT]: SipDialog 提供跨弹窗的反馈层。FontPicker 提供全局本机字体选择器。自定义选文工具时屏蔽页面快捷键。 study 区分字幕搜索和弹窗。playback 在节目页接收快捷键。MediaLightbox 提供全局全屏图片灯箱。depends on nsh primitives (keymap), appStore, FeedGroupDialog, LocalFolderDialog, SelectionTools, WordCard, WalkView, walk, Sidebar, StreamList, ArticleReader, MediaWorkspace, DiscoverView, HighlightsView, VocabView, SettingsView, CommandModal, PosterModal, OnboardingOverlay
+ * [OUTPUT]: Mod+F 在文章列表内搜索，在播放页查找字幕。窗口前后台切换同步触发阅读心跳刷盘（`handleAppLifecycleChange`）。裸单键快捷键严格按活跃视图作用域隔离（文章阅读 / 音视频 / 电子书 / 漫步 / 灯箱 / 动态卡片），知识本（含生词拼写）、书架、发现与设置页不响应文章/媒体单字母快捷键。L 仅在媒体页快进，灯箱激活时 ←/→/H/L/Home/End 切图、=/−/0 缩放、O 打开原图、Esc 优先退出灯箱。Toast 用底色区分错误。T 键在阅读与动态页循环切换双语模式。漫步页支持 ←/→、J/K 与空格切换并受弹层守卫拦截。启动直接进入工作区。使用指南仅手动打开。exports SipShell borderless Readwise-style desktop workspace with scoped global keyboard shortcuts and zero redundant top TitleBar
  * [POS]: Top-level UI shell orchestrating full-height 3-pane layout, Knowledge Studio views, global keymap, and modals
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -22,6 +22,7 @@ import {
   cardDeckNavTick,
   closeAiArtifactModal,
   closeImageLightbox,
+  closeStreamSearch,
   commandOpen,
   dismissToast,
   escapeDismissTick,
@@ -31,6 +32,7 @@ import {
   inspectorVisible,
   isEffectiveMediaView,
   initSavedAppearance,
+  initSavedUiLanguage,
   lightboxActionTick,
   lightboxActive,
   lightboxNavTick,
@@ -42,9 +44,13 @@ import {
   openSingleUrlInReader,
   pauseToastTimer,
   pendingDiscoverPreview,
+  dismissPostUpdateNotice,
+  postUpdateNotice,
   posterDraft,
   registerDialogEpochReader,
   resumeToastTimer,
+  returnFromSettings,
+  saveHighlight,
   searchOpen,
   selectChannel,
   setImageLightboxIndex,
@@ -75,7 +81,7 @@ import { CalibreImportModal, KindleSendModal } from "./CalibreKindleModals";
 import { WebDavBrowserModal } from "./WebDavBrowserModal";
 import { CommandModal, dismissCommandStep } from "./CommandModal";
 import { closeTopPopup, openPopupCount } from "./Popup";
-import { dismissTopSipDialog, openSipDialogCount, sipDialogEpoch } from "./SipDialog";
+import { dismissTopSipDialog, openSipDialogCount, sipDialogEpoch, activeDialogToastSlot, SipToastLayer } from "./SipDialog";
 import { SipTooltip } from "./SipTooltip";
 import { DiscoverView } from "./DiscoverView";
 import { ForYouView } from "./ForYouView";
@@ -89,12 +95,22 @@ import { PosterModal, type PosterOptions } from "./PosterModal";
 import { ActivityCenterDialog } from "./ActivityCenterDialog";
 import { AiMemoryDialog } from "./AiMemoryDialog";
 import { AiArtifactModal } from "./AiArtifactModal";
+import { BriefingMiniPlayer } from "./BriefingMiniPlayer";
+import { BriefingPictorialDialog } from "./BriefingPictorialDialog";
 import { openActivityCenter } from "../store/activity";
+import {
+  DEFAULT_GLOBAL_CLIP_SHORTCUT,
+  syncGlobalClipShortcut,
+  unregisterGlobalClipShortcut,
+} from "../utils/globalClipper";
+import { useNativeAppMenu } from "../utils/appMenu";
+import { sipApi } from "../api/client";
 import { SettingsView } from "./SettingsView";
+import { UpdateWhatsNewCard } from "./UpdateWhatsNewCard";
 import { SubscriptionActionDialog } from "./FeedGroups";
 import { FeedGroupDialog } from "./SettingsFeedsPanel";
 import { groupDialogOpen } from "./FeedGroups";
-import { LocalFolderDialog, dismissFolderDialog } from "./SettingsObsidianPanel";
+import { LocalFolderDialog } from "./SettingsObsidianPanel";
 import { PlatformIcon } from "./PlatformIcon";
 import { SelectionTranslation, closeTranslation, translatingSelection } from "./SelectionTools";
 import { SentenceAnalysisDialog, closeSentenceAnalysis, sentenceAnalysisVisible } from "./SentenceAnalysisDialog";
@@ -102,6 +118,7 @@ import { WordCard, closeWordCard, wordCardVisible } from "./WordCard";
 import { Sidebar } from "./Sidebar";
 import { SocialLoginDialog } from "./SocialLoginDialog";
 import { BilibiliLoginDialog } from "./BilibiliLoginDialog";
+import { TedLoginDialog } from "./TedLoginDialog";
 import { YouTubeLoginDialog } from "./YouTubeLoginDialog";
 import { SocialStreamView } from "./SocialStreamView";
 import { Splitter } from "./Splitter";
@@ -111,10 +128,25 @@ let booted = false;
 
 export function SipShell(props: PosterOptions = {}) {
   useWebDavSync();
+  useNativeAppMenu();
   if (!booted) {
     booted = true;
     registerDialogEpochReader(() => sipDialogEpoch());
+    activeDialogToastSlot.set(() => (
+      <SipToastLayer
+        testID="sip-toast-modal"
+        toast={() => {
+          const cur = toastMessage();
+          return cur && cur.dialogEpoch >= sipDialogEpoch() ? cur : null;
+        }}
+        bottomOffset={20}
+        onDismiss={dismissToast}
+        onPause={pauseToastTimer}
+        onResume={resumeToastTimer}
+      />
+    ));
     void initSavedAppearance();
+    void initSavedUiLanguage();
     void bootstrapApp();
   }
 
@@ -127,6 +159,38 @@ export function SipShell(props: PosterOptions = {}) {
       clearTimeout(magicClipTimer);
       magicClipTimer = null;
     }
+    unregisterGlobalClipShortcut();
+  });
+
+  effect(() => {
+    const s = sipSettings();
+    const enabled = s.globalClipEnabled !== false;
+    const shortcut = s.globalClipShortcut || DEFAULT_GLOBAL_CLIP_SHORTCUT;
+    void syncGlobalClipShortcut(enabled, shortcut, {
+      notify,
+      saveSnippet: async (text: string) => {
+        await saveHighlight(
+          {
+            sourceKind: "web_clip",
+            sourceId: `clip-${Date.now()}`,
+            sourceTitle: "随手闪念",
+            sourceAuthor: "全局剪藏",
+            sourceUrl: "",
+            quoteOrig: text,
+            quoteZh: "",
+            note: "",
+            color: "amber",
+          },
+          "已收入随手闪念到金句本"
+        );
+      },
+      subscribeMediaUrl: async (url: string) => {
+        await subscribeSmart(url, "media");
+      },
+      onClippedFolderReady: async () => {
+        await sipApi.listObsidianSources().catch(() => {});
+      },
+    });
   });
 
   function showMagicClip(hit: ClassifiedClipboardUrl) {
@@ -193,6 +257,28 @@ export function SipShell(props: PosterOptions = {}) {
   const fromWalk = isFromWalk;
   const walking = () => activeChannel().mode === "walk";
   const readingBook = () => activeChannel().mode === "book-reader";
+  const isSocialCards = () =>
+    activeChannel().mode === "social" && sipSettings().socialViewMode === "cards";
+  const isKnowledgeOrUtilityMode = () => {
+    const m = activeChannel().mode;
+    return (
+      m === "vocab" ||
+      m === "highlights" ||
+      m === "stats" ||
+      m === "discover" ||
+      m === "recommend" ||
+      m === "books" ||
+      m === "settings"
+    );
+  };
+  const isStudioMode = () =>
+    isKnowledgeOrUtilityMode() || walking() || fromWalk() || readingBook() || isSocialCards();
+  // True only when ArticleReader is mounted (standard article stream or single-article drill-down from Walk)
+  const isArticleReadingView = () =>
+    (!isStudioMode() && !isEffectiveMediaView()) ||
+    (fromWalk() && activeChannel().mode !== "media");
+  // True only when StreamList is mounted alongside ArticleReader
+  const isStreamNavigableView = () => !isStudioMode() && !isEffectiveMediaView();
   const overlayBlocked = () =>
     Boolean(
       lightboxActive() ||
@@ -217,7 +303,11 @@ export function SipShell(props: PosterOptions = {}) {
     return true;
   }
   // Global Readwise-style keyboard shortcuts (safely ignored while editing inputs)
-  keymap.bind("mod+f",()=>{if(!pane())media("find");},{when:"notEditing"});
+  keymap.bind("mod+f", () => {
+    if (overlayBlocked()) return;
+    if (isStreamNavigableView()) searchOpen.set(true);
+    else if (!pane()) media("find");
+  }, { when: "notEditing" });
   keymap.bind(
     "mod+v",
     () => {
@@ -262,13 +352,13 @@ export function SipShell(props: PosterOptions = {}) {
       }
       if (configuringTools()) { configuringTools.set(false); return; }
       if (magicClip()) { magicClip.set(null); return; }
+      if (postUpdateNotice()) { dismissPostUpdateNotice(); return; }
       if (commandOpen()) {
         dismissCommandStep();
         return;
       }
       if (socialLoginPrompt()) { socialLoginPrompt.set(null); return; }
-      if (closeTranslation() || closeSentenceAnalysis() || closeWordCard() || dismissFolderDialog()) return;
-      if (groupDialogOpen()) { groupDialogOpen.set(false); return; }
+      if (closeTranslation() || closeSentenceAnalysis() || closeWordCard()) return;
       if (onboardingOpen()) {
         onboardingOpen.set(false);
         return;
@@ -290,11 +380,15 @@ export function SipShell(props: PosterOptions = {}) {
         return;
       }
       if (searchOpen()) {
-        searchOpen.set(false);
+        closeStreamSearch();
         return;
       }
       if (pane()) { pane.set(null); return; }
       if (finding()) { finding.set(false); return; }
+      if (activeChannel().mode === "settings") {
+        void returnFromSettings();
+        return;
+      }
       if (fromWalk() && !mediaFullscreen()) {
         void selectChannel({ mode: "walk", label: "随机漫步" });
         return;
@@ -316,7 +410,8 @@ export function SipShell(props: PosterOptions = {}) {
           triggerBookReaderNav("next");
           return;
         }
-        if (!media("back")) navigateStream(1);
+        if (media("back")) return;
+        if (isStreamNavigableView()) navigateStream(1);
       },
       down: () => {
         if (overlayBlocked()) return;
@@ -324,7 +419,8 @@ export function SipShell(props: PosterOptions = {}) {
           triggerBookReaderNav("next");
           return;
         }
-        if (!media("next")) navigateStream(1);
+        if (media("next")) return;
+        if (isStreamNavigableView()) navigateStream(1);
       },
       up: () => {
         if (overlayBlocked()) return;
@@ -332,7 +428,8 @@ export function SipShell(props: PosterOptions = {}) {
           triggerBookReaderNav("prev");
           return;
         }
-        if (!media("previous")) navigateStream(-1);
+        if (media("previous")) return;
+        if (isStreamNavigableView()) navigateStream(-1);
       },
       pagedown: () => {
         if (overlayBlocked()) return;
@@ -397,10 +494,10 @@ export function SipShell(props: PosterOptions = {}) {
         if (!overlayBlocked()) media("slower");
       },
       n: () => {
-        if (!overlayBlocked()) navigateStream(1);
+        if (!overlayBlocked() && isStreamNavigableView()) navigateStream(1);
       },
       p: () => {
-        if (!overlayBlocked()) navigateStream(-1);
+        if (!overlayBlocked() && isStreamNavigableView()) navigateStream(-1);
       },
       left: () => {
         if (lightboxActive()) {
@@ -416,7 +513,8 @@ export function SipShell(props: PosterOptions = {}) {
           walk.previous();
           return;
         }
-        if (!media("back")) {
+        if (media("back")) return;
+        if (isSocialCards()) {
           cardDeckNavTick.update((s) => ({ dir: -1, n: s.n + 1 }));
         }
       },
@@ -434,7 +532,8 @@ export function SipShell(props: PosterOptions = {}) {
           void walk.next();
           return;
         }
-        if (!media("forward")) {
+        if (media("forward")) return;
+        if (isSocialCards()) {
           cardDeckNavTick.update((s) => ({ dir: 1, n: s.n + 1 }));
         }
       },
@@ -444,7 +543,7 @@ export function SipShell(props: PosterOptions = {}) {
   keymap.bind(
     {
       "[": () => {
-        if (overlayBlocked()) return;
+        if (overlayBlocked() || activeChannel().mode === "vocab") return;
         if (!sidebarVisible()) {
           sidebarVisible.set(true);
           sidebarCollapsed.set(false);
@@ -453,21 +552,27 @@ export function SipShell(props: PosterOptions = {}) {
         }
       },
       "]": () => {
-        if (!overlayBlocked()) inspectorVisible.update((v) => !v);
+        if (overlayBlocked()) return;
+        if (isArticleReadingView() || isEffectiveMediaView() || readingBook()) {
+          inspectorVisible.update((v) => !v);
+        }
       },
       "/": () => {
-        if (!overlayBlocked()) searchOpen.set(true);
+        if (overlayBlocked()) return;
+        if (!isStudioMode()) {
+          searchOpen.set(true);
+        }
       },
       e: () => {
-        if (!overlayBlocked() && !walking() && !fromWalk()) void archiveAndAdvance();
+        if (!overlayBlocked() && isStreamNavigableView()) void archiveAndAdvance();
       },
       s: () => {
-        if (overlayBlocked() || walking()) return;
+        if (overlayBlocked() || !isArticleReadingView()) return;
         const art = activeArticle();
         if (art) void toggleArticleBookmark(art);
       },
       b: () => {
-        if (overlayBlocked() || walking()) return;
+        if (overlayBlocked() || !isArticleReadingView()) return;
         const art = activeArticle();
         if (art) void toggleArticleBookmark(art);
       },
@@ -485,7 +590,7 @@ export function SipShell(props: PosterOptions = {}) {
         if (!overlayBlocked()) media("forward");
       },
       m: () => {
-        if (overlayBlocked() || media("mute") || walking()) return;
+        if (overlayBlocked() || media("mute") || !isArticleReadingView()) return;
         const art = activeArticle();
         if (art) void toggleArticleRead(art);
       },
@@ -494,7 +599,7 @@ export function SipShell(props: PosterOptions = {}) {
           lightboxActionTick.update((s) => ({ kind: "openExternal", n: s.n + 1 }));
           return;
         }
-        if (overlayBlocked() || walking()) return;
+        if (overlayBlocked() || !isArticleReadingView()) return;
         const art = activeArticle();
         if (art?.link) void openUrl(art.link);
       },
@@ -523,33 +628,33 @@ export function SipShell(props: PosterOptions = {}) {
         }
       },
       r: () => {
-        if (overlayBlocked() || walking()) return;
-        if (activeChannel().mode !== "media" && activeArticle()) {
+        if (overlayBlocked() || !isArticleReadingView()) return;
+        if (activeArticle()) {
           articleReadAloudTick.update((n) => n + 1);
         }
       },
       t: () => {
         if (overlayBlocked() || walking()) return;
-        if (activeChannel().mode === "media") {
+        if (isEffectiveMediaView()) {
           const next = !showCiteStamps();
           showCiteStamps.set(next);
           notify(next ? "已显示正文时间戳" : "已隐藏正文时间戳");
           return;
         }
-        if (activeChannel().mode === "social" || activeArticle()) {
+        if (activeChannel().mode === "social" || (isArticleReadingView() && activeArticle())) {
           bilingualToggleTick.update((n) => n + 1);
         }
       },
       "1": () => {
-        if (overlayBlocked() || walking()) return;
+        if (overlayBlocked() || !isArticleReadingView()) return;
         if (activeArticle()?.rewriteBody) articleVersion.set("rewrite");
       },
       "2": () => {
-        if (overlayBlocked() || walking()) return;
+        if (overlayBlocked() || !isArticleReadingView()) return;
         if (activeArticle()?.translationMd) articleVersion.set("translation");
       },
       "3": () => {
-        if (overlayBlocked() || walking()) return;
+        if (overlayBlocked() || !isArticleReadingView()) return;
         if (activeArticle()) articleVersion.set("original");
       },
       h: () => {
@@ -557,7 +662,7 @@ export function SipShell(props: PosterOptions = {}) {
           lightboxNavTick.update((s) => ({ dir: -1, n: s.n + 1 }));
           return;
         }
-        if (overlayBlocked() || walking()) return;
+        if (overlayBlocked() || !isArticleReadingView()) return;
         inspectorTab.set("notes");
         inspectorVisible.set(true);
       },
@@ -571,7 +676,8 @@ export function SipShell(props: PosterOptions = {}) {
           triggerBookReaderNav("prev");
           return;
         }
-        if (!media("toggle")) navigateStream(-1);
+        if (media("toggle")) return;
+        if (isStreamNavigableView()) navigateStream(-1);
       },
       space: () => {
         if (overlayBlocked()) return;
@@ -590,22 +696,6 @@ export function SipShell(props: PosterOptions = {}) {
     },
     { when: "notEditing", overFocused: "pointer" }
   );
-
-  const isStudioMode = () => {
-    const m = activeChannel().mode;
-    return (
-      m === "discover" ||
-      m === "recommend" ||
-      m === "walk" || fromWalk() ||
-      m === "stats" ||
-      (m === "social" && sipSettings().socialViewMode === "cards") ||
-      m === "highlights" ||
-      m === "vocab" ||
-      m === "settings" ||
-      m === "books" ||
-      m === "book-reader"
-    );
-  };
 
   return (
     <View class="flex-1 bg-background flex-row overflow-hidden">
@@ -719,6 +809,7 @@ export function SipShell(props: PosterOptions = {}) {
       />
       <YouTubeLoginDialog />
       <BilibiliLoginDialog />
+      <TedLoginDialog />
 
       {/* Magic Clipboard Smart Floating Capsule (appears silently when returning to Sip with a supported URL) */}
       <If when={magicClip()}>
@@ -797,79 +888,32 @@ export function SipShell(props: PosterOptions = {}) {
         }}
       </If>
 
+      {/* Persistent Daily Briefing Mini Player (continues playing across views) */}
+      <BriefingMiniPlayer walking={walking} />
+      <BriefingPictorialDialog />
+
+      {/* Bottom-right non-modal post-update What's New card */}
+      <UpdateWhatsNewCard walking={walking} />
+
       {/* Theme-Adaptive Floating Toast with Smooth Spring Entrance & Accessible Dark-Mode Contrast */}
-      <If when={toastMessage()}>
-        {(toast) => {
-          const motion = createMotion({ enter: "fadeInUp", duration: 220 });
-          const isError = () => toast().tone === "error";
-          const pal = () => activeThemePalette(colorScheme());
-          const fgColor = () => (isError() ? "#FFFFFF" : pal().btnFg);
-          const dimmedBehindModal = () =>
-            openSipDialogCount() > 0 && toast().dialogEpoch < sipDialogEpoch();
-          const actionBg = () =>
-            isError()
-              ? "rgba(255, 255, 255, 0.16)"
-              : colorScheme() === "dark"
-                ? "rgba(0, 0, 0, 0.12)"
-                : "rgba(255, 255, 255, 0.16)";
-          return (
-            <View
-              testID="sip-toast"
-              onMouseEnter={() => {
-                if (toast().action && !dimmedBehindModal()) pauseToastTimer();
-              }}
-              onMouseLeave={() => {
-                if (toast().action && !dimmedBehindModal()) resumeToastTimer();
-              }}
-              class="absolute right-5 rounded-xl px-4 py-2.5 border flex-row items-center gap-2 shadow-xl"
-              style={[
-                motion.style,
-                {
-                  bottom: walking() ? 98 : 20,
-                  maxWidth: "70%",
-                  opacity: dimmedBehindModal() ? 0.42 : 1,
-                  pointerEvents: dimmedBehindModal()
-                    ? "none"
-                    : toast().action
-                      ? "auto"
-                      : "none",
-                  backgroundColor: isError() ? "#991B1B" : pal().btnBg,
-                  borderColor: isError()
-                    ? "rgba(248, 113, 113, 0.35)"
-                    : pal().border,
-                },
-              ]}
-            >
-              <Text
-                class="text-[12px] font-medium shrink leading-[18px]"
-                style={{ color: fgColor() }}
-              >
-                {toast().text}
-              </Text>
-              <If when={Boolean(toast().action)}>
-                <View
-                  testID="sip-toast-action"
-                  onPress={() => {
-                    const act = toast().action;
-                    dismissToast();
-                    act?.onPress();
-                  }}
-                  role="button"
-                  style={{ cursor: "pointer", backgroundColor: actionBg() }}
-                  class="ml-1 rounded-md px-2.5 py-1 hover:opacity-85 active:opacity-70"
-                >
-                  <Text
-                    class="text-[11.5px] font-semibold"
-                    style={{ color: fgColor() }}
-                  >
-                    {toast().action?.label}
-                  </Text>
-                </View>
-              </If>
-            </View>
-          );
+      <SipToastLayer
+        toast={() => {
+          const cur = toastMessage();
+          if (!cur) return null;
+          if (openSipDialogCount() > 0 && cur.dialogEpoch >= sipDialogEpoch()) {
+            return null;
+          }
+          return cur;
         }}
-      </If>
+        bottomOffset={walking() ? 98 : 20}
+        dimmed={() => {
+          const cur = toastMessage();
+          return Boolean(cur && openSipDialogCount() > 0 && cur.dialogEpoch < sipDialogEpoch());
+        }}
+        onDismiss={dismissToast}
+        onPause={pauseToastTimer}
+        onResume={resumeToastTimer}
+      />
     </View>
   );
 }

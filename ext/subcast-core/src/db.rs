@@ -59,6 +59,36 @@ pub fn open(path: &Path) -> Result<Connection> {
     if !has_watched {
         conn.execute_batch("ALTER TABLE episodes ADD COLUMN watched_override TEXT;")?;
     }
+    let has_origin: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='origin'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_origin {
+        conn.execute_batch(
+            "ALTER TABLE episodes ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+             UPDATE episodes SET origin='local' WHERE show_id='single' AND guid LIKE 'local:%';
+             UPDATE episodes SET origin='link' WHERE show_id='single' AND guid NOT LIKE 'local:%';
+             CREATE INDEX IF NOT EXISTS episodes_origin ON episodes(origin, published DESC);",
+        )?;
+    }
+    let has_platform: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='platform'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_platform {
+        conn.execute_batch(
+            "ALTER TABLE episodes ADD COLUMN platform TEXT;
+             UPDATE episodes SET platform='local' WHERE origin='local';
+             UPDATE episodes SET platform='bilibili' WHERE origin='link' AND (video_id LIKE 'bili:%' OR link LIKE '%bilibili.com%');
+             UPDATE episodes SET platform='xiaoyuzhou' WHERE origin='link' AND (link LIKE '%xiaoyuzhoufm.com%' OR guid LIKE 'xyz:%');
+             UPDATE episodes SET platform='youtube' WHERE origin='link' AND platform IS NULL AND video_id IS NOT NULL AND video_id != '';",
+        )?;
+    }
+    let has_content_hash: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='content_hash'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_content_hash {
+        conn.execute_batch(
+            "ALTER TABLE episodes ADD COLUMN content_hash TEXT;
+             CREATE INDEX IF NOT EXISTS episodes_content_hash ON episodes(content_hash) WHERE content_hash IS NOT NULL;",
+        )?;
+    }
+    let has_user_title: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('episodes') WHERE name='user_title'", [], |r| r.get::<_, i64>(0))? > 0;
+    if !has_user_title {
+        conn.execute_batch("ALTER TABLE episodes ADD COLUMN user_title TEXT;")?;
+    }
     // When each show was last opened: `new_count` counts episodes published after that so old back catalogues
     // do not flood the sidebar badge.
     let has_seen: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('shows') WHERE name='seen_at'", [], |r| r.get::<_, i64>(0))? > 0;
@@ -87,21 +117,74 @@ pub fn upsert_show(conn: &Connection, s: &Show) -> Result<()> {
     Ok(())
 }
 
+fn infer_episode_origin(e: &Episode) -> &str {
+    if !e.origin.is_empty() {
+        return e.origin.as_str();
+    }
+    if e.show_id == SINGLE_SHOW_ID {
+        if e.guid.starts_with("local:") {
+            ORIGIN_LOCAL
+        } else {
+            ORIGIN_LINK
+        }
+    } else {
+        ORIGIN_SUBSCRIBED
+    }
+}
+
+fn infer_episode_platform(e: &Episode, origin: &str) -> Option<String> {
+    if let Some(p) = e.platform.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(p.to_ascii_lowercase());
+    }
+    if origin == ORIGIN_LOCAL {
+        return Some("local".into());
+    }
+    if e.video_id.as_deref().is_some_and(|v| v.starts_with("bili:"))
+        || e.link.as_deref().is_some_and(|l| l.contains("bilibili.com") || l.contains("b23.tv"))
+    {
+        return Some("bilibili".into());
+    }
+    if e.link.as_deref().is_some_and(|l| l.contains("xiaoyuzhoufm.com"))
+        || e.guid.starts_with("xyz:")
+    {
+        return Some("xiaoyuzhou".into());
+    }
+    if e.video_id.as_deref().is_some_and(|v| !v.is_empty() && !v.contains(':'))
+        || e.link.as_deref().is_some_and(|l| l.contains("youtube.com") || l.contains("youtu.be"))
+    {
+        return Some("youtube".into());
+    }
+    None
+}
+
 pub fn upsert_episodes(conn: &mut Connection, eps: &[Episode]) -> Result<()> {
     let tx = conn.transaction()?;
     {
         let mut st = tx.prepare(
-            "INSERT INTO episodes(id,show_id,guid,title,published,duration,audio_url,video_id,link,cover,notes,transcript_url,transcript_type,deep)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, published=COALESCE(excluded.published, episodes.published), duration=COALESCE(excluded.duration, episodes.duration),
-             audio_url=COALESCE(excluded.audio_url, episodes.audio_url), video_id=COALESCE(excluded.video_id, episodes.video_id),
-             link=COALESCE(excluded.link, episodes.link), cover=COALESCE(excluded.cover, episodes.cover),
-             notes=COALESCE(excluded.notes, episodes.notes), transcript_url=excluded.transcript_url, transcript_type=excluded.transcript_type, deep=excluded.deep",
+            "INSERT INTO episodes(id,show_id,guid,title,published,duration,audio_url,video_id,link,cover,notes,transcript_url,transcript_type,deep,origin,platform,content_hash)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+             ON CONFLICT(id) DO UPDATE SET
+               title=excluded.title,
+               published=CASE WHEN episodes.origin='local' AND episodes.published IS NOT NULL THEN episodes.published ELSE COALESCE(excluded.published, episodes.published) END,
+               duration=COALESCE(excluded.duration, episodes.duration),
+               audio_url=COALESCE(excluded.audio_url, episodes.audio_url),
+               video_id=COALESCE(excluded.video_id, episodes.video_id),
+               link=COALESCE(excluded.link, episodes.link),
+               cover=COALESCE(excluded.cover, episodes.cover),
+               notes=COALESCE(excluded.notes, episodes.notes),
+               transcript_url=excluded.transcript_url,
+               transcript_type=excluded.transcript_type,
+               deep=excluded.deep,
+               origin=CASE WHEN excluded.origin != '' THEN excluded.origin ELSE episodes.origin END,
+               platform=COALESCE(NULLIF(excluded.platform, ''), episodes.platform),
+               content_hash=COALESCE(NULLIF(excluded.content_hash, ''), episodes.content_hash)",
         )?;
         for e in eps {
+            let origin = infer_episode_origin(e);
+            let platform = infer_episode_platform(e, origin);
             st.execute(params![
                 e.id, e.show_id, e.guid, e.title, e.published, e.duration, e.audio_url, e.video_id, e.link, e.cover, e.notes,
-                e.transcript_url, e.transcript_type, e.deep
+                e.transcript_url, e.transcript_type, e.deep, origin, platform, e.content_hash
             ])?;
         }
     }
@@ -261,7 +344,7 @@ pub fn reconcile_single_episodes(conn: &mut Connection, fresh: &[Episode]) -> Re
     if candidates.is_empty() {
         return Ok(0);
     }
-    let singles = load_migration_rows(conn, "show_id = ?1", "single")?;
+    let singles = load_migration_rows(conn, "show_id = ?1 AND origin != 'local'", "single")?;
     let mut pairs: Vec<(UpstreamRow, &Episode)> = Vec::new();
     for old in singles {
         if let Some(&new_ep) = candidates.iter().find(|new_ep| {
@@ -340,13 +423,13 @@ pub fn delete_show(conn: &Connection, id: &str, keep_episode_id: Option<&str>) -
     Ok(())
 }
 
-const EPISODE_COLS: &str = "e.id,e.show_id,e.guid,e.title,e.published,e.duration,e.audio_url,e.video_id,e.link,COALESCE(NULLIF(e.cover,''),s.cover),e.notes,e.transcript_url,e.transcript_type,e.progress,
+const EPISODE_COLS: &str = "e.id,e.show_id,e.guid,COALESCE(NULLIF(e.user_title,''),e.title),e.published,e.duration,e.audio_url,e.video_id,e.link,COALESCE(NULLIF(e.cover,''),s.cover),e.notes,e.transcript_url,e.transcript_type,e.progress,
     EXISTS(SELECT 1 FROM transcripts t WHERE t.episode_id=e.id),
     CASE WHEN e.show_id='single' OR s.kind='single'
         THEN (SELECT b.data FROM blobs b WHERE b.episode_id=e.id AND b.kind='single-author')
         ELSE COALESCE(s.title, (SELECT json_extract(b.data, '$.title') FROM blobs b WHERE b.episode_id=e.show_id AND b.kind='show-json'))
     END,
-    e.deep, e.watched_override";
+    e.deep, e.watched_override, e.origin, e.platform, e.content_hash";
 
 /// The same columns without show notes, which are large and lists don't show.
 fn list_cols() -> String { EPISODE_COLS.replacen("e.notes", "NULL", 1) }
@@ -363,7 +446,7 @@ fn episode_from(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
         id: r.get(0)?, show_id: r.get(1)?, guid: r.get(2)?, title: r.get(3)?, published: r.get(4)?, duration: r.get(5)?,
         audio_url: r.get(6)?, video_id: r.get(7)?, link: r.get(8)?, cover: r.get(9)?, notes: r.get(10)?,
         transcript_url: r.get(11)?, transcript_type: r.get(12)?, progress: r.get(13)?, has_transcript: r.get(14)?, show_title: r.get(15)?,
-        deep: r.get(16)?, watched_override: r.get(17)?,
+        deep: r.get(16)?, watched_override: r.get(17)?, origin: r.get(18)?, platform: r.get(19)?, content_hash: r.get(20)?,
     })
 }
 
@@ -474,25 +557,27 @@ pub fn find_subscribed_episode_by_guid(conn: &Connection, guid: &str) -> Result<
 
 /// Removes a standalone `single` episode and its auxiliary data (keeping `listens` for stats).
 pub fn delete_episode(conn: &Connection, id: &str) -> Result<bool> {
+    let resolved = resolve_episode_id(conn, id)?;
+    let target_id = resolved.as_str();
     let show_id: Option<String> = conn
-        .query_row("SELECT show_id FROM episodes WHERE id=?1", [id], |r| r.get(0))
+        .query_row("SELECT show_id FROM episodes WHERE id=?1", [target_id], |r| r.get(0))
         .optional()?;
     if show_id.as_deref() != Some("single") {
         return Ok(false);
     }
     let tx = conn.unchecked_transaction()?;
-    let tm_id = format!("tm:{id}");
-    tx.execute("DELETE FROM transcripts WHERE episode_id=?1", [id])?;
-    tx.execute("DELETE FROM blobs WHERE episode_id IN (?1, ?2)", params![id, tm_id])?;
-    tx.execute("DELETE FROM sync_episodes WHERE episode_id=?1", [id])?;
-    tx.execute("DELETE FROM sync_blobs WHERE episode_id IN (?1, ?2)", params![id, tm_id])?;
-    tx.execute("DELETE FROM episodes WHERE id=?1", [id])?;
+    let tm_id = format!("tm:{target_id}");
+    tx.execute("DELETE FROM transcripts WHERE episode_id=?1", [target_id])?;
+    tx.execute("DELETE FROM blobs WHERE episode_id IN (?1, ?2)", params![target_id, tm_id])?;
+    tx.execute("DELETE FROM sync_episodes WHERE episode_id=?1", [target_id])?;
+    tx.execute("DELETE FROM sync_blobs WHERE episode_id IN (?1, ?2)", params![target_id, tm_id])?;
+    tx.execute("DELETE FROM episodes WHERE id=?1", [target_id])?;
     if let Some(raw) = get_blob(&tx, "_app", "favorites")? {
         if let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
             let before = items.len();
             let filtered: Vec<_> = items
                 .into_iter()
-                .filter(|item| item.get("id").and_then(|v| v.as_str()) != Some(id))
+                .filter(|item| item.get("id").and_then(|v| v.as_str()) != Some(target_id))
                 .collect();
             if filtered.len() != before {
                 set_blob(&tx, "_app", "favorites", &serde_json::to_string(&filtered)?)?;
@@ -501,6 +586,47 @@ pub fn delete_episode(conn: &Connection, id: &str) -> Result<bool> {
     }
     tx.commit()?;
     Ok(true)
+}
+
+/// Persists a user-defined display title without clobbering the upstream `title`.
+/// Passing an empty string clears the override and restores the original title.
+pub fn rename_episode(conn: &Connection, id: &str, new_title: &str) -> Result<bool> {
+    let resolved = resolve_episode_id(conn, id)?;
+    let trimmed = new_title.trim();
+    let val: Option<&str> = if trimmed.is_empty() { None } else { Some(trimmed) };
+    let changed = conn.execute(
+        "UPDATE episodes SET user_title=?2 WHERE id=?1",
+        params![resolved, val],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Looks up an existing local episode by its content fingerprint for deduplication.
+pub fn find_local_episode_by_hash(conn: &Connection, content_hash: &str) -> Result<Option<Episode>> {
+    let h = content_hash.trim();
+    if h.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {EPISODE_COLS} FROM episodes e LEFT JOIN shows s ON s.id=e.show_id
+         WHERE e.origin='local' AND e.content_hash=?1 LIMIT 1"
+    );
+    Ok(conn.query_row(&sql, [h], episode_from).optional()?)
+}
+
+/// Returns `(link_count, local_count)` for standalone single episodes.
+pub fn count_single_collections(conn: &Connection) -> Result<(i64, i64)> {
+    let link_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM episodes WHERE show_id='single' AND origin='link'",
+        [],
+        |r| r.get(0),
+    )?;
+    let local_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM episodes WHERE show_id='single' AND origin='local'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((link_count, local_count))
 }
 
 pub fn set_audio_url(conn: &Connection, id: &str, url: &str) -> Result<()> {
@@ -789,13 +915,17 @@ pub fn prune_sync_sub_tombstones(conn: &Connection, cutoff_ms: i64) -> Result<us
 }
 
 /// Lists tracked episode progress/watched states, including legacy non-zero rows not yet in `sync_episodes`.
+/// Local-only imports (`origin = 'local'`) are excluded so machine-local paths never leak across devices.
 pub fn list_sync_episodes(conn: &Connection) -> Result<Vec<SyncEpLedger>> {
     let mut st = conn.prepare(
-        "SELECT episode_id, progress, watched_override, updated_at FROM sync_episodes
+        "SELECT se.episode_id, se.progress, se.watched_override, se.updated_at
+         FROM sync_episodes se
+         WHERE NOT EXISTS (SELECT 1 FROM episodes le WHERE le.id = se.episode_id AND le.origin = 'local')
          UNION ALL
          SELECT e.id, e.progress, e.watched_override, 1
          FROM episodes e
          WHERE (e.progress > 0 OR e.watched_override IS NOT NULL)
+           AND e.origin != 'local'
            AND NOT EXISTS (SELECT 1 FROM sync_episodes s WHERE s.episode_id = e.id)",
     )?;
     let rows = st.query_map([], |r| {

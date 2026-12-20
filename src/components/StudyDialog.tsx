@@ -154,7 +154,7 @@ export function StudyDialog(p:{detail:()=>EpisodeDetail;index:()=>number;jump:(s
           <Text class={hint}>第 {index()+1} 句 · {formatClock(current()?.start??0)}　仅修改这句，原时间保留。</Text>
           <Text class={title}>{current()?.text}</Text>
           <Input testID="study-text" multiline value={text()} onChange={e=>text.set(e.value)} class="rounded-lg border border-border bg-card p-3 text-[14px] text-foreground" style={{height:88}}/>
-          <Text class={hint}>优先用已安装的 Qwen3-ASR 试转。首次可能需要下载整期节目。应用后本句译文、导读和精读需重新生成。</Text>
+          <Text class={hint}>优先用本机 Qwen3-ASR 试转；应用后需重新生成本句译文与精读。</Text>
           <View class={row}>
             <Button label="本机试转这句" disabled={disabled} onPress={()=>run("试转",async()=>{
               const r=await sipApi.study<{text:string}>(id(),"preview",{revision:revision(),index:index()});text.set(r.text);message("已试转，请核对后再应用");

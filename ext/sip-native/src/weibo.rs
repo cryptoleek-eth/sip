@@ -1,12 +1,12 @@
 /**
- * [INPUT]: depends on state::SipState, rss_db::RssArticle, social::{DESKTOP_UA, MOBILE_UA, KEY_WEIBO_COOKIE, SocialSearchPerson, SocialPostMeta, clean_weibo_text, extract_xsrf_from_cookie, expand_rsshub_url, fetch_social_rss_xml, format_jike_followers, get_secret, make_post_title, parse_weibo_cards_json, parse_weibo_desktop_ajax_list, plain_social_text_to_html, proxy_if_needed, recover_weibo_html_links, strip_tags_keep_breaks}, reqwest, serde_json, tokio
+ * [INPUT]: depends on state::SipState, rss_db::RssArticle, social::{DESKTOP_UA, MOBILE_UA, KEY_WEIBO_COOKIE, SocialSearchPerson, SocialPostMeta, clean_weibo_text, extract_xsrf_from_cookie, format_jike_followers, get_secret, make_post_title, parse_weibo_cards_json, parse_weibo_desktop_ajax_list, plain_social_text_to_html, proxy_if_needed, recover_weibo_html_links, strip_tags_keep_breaks}, reqwest, serde_json, tokio
  * [OUTPUT]: exports Weibo account verification, desktop/mobile & multi-tier resilient longtext hydration (`weibo_obj_needs_longtext`, `extract_embedded_weibo_longtext`, `needs_weibo_longtext_hydration`, `hydrate_weibo_article`), SuperTopic fetcher, live user & SuperTopic search, paginated following/SuperTopic import (`list_weibo_following`), single-post clipper (`clip_weibo_single_post`), and on-demand video URL resolver (`resolve_weibo_video_for_post`)
  * [POS]: Dedicated Weibo native API engine inside ext/sip-native bringing Weibo to parity with Jike
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::rss_db::RssArticle;
 use crate::social::{
-    clean_weibo_text, expand_rsshub_url, extract_xsrf_from_cookie, fetch_social_rss_xml,
+    clean_weibo_text, extract_xsrf_from_cookie,
     format_jike_followers, get_secret, make_post_title, parse_weibo_cards_json,
     parse_weibo_desktop_ajax_list, plain_social_text_to_html, proxy_if_needed,
     recover_weibo_html_links, strip_tags_keep_breaks, SocialPostMeta, SocialSearchPerson,
@@ -1923,15 +1923,8 @@ pub(crate) async fn fetch_weibo_supertopic(
         }
     }
 
-    let rh_url = expand_rsshub_url(state, &format!("weibo/super_index/{container_id}"));
-    if let Ok((title, site, arts)) =
-        fetch_social_rss_xml(state, feed_id, &rh_url, "weibo", container_id, None).await
-    {
-        return Ok((title, None, site.unwrap_or(site_url), arts));
-    }
-
     Err(anyhow!(
-        "无法读取该微博超话（{}）。请先登录微博或配置自建 RSSHub 后重试。",
+        "无法读取该微博超话（{}）。请先登录微博后重试。",
         if errs.is_empty() { "接口暂不可用".to_string() } else { errs.join("；") }
     ))
 }

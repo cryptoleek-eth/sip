@@ -1,9 +1,10 @@
 /**
- * [INPUT]: depends on SocialPostMeta, SocialVideoMeta, SocialLinkCard, RssArticle from ../types and bookServer from ../store/bookStore
- * [OUTPUT]: exports SHOW_XHS_UI_ENTRY, MAC_SAFARI_UA, SOCIAL_PLATFORM_REGISTRY, resolveSocialMediaUrl, unwrapSocialProxyUrl, extractSocialThumbnail, extractArticleThumbnail, extractArticleMediaFlags, parseSocialMeta, platformBadgeMeta, inferSocialAuthPlatform, stripLegacyQuotedTail, extractSocialPlainText, prepareSocialArticleView, formatDisplaySocialHandle, and dedupeSocialSummary
+ * [INPUT]: depends on platform from "os", SocialPostMeta, SocialVideoMeta, SocialLinkCard, RssArticle from ../types and bookServer from ../store/bookStore
+ * [OUTPUT]: exports SHOW_XHS_UI_ENTRY, MAC_SAFARI_UA, isMacPlatform, isWindowsPlatform, isBenignWebViewError, formatLoginLoadError, SOCIAL_PLATFORM_REGISTRY, resolveSocialMediaUrl, unwrapSocialProxyUrl, extractSocialThumbnail, extractArticleThumbnail, extractArticleMediaFlags, parseSocialMeta, platformBadgeMeta, inferSocialAuthPlatform, stripLegacyQuotedTail, extractSocialPlainText, prepareSocialArticleView, formatDisplaySocialHandle, and dedupeSocialSummary
  * [POS]: Single source of truth for parsing structured social envelopes, normalizing/re-signing proxy media URLs, inferring auth prompts, cleaning legacy quote pollution, and deduplicating social headlines across StreamList, ArticleReader, SocialStreamView, Sidebar, PreviewDrawer, DiscoverView, and SocialLoginDialog
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import { platform } from "os";
 import { bookServer } from "../store/bookStore";
 import type { RssArticle, SocialLinkCard, SocialPostMeta, SocialVideoMeta } from "../types";
 
@@ -193,13 +194,73 @@ export const SOCIAL_PLATFORM_REGISTRY: Record<string, PlatformBadgeSpec> = {
     pillClass: "bg-[#FFEDF3] dark:bg-[#351824]",
     textClass: "text-[#D44470] dark:text-[#FF8EB0]",
   },
-  rsshub: {
-    id: "rsshub",
-    label: "RSSHub",
-    glyph: "R",
+  wechat: {
+    id: "wechat",
+    label: "公众号",
+    glyph: "公",
+    badgeBg: "#07C160",
+    badgeFg: "#FFFFFF",
+    badgeContainerClass: "bg-[#07C160]",
+    badgeGlyphClass: "text-white",
+    displayHint: "longform",
+    pillClass: "bg-[#E9F9F0] dark:bg-[#132E1F]",
+    textClass: "text-[#06994D] dark:text-[#4CE093]",
+  },
+  youtube: {
+    id: "youtube",
+    label: "YouTube",
+    glyph: "▶",
+    badgeBg: "#FF0000",
+    badgeFg: "#FFFFFF",
+    badgeContainerClass: "bg-[#FF0000]",
+    badgeGlyphClass: "text-white",
+    displayHint: "visual",
+    pillClass: "bg-[#FFEAEA] dark:bg-[#361616]",
+    textClass: "text-[#CC0000] dark:text-[#FF7A7A]",
+  },
+  ted: {
+    id: "ted",
+    label: "TED",
+    glyph: "T",
+    badgeBg: "#E62B1E",
+    badgeFg: "#FFFFFF",
+    badgeContainerClass: "bg-[#E62B1E]",
+    badgeGlyphClass: "text-white",
+    displayHint: "visual",
+    pillClass: "bg-[#FFEBEB] dark:bg-[#361616]",
+    textClass: "text-[#C82317] dark:text-[#FF7B72]",
+  },
+  blogs: {
+    id: "blogs",
+    label: "独立博客",
+    glyph: "博",
     badgeBg: "#E96F1A",
     badgeFg: "#FFFFFF",
     badgeContainerClass: "bg-[#E96F1A]",
+    badgeGlyphClass: "text-white",
+    displayHint: "longform",
+    pillClass: "bg-[#FFF3E6] dark:bg-[#332110]",
+    textClass: "text-[#C94A00] dark:text-[#FF954D]",
+  },
+  podcast: {
+    id: "podcast",
+    label: "播客",
+    glyph: "播",
+    badgeBg: "#7C3AED",
+    badgeFg: "#FFFFFF",
+    badgeContainerClass: "bg-[#7C3AED]",
+    badgeGlyphClass: "text-white",
+    displayHint: "visual",
+    pillClass: "bg-[#F3EEFF] dark:bg-[#261A3B]",
+    textClass: "text-[#6D28D9] dark:text-[#C4B5FD]",
+  },
+  web: {
+    id: "web",
+    label: "网页",
+    glyph: "网",
+    badgeBg: "#6B675E",
+    badgeFg: "#FFFFFF",
+    badgeContainerClass: "bg-[#6B675E]",
     badgeGlyphClass: "text-white",
     displayHint: "longform",
     pillClass: "bg-[#EFECE6] dark:bg-[#252420]",
@@ -222,12 +283,11 @@ export const PLATFORM_ORDER = [
   "xiaohongshu",
   "threads",
   "bilibili",
-  "rsshub",
 ] as const;
 
 export function platformBadgeMeta(platform?: string | null): PlatformBadgeSpec {
   const key = (platform ?? "").trim().toLowerCase();
-  return SOCIAL_PLATFORM_REGISTRY[key] ?? SOCIAL_PLATFORM_REGISTRY.rsshub;
+  return SOCIAL_PLATFORM_REGISTRY[key] ?? SOCIAL_PLATFORM_REGISTRY.web;
 }
 
 export interface SocialThumbInfo {
@@ -452,6 +512,75 @@ export function extractArticleMediaFlags(
 
 export const MAC_SAFARI_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
+
+/** Returns true on macOS (NSH reports `"macos"`; Node/POSIX callers may report `"darwin"`). */
+export function isMacPlatform(): boolean {
+  const p = platform();
+  return p === "macos" || p === "darwin";
+}
+
+/** Returns true on Windows (`"windows"` or `"win32"`). */
+export function isWindowsPlatform(): boolean {
+  const p = platform();
+  return p === "windows" || p === "win32";
+}
+
+/** Returns true for benign WebKit/WebView2 navigation cancellations emitted during OAuth redirects. */
+export function isBenignWebViewError(message?: string | null, code?: string | null): boolean {
+  const m = (message ?? "").toLowerCase();
+  const c = (code ?? "").toLowerCase();
+  return (
+    c.includes("-999") ||
+    c.includes("err_aborted") ||
+    c.includes("cancelled") ||
+    c.includes("canceled") ||
+    m.includes("-999") ||
+    m.includes("err_aborted") ||
+    m.includes("nsurlerrorcancelled") ||
+    m.includes("frame load interrupted") ||
+    m.includes("cancelled") ||
+    m.includes("canceled")
+  );
+}
+
+/** Formats WebView network errors into concise Chinese guidance explaining system-proxy / TUN behavior. */
+export function formatLoginLoadError(raw?: string | null, platformLabel?: string): string {
+  const clean = (raw ?? "").trim() || "网络错误";
+  const lower = clean.toLowerCase();
+  const target = platformLabel ? `${platformLabel} ` : "";
+  const isConnAbort =
+    lower.includes("connection was aborted") ||
+    lower.includes("connection reset") ||
+    lower.includes("connection aborted") ||
+    lower.includes("network connection was lost") ||
+    lower.includes("err_connection_aborted") ||
+    lower.includes("err_connection_reset") ||
+    lower.includes("err_connection_closed");
+  const isTimeout =
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("err_timed_out");
+  const isConnectOrDns =
+    lower.includes("cannot connect") ||
+    lower.includes("could not connect") ||
+    lower.includes("failed to connect") ||
+    lower.includes("not resolved") ||
+    lower.includes("host not found") ||
+    lower.includes("err_name_not_resolved") ||
+    lower.includes("err_connection_refused") ||
+    lower.includes("offline");
+
+  if (isConnAbort) {
+    return `${target}登录页连接被中断（${clean}）。内置登录窗仅跟随系统代理或 TUN 模式（不读取 Sip 独立代理或浏览器扩展），请检查代理后重试，或改用浏览器凭证登录。`;
+  }
+  if (isTimeout) {
+    return `${target}登录页连接超时（${clean}）。请确认系统代理或 TUN 模式已正常接管该站点，也可直接改用浏览器凭证登录。`;
+  }
+  if (isConnectOrDns) {
+    return `无法连接 ${target}登录页（${clean}）。内置登录窗仅跟随系统代理或 TUN 模式，请检查网络与代理设置后重试。`;
+  }
+  return `页面加载受阻（${clean}），请检查系统代理或 TUN 模式后重试。`;
+}
 
 const REFERER_PROXY_HOSTS = [
   "sinaimg.cn",
@@ -706,7 +835,11 @@ export function prepareSocialArticleView(
     art.contentHtml || art.summary || "",
     Boolean(meta?.quoted)
   );
-  if ((meta && (meta.images.length > 0 || Boolean(meta.video))) || art.origin === "x_bookmark") {
+  const isXArticleBody = rawSource.includes("x-article-body");
+  if (
+    !isXArticleBody &&
+    ((meta && (meta.images.length > 0 || Boolean(meta.video))) || art.origin === "x_bookmark")
+  ) {
     rawSource = stripHtmlImages(rawSource);
   }
   if (art.origin === "x_bookmark" && meta) {
@@ -733,6 +866,14 @@ export function prepareSocialArticleView(
     .map((l) => l.trim())
     .filter(Boolean);
   const firstLine = lines[0] ?? "";
+  if (isXArticleBody) {
+    return {
+      hasDistinctHeadline: Boolean(resolvedHeadline && resolvedHeadline.trim()),
+      headline: resolvedHeadline || firstLine,
+      bodyForTextView: rawSource,
+      plainBody: plain || art.summary || "",
+    };
+  }
   const isForumPost = meta ? platformBadgeMeta(meta.platform).displayHint === "forum" : false;
   const isLongPost = isForumPost || (plain.length > 180 && lines.length >= 2 && firstLine.length <= 72);
 
@@ -773,7 +914,7 @@ export function prepareSocialArticleView(
 export function inferSocialAuthPlatform(
   err: unknown,
   hintUrl?: string | null,
-): "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | null {
+): "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | "wechat" | "reddit" | null {
   const msg = String(err ?? "").toLowerCase();
   if (
     msg.includes("账号本身不可用") ||
@@ -781,7 +922,9 @@ export function inferSocialAuthPlatform(
     msg.includes("已被封禁") ||
     msg.includes("已设为私密") ||
     msg.includes("暂无公开推文") ||
-    msg.includes("安全熔断中")
+    msg.includes("安全熔断中") ||
+    msg.includes("已自动冷却") ||
+    msg.includes("已进入冷却")
   ) {
     return null;
   }
@@ -801,6 +944,15 @@ export function inferSocialAuthPlatform(
   if (!hasFailSignal) return null;
 
   if (
+    msg.includes("微信公众平台") ||
+    msg.includes("mp.weixin.qq.com") ||
+    hint.includes("mp.weixin.qq.com") ||
+    hint.startsWith("wechat-mp://")
+  ) {
+    return "wechat";
+  }
+
+  if (
     msg.includes("小红书") ||
     msg.includes("xiaohongshu") ||
     msg.includes("xhs") ||
@@ -808,6 +960,15 @@ export function inferSocialAuthPlatform(
     hint.includes("xhslink.com")
   ) {
     return "xiaohongshu";
+  }
+
+  if (
+    msg.includes("reddit") ||
+    hint.includes("reddit.com") ||
+    hint.startsWith("reddit:") ||
+    hint.startsWith("r/")
+  ) {
+    return "reddit";
   }
 
   if (

@@ -162,6 +162,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
     highlights: true,
     vocab: true,
     memory: true,
+    settings: true,
   });
 
   const hydrated = signal(false);
@@ -213,6 +214,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
       highlights: sc?.highlights !== false,
       vocab: sc?.vocab !== false,
       memory: sc?.memory !== false,
+      settings: sc?.settings !== false,
     });
   }
 
@@ -483,7 +485,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
             </Text>
           </View>
           <Text class="text-[12px] leading-[18px] text-[#756F69] dark:text-[#BCB6AC]">
-            免服务器打通 Mac 与 Windows：自动同步电子书进度、订阅分组、视听节目、已读收藏、跨模态金句、生词本与阅读记忆，云盘文件夹与 WebDAV 数据完全互通。
+            跨设备同步书库、订阅与笔记，云盘文件夹与 WebDAV 互通。
           </Text>
         </View>
         <If when={configured() && !editing()}>
@@ -924,6 +926,7 @@ export function WebDavSettings(props: { inDialog?: boolean }) {
               ["highlights", "跨模态金句"],
               ["vocab", "生词本与已认识词"],
               ["memory", "AI 阅读记忆"],
+              ["settings", "阅读与界面设置"],
             ] as const
           ).map(([key, label]) => {
             const active = () => scopes()[key];

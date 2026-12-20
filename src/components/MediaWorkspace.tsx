@@ -1,6 +1,6 @@
 /**
  * [INPUT]: listeningSession 控制精听与队列。StudyDialog 操作字幕和时间轴。subtitleAt 定位当前句。Popup 在根层显示菜单。SipTooltip 提供播放器与顶栏按钮自定义悬停提示。WalkView 提供漫步返回按钮。SIP_ACCENT 提供品牌橙。youtubePlayer 提供 YouTube 内嵌桥接与原生流容灾。depends on nsh primitives (AudioPlayer, Video, WebView, Clipboard, openUrl), mediaSurface 与 PlaybackControls, appStore, bookStore (bookServer), Splitter, MediaCompanionPanel, MediaTranscriptBody, Icons, SipPixelFriend
- * [OUTPUT]: 在暂停、切集与卸载时强制落盘未满 45 秒的收听/观看心跳，杜绝短时段精听漏记。exports MediaWorkspace 视频点按、全屏、节目倍速与逐句跳转 with official YouTube embed-first playback (6s prewarm, 20s start/buffer watchdogs, chrome-free shield), 3-tier native stream failover with mid-play stall watchdog & pre-expiry renewal, in-video bilingual subtitle overlay, zero-reload native fullscreen, draggable split ratio, and collapsible companion panel
+ * [OUTPUT]: 分别反馈音频与原生视频播放失败。在暂停、切集与卸载时强制落盘未满 45 秒的收听/观看心跳，杜绝短时段精听漏记。exports MediaWorkspace 视频点按、全屏、节目倍速与逐句跳转 with official YouTube embed-first playback (6s prewarm, 20s start/buffer watchdogs, chrome-free shield), 3-tier native stream failover with mid-play stall watchdog & pre-expiry renewal, in-video bilingual subtitle overlay, zero-reload native fullscreen, draggable split ratio, and collapsible companion panel
  * [POS]: Right main pane of SipShell when browsing Video & Podcast (SubCast) channels
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -8,11 +8,12 @@ import { StudyDialog } from "./StudyDialog";
 import { LookupSentence, wordCardsEnabled, wordCardVisible, type WordSource } from "./WordCard";
 import { listeningSession } from "../store/listening";
 import { timedLines,upNext,pane,editLine,playhead,findTick,finding,loopLine } from "../store/study";
-import { Popup, popupAnchor } from "./Popup";
+import { Popup, popupAnchor, SipPopoverCard } from "./Popup";
 import {
   AudioPlayer,
   cleanup,
   Clipboard,
+  colorScheme,
   computed,
   effect,
   Image,
@@ -27,7 +28,7 @@ import {
   WebView,
   type WebViewRef,
 } from "nsh";
-import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
+import { activeThemePalette, SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
 import { bookServer } from "../store/bookStore";
 import {
   buildYoutubeCmdScript,
@@ -58,6 +59,7 @@ import {
   unifiedSettings,
   notify,
   openEpisode,
+  pendingChatFocus,
   previewSession,
   returnFromPreview,
   sidebarVisible,
@@ -68,6 +70,7 @@ import {
   translatedTitles,
   updateSipTypography,
 } from "../store/appStore";
+import { pendingMediaCompanionTab } from "../store/firstTouch";
 import { isNonChineseText } from "../utils/bilingual";
 import {
   resolveEnglishFontFamily,
@@ -80,13 +83,19 @@ import { isLiveGap, pieceAt, segmentProgress, wrapCjkLines } from "../utils/subt
 import { isCjk } from "../utils/subtitleText";
 import { SubtitleStyleEditor } from "./SubtitleStyleEditor";
 import { openBilibiliLogin } from "./BilibiliLoginDialog";
+import { openTedLogin } from "./TedLoginDialog";
 import { openYouTubeLogin } from "./YouTubeLoginDialog";
 
 const isBiliVideoId = (vid?: string | null): boolean => Boolean(vid && vid.startsWith("bili:"));
+const isTedVideoId = (vid?: string | null): boolean => Boolean(vid && vid.startsWith("ted:"));
 const videoWatchUrl = (vid: string, startSec = 0): string => {
   if (vid.startsWith("bili:")) {
     const bvid = vid.slice(5);
     return `https://www.bilibili.com/video/${bvid}${startSec > 5 ? `?t=${Math.floor(startSec)}` : ""}`;
+  }
+  if (vid.startsWith("ted:")) {
+    const slug = vid.slice(4);
+    return `https://www.ted.com/talks/${slug}`;
   }
   return `https://www.youtube.com/watch?v=${vid}${startSec > 5 ? `&t=${Math.floor(startSec)}s` : ""}`;
 };
@@ -145,6 +154,27 @@ function isEmbedUnreachable(): boolean {
 export function MediaWorkspace() {
   const activeTab = signal<CompanionTab>("transcript");
   const panelOpen = signal(true);
+
+  effect(() => {
+    const epId = activeEpisodeDetail()?.episode.id;
+    const focus = pendingChatFocus();
+    if (!epId || !focus) return;
+    if (focus === `media:${epId}`) {
+      panelOpen.set(true);
+      activeTab.set("chat");
+      pendingChatFocus.set(null);
+    }
+  });
+  effect(() => {
+    const epId = activeEpisodeDetail()?.episode.id;
+    const req = pendingMediaCompanionTab();
+    if (!epId || !req) return;
+    if (req.episodeId === epId) {
+      panelOpen.set(true);
+      activeTab.set(req.tab);
+      pendingMediaCompanionTab.set(null);
+    }
+  });
   const paused = signal(true);
   const currentTime = signal(0);
   const duration = signal(0);
@@ -161,6 +191,8 @@ export function MediaWorkspace() {
   const embedError = signal<string | null>(null);
   const embedReloadNonce = signal(0);
   const nativeAuthRequired = signal(false);
+  const audioError = signal<string | null>(null);
+  const nativeVideoError = signal<string | null>(null);
 
   const moreMenuOpenAnchor = popupAnchor();
   const moreMenuOpen = signal(false);
@@ -227,6 +259,7 @@ export function MediaWorkspace() {
   const listening=listeningSession({lines:timed,paused,toggle:togglePlay,seek:seekTo,card:wordCardVisible,native:()=>videoMode()!=="embed" || embedReady(),stopReading:()=>readingStop.update(n=>n+1)});
   const surface=mediaSurface(action=>{
     if(action==="find"){
+      if(!activeEpisodeDetail()?.transcript)return;
       if(mediaFullscreen())setFullscreen(false);
       if(isSideLayout()){panelOpen.set(true);activeTab.set("transcript");}
       finding.set(true);findTick.update(n=>n+1);return;
@@ -237,7 +270,7 @@ export function MediaWorkspace() {
       return;
     }
     const video=!!activeEpisodeDetail()?.episode.videoId;
-    if(video && videoMode()==="embed" && !embedReady())return;
+    if(video && videoMode()==="embed" && !embedReady() && action!=="toggle")return;
     switch(action){
       case "toggle":togglePlay();break;
       case "back":listening.jump(currentTime()-15);break;
@@ -266,7 +299,7 @@ export function MediaWorkspace() {
         break;
       }
       case "larger":case "smaller":
-        void updateSipTypography({subtitleFontSize:Math.max(12,Math.min(28,subFontSize()+(action==="larger"?1:-1)))});
+        void updateSipTypography({subtitleFontSize:Math.max(12,Math.min(24,subFontSize()+(action==="larger"?1:-1)))});
         break;
       case "captions":
         void updateSipTypography({subtitleMode:subMode()==="bilingual"?"zh":subMode()==="zh"?"en":"bilingual",videoSubtitleOverlay:true});
@@ -563,6 +596,10 @@ export function MediaWorkspace() {
       videoMode.set("native");
       embedReady.set(false);
       embedError.set(null);
+      nativeAuthRequired.set(false);
+      autoFetchingSub.set(false);
+      audioError.set(null);
+      nativeVideoError.set(null);
       embedWebViewRef = undefined;
       savedPosition=det?.episode.progress ?? 0;
       currentTime.set(savedPosition);playhead.set(savedPosition);
@@ -574,11 +611,12 @@ export function MediaWorkspace() {
       styleMenuOpen.set(false);
     }
 
+    const needsCuratedHydration = Boolean(det?.episode.deep && (!det.deepArticle || !det.guide));
     if (
       det &&
       !episodeLoading() &&
-      !det.transcript &&
-      sipSettings().autoFetchSubtitles !== false &&
+      (!det.transcript || needsCuratedHydration) &&
+      (sipSettings().autoFetchSubtitles !== false || needsCuratedHydration) &&
       !autoFetchedIds.has(det.episode.id)
     ) {
       const targetId = det.episode.id;
@@ -605,7 +643,9 @@ export function MediaWorkspace() {
           transcriptFetchErrors.set({ ...transcriptFetchErrors(), [targetId]: msg });
         })
         .finally(() => {
-          autoFetchingSub.set(false);
+          if (activeEpisodeDetail()?.episode.id === targetId) {
+            autoFetchingSub.set(false);
+          }
         });
     }
 
@@ -802,7 +842,11 @@ export function MediaWorkspace() {
 
   async function failoverNativeVideo(videoId:string,failedMode?:YoutubeStreamMode|null){
     const curMode=failedMode!==undefined?failedMode:nativeStreamMode();
-    const next = isBiliVideoId(videoId) ? null : nextNativeStreamMode(curMode);
+    const next = isBiliVideoId(videoId)
+      ? null
+      : isTedVideoId(videoId)
+        ? (curMode === "mp4" ? null : "mp4")
+        : nextNativeStreamMode(curMode);
     if(next){
       await loadNativeVideoStream(videoId,next,true);
       return;
@@ -818,7 +862,9 @@ export function MediaWorkspace() {
     paused.set(true);
     videoStreamUrl.set(null);
     nativeStreamMode.set(null);
-    notify("视频无法播放：请检查网络或代理设置后重试","error");
+    const msg = "视频无法播放：请检查网络或代理设置后重试";
+    nativeVideoError.set(msg);
+    notify(msg,"error");
   }
 
   async function loadNativeVideoStream(
@@ -929,7 +975,10 @@ export function MediaWorkspace() {
         if(owner!==audioPlayer)return;
         audioBuffering.set(false);
         paused.set(true);
-        notify(`音频播放失败：${err.message ?? err.code}`, "error");
+        const msg = `音频播放失败：${err.message ?? err.code}`;
+        disposeAudio();
+        audioError.set(msg);
+        notify(msg, "error");
       });
     }
     return audioPlayer;
@@ -1020,6 +1069,7 @@ export function MediaWorkspace() {
       if (paused()) {
         const req = ++playRequestId;
         playAnchorSec = currentTime();
+        audioError.set(null);
         paused.set(false);
         audioBuffering.set(true);
         void p
@@ -1033,10 +1083,14 @@ export function MediaWorkspace() {
               audioBuffering.set(false);
             }
           })
-          .catch(() => {
+          .catch((err) => {
             if (req === playRequestId) {
               audioBuffering.set(false);
               paused.set(true);
+              const msg = `音频无法播放：${String(err ?? "未知错误").replace(/^Error:\s*/i, "")}`;
+              disposeAudio();
+              audioError.set(msg);
+              notify(msg, "error");
             }
           });
       } else {
@@ -1098,10 +1152,14 @@ export function MediaWorkspace() {
             audioBuffering.set(false);
           }
         })
-        .catch(() => {
+        .catch((err) => {
           if (req === playRequestId && p === audioPlayer) {
             audioBuffering.set(false);
             paused.set(true);
+            const msg = `音频跳转失败：${String(err ?? "未知错误").replace(/^Error:\s*/i, "")}`;
+            disposeAudio();
+            audioError.set(msg);
+            notify(msg, "error");
           }
         });
     }
@@ -1474,9 +1532,9 @@ export function MediaWorkspace() {
         style={tProps.cinema ? { backgroundColor: "rgba(12, 11, 10, 0.88)" } : undefined}
       >
         <If when={narrow()}>
-          <Text class="text-[11px] font-mono text-muted-foreground">{formatClock(dragTime()??currentTime())} / {formatClock(duration())}</Text>
+          <Text class={tProps.cinema ? "text-[11px] font-mono text-white/80" : "text-[11px] font-mono text-muted-foreground"}>{formatClock(dragTime()??currentTime())} / {formatClock(duration())}</Text>
         </If>
-        <SeekBar cinema={tProps.cinema} fraction={()=>pct()/100} resize={w=>scrubWidth.set(w)}
+        <SeekBar cinema={tProps.cinema} fraction={()=>pct()/100} disabled={()=>duration()<=0} resize={w=>scrubWidth.set(w)}
           drag={f=>{dragTime.set(f===null?null:f*duration());surface.interacting.set(f!==null);}}
           seek={f=>{if(duration()>0)listening.jump(f*duration());}}/>
 
@@ -1500,14 +1558,14 @@ export function MediaWorkspace() {
                   <Ico
                     icon={isActuallyPlaying() ? Pause : Play}
                     size={13}
-                    class={tProps.cinema ? "text-foreground" : "text-primary-foreground"}
+                    class={tProps.cinema ? "text-[#14161A]" : "text-primary-foreground"}
                   />
                 }
               >
                 <SipSpinner
                   size={14}
-                  color={tProps.cinema ? "#181715" : "#FFFFFF"}
-                  trackColor={tProps.cinema ? "rgba(24,23,21,0.18)" : "rgba(255,255,255,0.28)"}
+                  color={tProps.cinema ? "#181715" : activeThemePalette(colorScheme()).btnFg}
+                  trackColor={tProps.cinema ? "rgba(24,23,21,0.18)" : "rgba(128,128,128,0.28)"}
                 />
               </If>
             </View>
@@ -1517,7 +1575,7 @@ export function MediaWorkspace() {
               accessibilityLabel="后退 15 秒"
               tooltip={<SipTooltip label="后退 15 秒" placement="top" />}
               style={{ flexShrink: 0, cursor: "pointer" }}
-              class="flex-row items-center gap-0.5 px-1 py-1 rounded-md hover:bg-accent/60 active:opacity-75"
+              class={tProps.cinema ? "flex-row items-center gap-0.5 px-1 py-1 rounded-md hover:bg-white/10 active:opacity-75" : "flex-row items-center gap-0.5 px-1 py-1 rounded-md hover:bg-accent/60 active:opacity-75"}
             >
               <Ico
                 icon={RotateCcw}
@@ -1540,7 +1598,7 @@ export function MediaWorkspace() {
               accessibilityLabel="前进 30 秒"
               tooltip={<SipTooltip label="前进 30 秒" placement="top" />}
               style={{ flexShrink: 0, cursor: "pointer" }}
-              class="flex-row items-center gap-0.5 px-1 py-1 rounded-md hover:bg-accent/60 active:opacity-75"
+              class={tProps.cinema ? "flex-row items-center gap-0.5 px-1 py-1 rounded-md hover:bg-white/10 active:opacity-75" : "flex-row items-center gap-0.5 px-1 py-1 rounded-md hover:bg-accent/60 active:opacity-75"}
             >
               <Text
                 class={
@@ -1569,7 +1627,7 @@ export function MediaWorkspace() {
                 {formatClock(dragTime() ?? currentTime())} / {formatClock(duration())}
               </Text>
             </If>
-            <If when={isPlaybackLoading() && scrubWidth() > 510}>
+            <If when={isPlaybackLoading() && scrubWidth() > 300}>
               <Text
                 class={
                   tProps.cinema
@@ -1589,7 +1647,7 @@ export function MediaWorkspace() {
 
           <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
             <If when={!isVideo() || videoMode()!=="embed" || embedReady()}>
-              <If when={scrubWidth()>325 || !isVideo()}>
+              <If when={scrubWidth()>360 || !isVideo()}>
                 <VolumeMenu level={level} toggle={toggleMute} cinema={tProps.cinema}/>
               </If>
               <RateMenu rate={rate} change={changeSpeed} cinema={tProps.cinema} onOpen={v=>surface.interacting.set(v)}/>
@@ -1601,23 +1659,24 @@ export function MediaWorkspace() {
                   void updateSipTypography({ videoSubtitleOverlay: !videoOverlayOn() })
                 }
                 role="button"
+                style={{ cursor: "pointer", height: 26 }}
                 class={
                   videoOverlayOn()
-                    ? "rounded-md bg-[#E96F1A]/12 border border-[#E96F1A]/30 px-2 py-0.5 active:opacity-75"
+                    ? "flex-row items-center justify-center rounded-md bg-sip-dot/12 border border-sip-dot/30 px-2 active:opacity-75"
                     : tProps.cinema
-                      ? "rounded-md border border-white/20 px-2 py-0.5 active:opacity-75"
-                      : "rounded-md border border-border px-2 py-0.5 active:opacity-75"
+                      ? "flex-row items-center justify-center rounded-md border border-white/20 px-2 hover:bg-white/10 active:opacity-75"
+                      : "flex-row items-center justify-center rounded-md border border-border bg-card px-2 hover:bg-accent active:opacity-75"
                 }
               >
                 <Text
                   class={
                     videoOverlayOn()
                       ? tProps.cinema
-                        ? "text-[11px] font-semibold text-[#FFA45C]"
-                        : "text-[11px] font-semibold text-sip-accent"
+                        ? "text-[11px] font-medium text-[#FFA45C]"
+                        : "text-[11px] font-medium text-sip-accent"
                       : tProps.cinema
-                        ? "text-[11px] text-white/75"
-                        : "text-[11px] text-muted-foreground"
+                        ? "text-[11px] font-medium text-white/80"
+                        : "text-[11px] font-medium text-muted-foreground"
                   }
                 >
                   {narrow()?"字幕":subMode()==="zh"?"中文字幕":subMode()==="en"?"原文字幕":"双语字幕"}
@@ -1634,15 +1693,15 @@ export function MediaWorkspace() {
                 }}
                 role="button"
                 tooltip={<SipTooltip label="字幕颜色与样式" placement="top" disabled={styleMenuOpen} />}
-                style={{ cursor: "pointer" }}
+                style={{ cursor: "pointer", width: 26, height: 26 }}
                 class={
                   styleMenuOpen()
                     ? tProps.cinema
-                      ? "rounded-md bg-white/20 px-1.5 py-0.5 active:opacity-75"
-                      : "rounded-md bg-muted border border-border px-1.5 py-0.5 active:opacity-75"
+                      ? "items-center justify-center rounded-md bg-white/20 active:opacity-75"
+                      : "items-center justify-center rounded-md bg-muted border border-border active:opacity-75"
                     : tProps.cinema
-                      ? "rounded-md border border-white/20 px-1.5 py-0.5 hover:bg-white/10 active:opacity-75"
-                      : "rounded-md border border-border px-1.5 py-0.5 hover:bg-accent active:opacity-75"
+                      ? "items-center justify-center rounded-md border border-white/20 hover:bg-white/10 active:opacity-75"
+                      : "items-center justify-center rounded-md border border-border bg-card hover:bg-accent active:opacity-75"
                 }
               >
                 <Ico
@@ -1655,10 +1714,11 @@ export function MediaWorkspace() {
               <View
                 onPress={() => setFullscreen(!mediaFullscreen())}
                 role="button"
+                style={{ cursor: "pointer", height: 26 }}
                 class={
                   tProps.cinema
-                    ? "flex-row items-center gap-1 rounded-md bg-white/15 px-2.5 py-1"
-                    : "flex-row items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5"
+                    ? "flex-row items-center justify-center gap-1 rounded-md bg-white/15 hover:bg-white/25 px-2 active:opacity-75"
+                    : "flex-row items-center justify-center gap-1 rounded-md border border-border bg-card hover:bg-accent px-2 active:opacity-75"
                 }
               >
                 <Ico
@@ -1702,7 +1762,7 @@ export function MediaWorkspace() {
                 onPress={togglePlay}
                 role="button"
                 class="rounded-xl overflow-hidden bg-[#181715] items-center justify-center relative active:opacity-85"
-                style={{ width: 64, height: 64, flexShrink: 0 }}
+                style={{ width: 64, height: 64, flexShrink: 0, cursor: "pointer" }}
               >
                 <If
                   when={Boolean(posterUrl())}
@@ -1718,7 +1778,7 @@ export function MediaWorkspace() {
                         <Ico
                           icon={isActuallyPlaying() ? Pause : Play}
                           size={12}
-                          class="text-foreground"
+                          class="text-[#14161A]"
                         />
                       }
                     >
@@ -1916,6 +1976,7 @@ export function MediaWorkspace() {
                 <View
                   testID="video-surface" onPress={e=>surface.press(e.clickCount)}
                   role="button"
+                  style={{ cursor: "pointer" }}
                   class="w-full h-full items-center justify-center relative"
                 >
                   <If when={Boolean(posterUrl())}>
@@ -1928,7 +1989,7 @@ export function MediaWorkspace() {
                         <View class="w-14 h-14 rounded-full bg-white/95 items-center justify-center">
                           <If
                             when={resolvingStream()}
-                            else={<Ico icon={Play} size={22} class="text-foreground" />}
+                            else={<Ico icon={Play} size={22} class="text-[#14161A]" />}
                           >
                             <SipSpinner
                               size={24}
@@ -1938,9 +1999,40 @@ export function MediaWorkspace() {
                             />
                           </If>
                         </View>
-                        <Text class="text-[12px] font-medium text-white">
-                          {resolvingStream() ? "正在解析高清视频流…（再次点击可取消）" : "点击播放视频"}
+                        <Text class="text-[12px] font-medium text-white text-center px-6">
+                          {resolvingStream()
+                            ? "正在解析高清视频流…（再次点击可取消）"
+                            : nativeVideoError()
+                              ? nativeVideoError()
+                              : "点击播放视频"}
                         </Text>
+                        <If when={Boolean(nativeVideoError()) && !resolvingStream()}>
+                          <View class="flex-row items-center gap-2 pt-1">
+                            <View
+                              onPress={() => {
+                                nativeVideoError.set(null);
+                                const vid = det()?.episode.videoId;
+                                if (vid) void loadNativeVideoStream(vid, undefined, true);
+                              }}
+                              role="button"
+                              style={{ cursor: "pointer" }}
+                              class="rounded-lg bg-white px-3 py-1 hover:opacity-90 active:opacity-75"
+                            >
+                              <Text class="text-[11.5px] font-medium text-[#14161A]">重试</Text>
+                            </View>
+                            <View
+                              onPress={() => {
+                                const vid = det()?.episode.videoId;
+                                if (vid) void openUrl(videoWatchUrl(vid, currentTime()));
+                              }}
+                              role="button"
+                              style={{ cursor: "pointer" }}
+                              class="rounded-lg border border-white/25 px-3 py-1 hover:bg-white/10 active:opacity-75"
+                            >
+                              <Text class="text-[11.5px] font-medium text-white">在浏览器打开</Text>
+                            </View>
+                          </View>
+                        </If>
                       </View>
                     }
                   >
@@ -1949,7 +2041,11 @@ export function MediaWorkspace() {
                       style={{ backgroundColor: "rgba(12, 11, 10, 0.88)", zIndex: 13 }}
                     >
                       <Text class="text-[13.5px] font-medium text-white text-center">
-                        当前代理节点触发 YouTube 机器人验证，登录后可继续播放
+                        {isBiliVideoId(det()?.episode.videoId)
+                          ? "B 站播放需要登录验证，登录后可继续播放"
+                          : isTedVideoId(det()?.episode.videoId)
+                            ? "TED 播放需要登录验证，登录后可继续播放"
+                            : "当前代理节点触发 YouTube 机器人验证，登录后可继续播放"}
                       </Text>
                       <View class="flex-row flex-wrap items-center justify-center gap-2">
                         <View
@@ -1962,6 +2058,13 @@ export function MediaWorkspace() {
                               });
                               return;
                             }
+                            if (isTedVideoId(vid)) {
+                              openTedLogin(() => {
+                                nativeAuthRequired.set(false);
+                                if (vid) void loadNativeVideoStream(vid, "native-hls", true);
+                              });
+                              return;
+                            }
                             openYouTubeLogin(() => {
                               nativeAuthRequired.set(false);
                               if (vid) void loadNativeVideoStream(vid, "native-hls", true);
@@ -1971,7 +2074,13 @@ export function MediaWorkspace() {
                           style={{ cursor: "pointer" }}
                           class="rounded-lg bg-white px-3.5 py-1.5 hover:opacity-90 active:opacity-75"
                         >
-                          <Text class="text-[12px] font-medium text-[#14161A]">登录 YouTube 并重试</Text>
+                          <Text class="text-[12px] font-medium text-[#14161A]">
+                            {isBiliVideoId(det()?.episode.videoId)
+                              ? "登录 B 站并重试"
+                              : isTedVideoId(det()?.episode.videoId)
+                                ? "登录 TED 并重试"
+                                : "登录 YouTube 并重试"}
+                          </Text>
                         </View>
                         <View
                           onPress={() => {
@@ -2245,22 +2354,31 @@ export function MediaWorkspace() {
                       onPress={() => void toggleFavorite()}
                       role="button"
                       tooltip={<SipTooltip label={() => (det().isFavorite ? "取消收藏单集" : "收藏单集")} />}
-                      style={{ cursor: "pointer" }}
+                      style={{ cursor: favSaving() ? "not-allowed" : "pointer" }}
                       class={
-                        det().isFavorite
-                          ? "p-1.5 rounded-md bg-muted hover:bg-accent active:opacity-75"
-                          : "p-1.5 rounded-md hover:bg-accent active:opacity-75"
+                        favSaving()
+                          ? "p-1.5 rounded-md opacity-55"
+                          : det().isFavorite
+                            ? "p-1.5 rounded-md bg-muted hover:bg-accent active:opacity-75"
+                            : "p-1.5 rounded-md hover:bg-accent active:opacity-75"
                       }
                     >
-                      <Ico
-                        icon={Bookmark}
-                        size={15}
-                        class={
-                          det().isFavorite
-                            ? SIP_ACCENT.text
-                            : "text-muted-foreground"
+                      <If
+                        when={favSaving()}
+                        else={
+                          <Ico
+                            icon={Bookmark}
+                            size={15}
+                            class={
+                              det().isFavorite
+                                ? SIP_ACCENT.text
+                                : "text-muted-foreground"
+                            }
+                          />
                         }
-                      />
+                      >
+                        <SipSpinner size={14} color={SIP_ACCENT.mark} trackColor="rgba(128,128,128,0.22)" />
+                      </If>
                     </View>
 
                     <View ref={moreMenuOpenAnchor.ref}
@@ -2281,7 +2399,8 @@ export function MediaWorkspace() {
                       <View
                         onPress={() => panelOpen.set(true)}
                         role="button"
-                        class="flex-row items-center gap-1 rounded-md border border-border px-2 py-1 active:bg-muted"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center gap-1 rounded-md border border-border px-2 py-1 hover:bg-accent active:opacity-75"
                       >
                         <Ico icon={PanelRightOpen} size={13} class="text-muted-foreground" />
                         <Text class="text-[11px] text-muted-foreground">字幕栏</Text>
@@ -2325,12 +2444,12 @@ export function MediaWorkspace() {
               {/* Overflow Menu */}
               <If when={moreMenuOpen() && !mediaFullscreen()}>
                 <Popup anchor={moreMenuOpenAnchor} close={()=>moreMenuOpen.set(false)}>
-                  <View
-                    class="rounded-xl border border-border bg-card p-1.5 gap-0.5"
+                  <SipPopoverCard
+                    class="p-1.5 gap-0.5"
                     style={{ width: 232 }}
                   >
                     <Each of={["播放","章节","字幕","导出"] as const}>{name=>
-                      <View role="button" class="rounded-lg px-2.5 py-2 hover:bg-black/[0.04]" onPress={()=>{
+                      <View role="button" style={{ cursor: "pointer" }} class="rounded-lg px-2.5 py-2 hover:bg-accent active:opacity-75" onPress={()=>{
                         moreMenuOpen.set(false);editLine.set(null);pane.set(name());
                       }}>
                         <Text class="text-[12px] text-foreground">{({"播放":"播放队列与定时停止","章节":"节目章节","字幕":"字幕来源与补译","导出":"导出字幕"})[name()]}</Text>
@@ -2356,7 +2475,8 @@ export function MediaWorkspace() {
                           }
                         }}
                         role="button"
-                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 active:bg-muted"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-accent active:opacity-75"
                       >
                         <Ico icon={Tv} size={13} class="text-muted-foreground" />
                         <Text class="text-[12px] text-foreground">
@@ -2368,10 +2488,11 @@ export function MediaWorkspace() {
                       <View
                         onPress={() => {
                           moreMenuOpen.set(false);
-                          void translateActiveEpisode(det().episode.id, "google");
+                          void translateActiveEpisode(det().episode.id, "google", true);
                         }}
                         role="button"
-                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 active:bg-muted"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-accent active:opacity-75"
                       >
                         <Ico icon={Languages} size={13} class="text-muted-foreground" />
                         <Text class="text-[12px] text-foreground">用免费翻译重译中文</Text>
@@ -2379,10 +2500,11 @@ export function MediaWorkspace() {
                       <View
                         onPress={() => {
                           moreMenuOpen.set(false);
-                          void translateActiveEpisode(det().episode.id, "llm");
+                          void translateActiveEpisode(det().episode.id, "llm", true);
                         }}
                         role="button"
-                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 active:bg-muted"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-accent active:opacity-75"
                       >
                         <Ico icon={Feather} size={13} class={SIP_ACCENT.icon} />
                         <Text class="text-[12px] text-foreground">用 AI 模型精翻字幕</Text>
@@ -2393,7 +2515,8 @@ export function MediaWorkspace() {
                           copyFullTranscript();
                         }}
                         role="button"
-                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 active:bg-muted"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-accent active:opacity-75"
                       >
                         <Ico icon={Copy} size={13} class="text-muted-foreground" />
                         <Text class="text-[12px] text-foreground">复制完整字幕文稿</Text>
@@ -2407,7 +2530,8 @@ export function MediaWorkspace() {
                         enginePickerOpen.set(true);
                       }}
                       role="button"
-                      class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 active:bg-muted"
+                      style={{ cursor: "pointer" }}
+                      class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-accent active:opacity-75"
                     >
                       <Ico icon={Cpu} size={13} class="text-muted-foreground" />
                       <Text class="text-[12px] text-foreground">重新转写 / 切换引擎</Text>
@@ -2421,13 +2545,14 @@ export function MediaWorkspace() {
                           void openUrl(ep.link || (ep.videoId ? videoWatchUrl(ep.videoId) : ""));
                         }}
                         role="button"
-                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 active:bg-muted"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-accent active:opacity-75"
                       >
                         <Ico icon={ExternalLink} size={13} class="text-muted-foreground" />
                         <Text class="text-[12px] text-foreground">在浏览器打开原页面</Text>
                       </View>
                     </If>
-                  </View>
+                  </SipPopoverCard>
                 </Popup>
               </If>
 
@@ -2457,7 +2582,7 @@ export function MediaWorkspace() {
                     <TransportBar />
                   </View>
                 </If>
-                <View class="flex-1 px-4 py-2 gap-2 overflow-hidden">
+                <View class="flex-1 px-5 py-2 gap-2 overflow-hidden">
                   {/* SubCast "below" mode: full synced transcript renders directly beneath the player */}
                   <If when={!isSideLayout()}>
                     <View class="flex-1 border-t border-border">
@@ -2479,7 +2604,8 @@ export function MediaWorkspace() {
                       <View
                         onPress={() => notesOpen.update((v) => !v)}
                         role="button"
-                        class="flex-row items-center justify-between px-3.5 py-2.5"
+                        style={{ cursor: "pointer" }}
+                        class="flex-row items-center justify-between px-3.5 py-2.5 hover:bg-accent active:opacity-75"
                       >
                         <Text class="text-[12px] font-medium text-muted-foreground">
                           本集简介

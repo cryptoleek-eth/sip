@@ -235,7 +235,7 @@ function GlobalNews(props: PageState) {
       </View>
       <Divider />
       <Text style={{ color: muted, fontSize: 13, lineHeight: 20 }}>
-        订阅海外博客，或在「探索发现」浏览 Hacker News。阅读时右键点击正文链接，选「抓取」存到「网页剪藏」。
+        订阅海外博客或逛 Hacker News；正文外链右键可「抓取」剪藏。
       </Text>
       <View class="flex-row items-center gap-3">
         <Press label="浏览独立博客" testID="guide-open-blogs" onPress={() => discover("blogs")} />

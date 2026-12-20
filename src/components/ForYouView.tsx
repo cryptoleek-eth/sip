@@ -10,6 +10,7 @@ import { Menu, type MenuItem } from "nsh/desktop";
 import { sipApi } from "../api/client";
 import {
   activeChannel,
+  escapeDismissTick,
   notify,
   openArticle,
   openDiscoverPage,
@@ -26,6 +27,7 @@ import type {
   RecommendedItem,
 } from "../types";
 import { formatDuration, formatRelativeTime } from "../utils/format";
+import { t } from "../utils/i18n";
 import { SIP_LAYOUT } from "../utils/tokens";
 import {
   ArrowLeft,
@@ -69,7 +71,20 @@ export function ForYouView() {
   const data = signal<RecommendFeedPayload | null>(null);
   const dismissedIds = signal<Record<string, boolean>>({});
   const likedIds = signal<Record<string, boolean>>({});
+  const hiddenFeedCovers = signal<Record<string, boolean>>({});
   const previewTarget = signal<DiscoverPreviewTarget | null>(null);
+  let lastForYouEsc = escapeDismissTick();
+  effect(() => {
+    const tick = escapeDismissTick();
+    if (tick !== lastForYouEsc) {
+      lastForYouEsc = tick;
+      if (previewTarget()) {
+        previewTarget.set(null);
+      } else if (readingTarget()) {
+        readingTarget.set(null);
+      }
+    }
+  });
   const batchSeed = signal(0);
   const seenIdsByKind: Record<KindFilter, Set<string>> = {
     all: new Set(),
@@ -238,7 +253,7 @@ export function ForYouView() {
           deepReads: cur.deepReads.map((d) => (d.id === target.id ? { ...d, isRead: true } : d)),
         });
         void sipApi.markBriefingItemsRead([target.id], true).catch(() => {});
-      } else {
+      } else if (target.kind === "brief") {
         const hit = cur.briefs.find((b) => b.id === target.id);
         const ids = hit && hit.articleIds.length > 0 ? hit.articleIds : [target.id];
         briefing.set({
@@ -486,8 +501,8 @@ export function ForYouView() {
           <View
             onPress={() => sidebarVisible.update((v) => !v)}
             role="button"
-            accessibilityLabel={sidebarVisible() ? "收起边栏" : "展开边栏"}
-            tooltip={<SipTooltip label={() => (sidebarVisible() ? "收起边栏" : "展开边栏")} />}
+            accessibilityLabel={sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar")}
+            tooltip={<SipTooltip label={() => (sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar"))} />}
             style={{ cursor: "pointer", height: SIP_LAYOUT.TOOLBAR_BTN_H, width: SIP_LAYOUT.TOOLBAR_BTN_H }}
             class="items-center justify-center rounded-md hover:bg-accent active:opacity-75"
           >
@@ -499,13 +514,13 @@ export function ForYouView() {
           </View>
           <Ico icon={Sun} size={15} class={SIP_ACCENT.icon} />
           <Text class="text-[14.5px] font-semibold text-foreground">
-            今日细品
+            {t("foryou.title")}
           </Text>
           <View class="flex-row items-center rounded-lg bg-secondary border border-border p-0.5 ml-1">
             <View
               onPress={() => studioTab.set("briefing")}
               role="button"
-              accessibilityLabel="每日简报"
+              accessibilityLabel={t("foryou.dailyBriefing")}
               style={{ cursor: "pointer" }}
               class={
                 studioTab() === "briefing"
@@ -520,13 +535,13 @@ export function ForYouView() {
                     : "text-[11.5px] text-muted-foreground"
                 }
               >
-                每日简报
+                {t("foryou.dailyBriefing")}
               </Text>
             </View>
             <View
               onPress={() => studioTab.set("feed")}
               role="button"
-              accessibilityLabel="更多推荐"
+              accessibilityLabel={t("foryou.moreRecommendations")}
               style={{ cursor: "pointer" }}
               class={
                 studioTab() === "feed"
@@ -541,7 +556,7 @@ export function ForYouView() {
                     : "text-[11.5px] text-muted-foreground"
                 }
               >
-                更多推荐
+                {t("foryou.moreRecommendations")}
               </Text>
             </View>
           </View>
@@ -550,19 +565,19 @@ export function ForYouView() {
         <View class="flex-row items-center gap-2">
           <SipButton
             testID="for-you-memory-btn"
-            label={() => (getAiMemoryMarkdown() ? "阅读记忆 · 已启用" : "阅读记忆")}
+            label={() => (getAiMemoryMarkdown() ? t("foryou.readingMemoryEnabled") : t("foryou.readingMemory"))}
             size="sm"
             icon={Feather}
             variant="ghost"
-            tooltip="编辑 MEMORY.md，定制推荐、漫步与 AI 伴读偏好"
+            tooltip={() => t("foryou.readingMemoryTooltip")}
             onPress={() => openAiMemoryModal()}
           />
           <If
             when={studioTab() === "briefing"}
             else={
               <SipButton
-                label="换一批"
-                loadingLabel="计算中…"
+                label={() => t("foryou.shuffleBatch")}
+                loadingLabel={t("foryou.computing")}
                 size="sm"
                 loading={() => loading()}
                 icon={RefreshCw}
@@ -576,14 +591,14 @@ export function ForYouView() {
           >
             <SipButton
               testID="daily-briefing-refresh-btn"
-              label="重新编排"
-              loadingLabel="编排中…"
+              label={() => t("foryou.regenerate")}
+              loadingLabel={t("foryou.regenerating")}
               size="sm"
               loading={() => briefingLoading()}
               icon={RefreshCw}
               variant="secondary"
-              tooltip="按最新未读与阅读画像重新生成今日 3+10 简报"
-              onPress={() => void loadBriefing(true)}
+              tooltip={() => t("foryou.regenerateTooltip")}
+              onPress={() => void loadBriefing(true, null)}
             />
           </If>
         </View>
@@ -793,7 +808,7 @@ export function ForYouView() {
                   </View>
 
                   {/* Optional Right Thumbnail (only for HTTP/HTTPS cover URLs) */}
-                  <If when={Boolean(item().cover && item().cover!.startsWith("http"))}>
+                  <If when={Boolean(item().cover && item().cover!.startsWith("http") && !hiddenFeedCovers()[item().cover!])}>
                     <View
                       onPress={() => void openItem(item())}
                       role="button"
@@ -802,6 +817,9 @@ export function ForYouView() {
                     >
                       <Image
                         src={item().cover!}
+                        onError={() =>
+                          hiddenFeedCovers.update((prev) => ({ ...prev, [item().cover!]: true }))
+                        }
                         style={{ width: 96, height: 72 }}
                         class="object-cover"
                       />

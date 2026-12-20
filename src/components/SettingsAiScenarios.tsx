@@ -12,6 +12,7 @@ import {
   activeChatModel,
   activeChatProviderId,
   escapeDismissTick,
+  invalidateTranslatedTitles,
   isProviderReadyInSettings,
   localAgents,
   notify,
@@ -241,7 +242,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "chat",
     title: "AI 问答与伴读",
-    desc: "文章、电子书、音视频伴读对话与知识库提问（也可在问答框随时切换）",
+    desc: "文章、书籍与音视频伴读问答",
     pKey: "chatProvider",
     mKey: "chatModel",
     eKey: "chatEffort",
@@ -249,7 +250,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "article",
     title: "深度精读",
-    desc: "音视频整期深度精读长文生成，建议使用中高档推理模型",
+    desc: "音视频深度精读长文，建议用推理模型",
     pKey: "articleProvider",
     mKey: "articleModel",
     eKey: "articleEffort",
@@ -257,7 +258,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "guide",
     title: "AI 导读与速读",
-    desc: "音视频核心观点导读、Hacker News 社区讨论速读与跨模态学习画像",
+    desc: "音视频导读、HN 讨论速读与学习画像",
     pKey: "guideProvider",
     mKey: "guideModel",
     eKey: "guideEffort",
@@ -265,7 +266,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "briefing",
     title: "今日细品（每日晨报）",
-    desc: "每日 3 篇必精读 + 10 条速览的多源交叉分析、双语标题与换篇精编（推荐快速或主力模型）",
+    desc: "今日 3+10 简报编排与双语标题",
     pKey: "briefingProvider",
     mKey: "briefingModel",
     eKey: "briefingEffort",
@@ -273,7 +274,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "cards",
     title: "知识卡片生成",
-    desc: "文章、音视频与电子书的小红书多页知识卡片提炼与排版",
+    desc: "小红书风格多页知识卡片提炼排版",
     pKey: "cardsProvider",
     mKey: "cardsModel",
     eKey: "cardsEffort",
@@ -281,7 +282,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "title",
     title: "列表标题翻译",
-    desc: "播客、视频、信息流与动态列表的外语标题自动双语（默认免费谷歌翻译，可切换轻量模型）",
+    desc: "信息流与视听列表外语标题双语",
     pKey: "titleProvider",
     mKey: "titleModel",
     eKey: "titleEffort",
@@ -290,7 +291,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "bilingual",
     title: "双语对照与划词翻译",
-    desc: "外文文章/动态逐段双语对照、HN 评论双语翻译、漫步摘要与划词 AI 翻译",
+    desc: "文章/动态双语对照、HN 评论与划词翻译",
     pKey: "bilingualProvider",
     mKey: "bilingualModel",
     eKey: "bilingualEffort",
@@ -299,7 +300,7 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
   {
     id: "translate",
     title: "音视频字幕翻译",
-    desc: "播客与视频逐句双语字幕批量翻译（推荐轻量快速模型或免费谷歌翻译）",
+    desc: "播客与视频双语字幕批量翻译",
     pKey: "translateProvider",
     mKey: "translateModel",
     eKey: "translateEffort",
@@ -452,6 +453,16 @@ export function SettingsAiScenarios() {
       activeChatProviderId.set(effChatP);
       activeChatModel.set(normalizeModelId(effChatP, effChatM));
 
+      if (
+        "titleTranslateMode" in patch ||
+        "titleProvider" in patch ||
+        "titleModel" in patch ||
+        "defaultProvider" in patch ||
+        "defaultModel" in patch
+      ) {
+        invalidateTranslatedTitles();
+      }
+
       notify(`已更新「${label}」模型配置`);
     } catch (e) {
       notify(`保存失败：${String(e)}`, "error");
@@ -469,7 +480,7 @@ export function SettingsAiScenarios() {
             按场景分配模型
           </Text>
           <Text class="text-[12px] text-muted-foreground">
-            · 为问答、精读、导读、卡片、双语对照、字幕与章节分别指定服务商和模型档位
+            · 按场景单独指定服务商与模型
           </Text>
         </View>
       </View>
@@ -549,7 +560,7 @@ export function SettingsAiScenarios() {
             };
 
             const providerDisplay = () => {
-              if (isGoogleTranslate()) return "谷歌翻译（免费）";
+              if (isGoogleTranslate()) return "免费翻译（B站/微软/谷歌）";
               if (isDefaultRow()) return providerLabel(defaultProviderId());
               if (!rawProvVal()) return `跟随默认（${providerLabel(defaultProviderId())}）`;
               return providerLabel(rawProvVal());
@@ -566,8 +577,8 @@ export function SettingsAiScenarios() {
               if (supportsGoogle()) {
                 opts.push({
                   value: "__google__",
-                  label: "谷歌翻译（免费）",
-                  sub: "不消耗模型额度，极速出字",
+                  label: "免费翻译（B站/微软/谷歌）",
+                  sub: "免 Key 免费，优先 B 站翻译模型",
                 });
               }
               const base = baseProviderChoices();

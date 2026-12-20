@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on nsh primitives (signal, Text, View), sipApi, appStore (notify, settingsSubTab, sipSettings, updateSipTypography), xBookmarks store (refreshXStatus), socialMeta (SHOW_XHS_UI_ENTRY), PlatformIcon, SipButton, SocialXTab, SocialPlatformTab, SocialMorePlatformsTab, SocialLoginDialog, JikeFollowsDialog, and Icons
- * [OUTPUT]: exports SettingsSocialPanel social platform center ([X] [微博] [即刻] [知乎] [更多平台], with feature-flagged [小红书]) uniting login, inline per-platform subscriptions, X Bookmarks, and collapsed advanced options
+ * [OUTPUT]: exports SettingsSocialPanel social platform center ([X] [微博] [即刻] [知乎] [公众号] [Reddit] [YouTube] [B 站] [更多平台], with feature-flagged [小红书]) uniting login, inline per-platform subscriptions, X Bookmarks, and collapsed advanced options
  * [POS]: Mounted as Settings › 社交平台 inside SettingsView
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -15,9 +15,10 @@ import {
 import { refreshXStatus } from "../store/xBookmarks";
 import type { SocialConfigStatus } from "../types";
 import { SHOW_XHS_UI_ENTRY } from "../utils/socialMeta";
-import { Globe, Ico } from "./Icons";
+import { Globe, Ico, MessageCircle } from "./Icons";
 import {
   JikeFollowsDialog,
+  RedditFollowsDialog,
   WeiboFollowsDialog,
   ZhihuFollowsDialog,
 } from "./JikeFollowsDialog";
@@ -27,32 +28,38 @@ import { SocialLoginDialog } from "./SocialLoginDialog";
 import { SocialMorePlatformsTab } from "./SocialMorePlatformsTab";
 import { SocialPlatformTab, type ManagedSocialPlatform } from "./SocialPlatformTab";
 import { SocialVideoTab, YouTubeBrandIcon } from "./SocialVideoTab";
+import { SocialWechatTab } from "./SocialWechatTab";
 import { SocialXTab } from "./SocialXTab";
 import { bilibiliAuth, refreshBilibiliAuthStatus } from "./BilibiliLoginDialog";
+import { refreshTedAuthStatus, tedAuth } from "./TedLoginDialog";
 import { refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
 
-export type SocialTabId = "x" | "weibo" | "jike" | "zhihu" | "youtube" | "bilibili" | "xiaohongshu" | "more";
-type LoginPlatformId = "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu";
+export type SocialTabId = "x" | "weibo" | "jike" | "zhihu" | "wechat" | "reddit" | "youtube" | "bilibili" | "ted" | "xiaohongshu" | "more";
+type LoginPlatformId = "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | "wechat" | "reddit";
 type TestPlatformId =
   | "weibo"
   | "x"
   | "jike"
   | "zhihu"
   | "xiaohongshu"
+  | "wechat"
+  | "wechat_dajiala"
   | "bluesky"
   | "reddit"
   | "github"
   | "hn"
-  | "v2ex"
-  | "rsshub";
+  | "v2ex";
 
 const SOCIAL_TABS: { id: SocialTabId; label: string }[] = [
   { id: "x", label: "X" },
   { id: "weibo", label: "微博" },
   { id: "jike", label: "即刻" },
   { id: "zhihu", label: "知乎" },
+  { id: "wechat", label: "公众号" },
+  { id: "reddit", label: "Reddit" },
   { id: "youtube", label: "YouTube" },
   { id: "bilibili", label: "B 站" },
+  { id: "ted", label: "TED" },
   ...(SHOW_XHS_UI_ENTRY ? [{ id: "xiaohongshu" as const, label: "小红书" }] : []),
   { id: "more", label: "更多平台" },
 ];
@@ -63,6 +70,7 @@ export function SettingsSocialPanel() {
   const jikeFollowsOpen = signal(false);
   const weiboFollowsOpen = signal(false);
   const zhihuFollowsOpen = signal(false);
+  const redditFollowsOpen = signal(false);
   const saving = signal(false);
   const loggingOut = signal<"" | LoginPlatformId>("");
   const resettingCircuit = signal(false);
@@ -80,6 +88,7 @@ export function SettingsSocialPanel() {
   void loadConfig();
   if (youtubeSignedIn() === null) void refreshYouTubeAuthStatus();
   if (bilibiliAuth() === null) void refreshBilibiliAuthStatus();
+  if (tedAuth() === null) void refreshTedAuthStatus();
 
   const socialVisible = () => sipSettings().showSocial !== false;
 
@@ -90,8 +99,11 @@ export function SettingsSocialPanel() {
       raw === "weibo" ||
       raw === "jike" ||
       raw === "zhihu" ||
+      raw === "wechat" ||
+      raw === "reddit" ||
       raw === "youtube" ||
       raw === "bilibili" ||
+      raw === "ted" ||
       (SHOW_XHS_UI_ENTRY && raw === "xiaohongshu") ||
       raw === "more"
     ) {
@@ -112,10 +124,16 @@ export function SettingsSocialPanel() {
         return Boolean(c.jikeCookieConfigured);
       case "zhihu":
         return Boolean(c.zhihuCookieConfigured);
+      case "wechat":
+        return Boolean(c.wechatMpConfigured || c.wechatDajialaConfigured);
+      case "reddit":
+        return Boolean(c.redditCookieConfigured);
       case "youtube":
         return Boolean(youtubeSignedIn());
       case "bilibili":
         return Boolean(bilibiliAuth()?.signedIn);
+      case "ted":
+        return Boolean(tedAuth()?.signedIn);
       case "xiaohongshu":
         return Boolean(c.xhsCookieConfigured);
       default:
@@ -132,8 +150,8 @@ export function SettingsSocialPanel() {
     try {
       const next = await sipApi.saveSocialConfig(patch);
       cfg.set(next);
-      if (patch.rsshubBaseUrl) {
-        await updateSipTypography({ rsshubBaseUrl: next.rsshubBaseUrl });
+      if (patch.wechatBridgeBaseUrl !== undefined) {
+        await updateSipTypography({ wechatBridgeBaseUrl: next.wechatBridgeBaseUrl ?? "" });
       }
       notify(`已保存${label}`);
     } catch (e) {
@@ -155,6 +173,8 @@ export function SettingsSocialPanel() {
         jike: "已退出即刻登录态",
         zhihu: "已退出知乎登录态",
         xiaohongshu: "已退出小红书登录态",
+        wechat: "已退出微信公众平台登录态",
+        reddit: "已退出 Reddit 登录态",
       };
       notify(labelMap[platform]);
     } catch (e) {
@@ -185,7 +205,12 @@ export function SettingsSocialPanel() {
       const res = await sipApi.testSocialConnection(platform);
       testResults.update((m) => ({
         ...m,
-        [platform]: { ok: true, text: `✓ ${res.message} · ${res.ms}ms` },
+        [platform]: {
+          ok: Boolean(res.ok),
+          text: res.ok
+            ? `✓ ${res.message} · ${res.ms}ms`
+            : `✗ ${res.message}${res.ms ? ` · ${res.ms}ms` : ""}`,
+        },
       }));
     } catch (e) {
       testResults.update((m) => ({
@@ -198,6 +223,7 @@ export function SettingsSocialPanel() {
         void loadConfig();
   if (youtubeSignedIn() === null) void refreshYouTubeAuthStatus();
   if (bilibiliAuth() === null) void refreshBilibiliAuthStatus();
+  if (tedAuth() === null) void refreshTedAuthStatus();
       }
     }
   }
@@ -222,17 +248,28 @@ export function SettingsSocialPanel() {
                     : "flex-row items-center gap-1.5 rounded-lg border border-transparent px-3 py-1.5 hover:bg-accent active:opacity-80"
                 }
               >
-                <If
-                  when={tab().id === "more"}
-                  else={
-                    <If
-                      when={tab().id === "youtube"}
-                      else={<PlatformIcon platform={tab().id} size={14} variant="badge" />}
-                    >
-                      <YouTubeBrandIcon size={14} />
-                    </If>
-                  }
-                >
+                  <If
+                    when={tab().id === "more"}
+                    else={
+                      <If
+                        when={tab().id === "wechat"}
+                        else={
+                          <If
+                            when={tab().id === "youtube"}
+                            else={<PlatformIcon platform={tab().id} size={14} variant="badge" />}
+                          >
+                            <YouTubeBrandIcon size={14} />
+                          </If>
+                        }
+                      >
+                        <Ico
+                          icon={MessageCircle}
+                          size={13}
+                          class={active() ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground"}
+                        />
+                      </If>
+                    }
+                  >
                   <Ico
                     icon={Globe}
                     size={13}
@@ -301,7 +338,8 @@ export function SettingsSocialPanel() {
           activeTab() === "weibo" ||
           activeTab() === "jike" ||
           activeTab() === "zhihu" ||
-          activeTab() === "xiaohongshu"
+          activeTab() === "xiaohongshu" ||
+          activeTab() === "reddit"
         }
       >
         <SocialPlatformTab
@@ -321,14 +359,33 @@ export function SettingsSocialPanel() {
                 ? () => jikeFollowsOpen.set(true)
                 : activeTab() === "zhihu"
                   ? () => zhihuFollowsOpen.set(true)
-                  : undefined
+                  : activeTab() === "reddit"
+                    ? () => redditFollowsOpen.set(true)
+                    : undefined
           }
           onSavePatch={savePatch}
         />
       </If>
 
-      <If when={activeTab() === "youtube" || activeTab() === "bilibili"}>
-        <SocialVideoTab platform={activeTab() as "youtube" | "bilibili"} />
+      <If when={activeTab() === "wechat"}>
+        <SocialWechatTab
+          cfg={() => cfg()}
+          saving={() => saving()}
+          loggingOut={() => loggingOut()}
+          resettingCircuit={() => resettingCircuit()}
+          testingPlatform={() => testingPlatform()}
+          testResults={() => testResults()}
+          onOpenLogin={() => loginPlatform.set("wechat")}
+          onLogout={() => handleLogout("wechat")}
+          onResetCircuit={handleResetCircuit}
+          onRunTest={() => runTest("wechat")}
+          onRunDajialaTest={() => runTest("wechat_dajiala")}
+          onSavePatch={savePatch}
+        />
+      </If>
+
+      <If when={activeTab() === "youtube" || activeTab() === "bilibili" || activeTab() === "ted"}>
+        <SocialVideoTab platform={activeTab() as "youtube" | "bilibili" | "ted"} />
       </If>
 
       <If when={activeTab() === "more"}>
@@ -352,7 +409,7 @@ export function SettingsSocialPanel() {
           if (p === "x") {
             void refreshXStatus(false);
           }
-          if (p === "x" || p === "weibo" || p === "jike" || p === "zhihu") {
+          if (p === "x" || p === "weibo" || p === "jike" || p === "zhihu" || p === "reddit") {
             void runTest(p);
           }
         }}
@@ -369,6 +426,10 @@ export function SettingsSocialPanel() {
       <ZhihuFollowsDialog
         open={zhihuFollowsOpen}
         onClose={() => zhihuFollowsOpen.set(false)}
+      />
+      <RedditFollowsDialog
+        open={redditFollowsOpen}
+        onClose={() => redditFollowsOpen.set(false)}
       />
     </View>
   );

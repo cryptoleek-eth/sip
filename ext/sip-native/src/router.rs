@@ -1,14 +1,15 @@
 /**
  * [INPUT]: system_fonts 提供本机字体列表查询。study 提供字幕与校准操作。transcript_history 提供版本交换。reading_cache 提供书籍缓存。transcription 提供单集识别控制。depends on state::SipState, rss_db, rss_api, discovery, hackerbooks, hn, hn_discussion, media, walk_translation, quote_poster, weread_policy, weread_sync, serde_json
- * [OUTPUT]: `/rss/article` 移除短摘要个人 RSS 的同步整源重拉阻塞以实现本地亚毫秒直出；`/rss/articles` 与节目列表均支持 `offset`+`hasMore` 分页；`/rss/personal/refresh` 与 `/social/refresh` 直接返回最新 `personalFeeds` 省去前端全量 `/bootstrap`。提供精选源单体与批量更新（`/rss/qiaomu/update`、`/rss/qiaomu/batch`）、个人源批量更新/恢复/批量标已读（`/rss/personal/batch`、`/rss/personal/restore`、`/rss/sources/batch-read`）、节目自定义改名（`/media/show/update`）、本地文件夹分组（`/obsidian/source/group`）、分组拖拽排序（`/rss/folders/reorder`）与订阅桶手动排序（`/rss/subscriptions/order`）及 Hacker News 双轨接口（`/hn/stories`、`/hn/discussion`、`/hn/discussion/generate`、`/hn/comments/translate`）。 未指定转写模型时交给 media 解析。分组移动只接收名称与方向。exports dispatch(route, body) handling all JSON-RPC calls from the TSX UI
+ * [OUTPUT]: /rss/articles/batch-read 只接收文章 ID。精选同步返回入库后的未读数。`/rss/article` 在 markRead 为 false 时只预取正文。移除短摘要个人 RSS 的同步整源重拉阻塞以实现本地亚毫秒直出；`/rss/articles` 与节目列表均支持 `offset`+`hasMore` 分页；`/rss/personal/refresh` 与 `/social/refresh` 直接返回最新 `personalFeeds` 省去前端全量 `/bootstrap`。提供精选源单体与批量更新（`/rss/qiaomu/update`、`/rss/qiaomu/batch`）、个人源批量更新/恢复/批量标已读（`/rss/personal/batch`、`/rss/personal/restore`、`/rss/sources/batch-read`）、节目自定义改名（`/media/show/update`）、本地文件夹分组（`/obsidian/source/group`）、分组拖拽排序（`/rss/folders/reorder`）与订阅桶手动排序（`/rss/subscriptions/order`）及 Hacker News 双轨接口（`/hn/stories`、`/hn/discussion`、`/hn/discussion/generate`、`/hn/comments/translate`）。 未指定转写模型时交给 media 解析。分组移动只接收名称与方向。exports dispatch(route, body) handling all JSON-RPC calls from the TSX UI
  * [POS]: Single unified IPC router bridging TSX UI requests to Rust RSS/SubCast/AI modules
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::{
     ambient_brain, book_ai, book_db, book_discovery, book_meta, book_read_along, book_tools,
-    book_webdav, cards, daily_briefing, discovery, hn, hn_discussion, kindle_sync, knowledge,
+    book_webdav, briefing_audio_export, briefing_video, cards, daily_briefing, discovery, hn, hn_discussion, kindle_sync, knowledge,
     mcp_server, media,
     obsidian_source, recommender, rss_api, rss_db::RssDb, social, state::SipState, stats,
+    stream_ranker,
     system_fonts, web_archive, weread_sync, x_bookmarks, x_sync_sources,
 };
 use anyhow::{anyhow, Result};
@@ -61,12 +62,14 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             }
             let book_appearance = state.book_db.lock().get_appearance();
             let book_prompts = state.book_db.lock().get_quick_prompts();
+            let (link_count, local_count) = subcast_core::db::count_single_collections(&state.subcast.db.lock()).unwrap_or((0, 0));
             json!({
                 "qiaomuSources": sources,
                 "personalFeeds": personal_feeds,
                 "folders": folders,
                 "showGroups": show_groups,
                 "shows": shows,
+                "mediaCollections": { "linkCount": link_count, "localCount": local_count },
                 "settings": settings,
                 "books": books,
                 "bookAppearance": book_appearance,
@@ -92,6 +95,61 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
         "/media/shadow/stop" => crate::shadow_rpc::stop(),
         "/media/shadow/open-mic-settings" => crate::shadow_rpc::open_mic_settings(),
         "/export/pdf" => state.rt.block_on(crate::pdf_export::export_pdf_to_downloads(&payload))?,
+        "/export/annotated-pdf" => crate::pdf_export::save_annotated_pdf_to_downloads(&payload)?,
+        "/export/articles-epub" => crate::epub_digest::export_articles_epub(&state, &payload)?,
+        "/kindle/send-articles-epub" => {
+            crate::epub_digest::send_articles_epub_to_kindle(&state, &payload)?
+        }
+        "/library/import/preview" => crate::library_transfer::preview_import_payload(&payload)?,
+        "/library/import/run" => crate::library_transfer::import_library_payload(&state, &payload)?,
+        "/library/export/zip" => {
+            crate::library_transfer::export_full_library_zip(&state, &payload)?
+        }
+        "/system/reveal-path" => {
+            let raw = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("缺少路径 path"))?;
+            let path = std::path::Path::new(raw);
+            #[cfg(target_os = "macos")]
+            {
+                let mut cmd = std::process::Command::new("open");
+                if path.is_file() {
+                    cmd.arg("-R").arg(path);
+                } else if path.is_dir() {
+                    cmd.arg(path);
+                } else if let Some(parent) = path.parent() {
+                    cmd.arg(parent);
+                }
+                let _ = cmd.spawn();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if path.is_file() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", raw))
+                        .spawn();
+                } else {
+                    let _ = std::process::Command::new("explorer").arg(raw).spawn();
+                }
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                let target = if path.is_dir() {
+                    raw.to_string()
+                } else {
+                    path.parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| raw.to_string())
+                };
+                let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+            }
+            json!({ "ok": true, "path": raw })
+        }
+        "/pdf/layout-model/status" => crate::pdf_layout_model::model_status()?,
+        "/pdf/layout-model/ensure" => state.rt.block_on(crate::pdf_layout_model::ensure_model())?,
         "/tasks" => json!({ "tasks": crate::transcription::tasks(&state) }),
         "/activity/history" => {
             let limit = payload
@@ -101,7 +159,11 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             crate::activity_history::list_history(&state, limit)?
         }
         "/activity/upsert" => crate::activity_history::upsert_from_payload(&state, &payload)?,
-        "/activity/clear-completed" => crate::activity_history::clear_completed(&state)?,
+        "/activity/dismiss" => crate::activity_history::dismiss_record(&state, &payload)?,
+        "/activity/clear-completed" => crate::activity_history::clear_completed(&state, &payload)?,
+        "/activity/export-artifact" => {
+            crate::activity_history::export_artifact_to_downloads(&payload)?
+        }
         "/activity/rescan" => {
             let limit = payload
                 .get("limit")
@@ -113,6 +175,7 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let kind = payload.get("kind").and_then(Value::as_str);
             crate::activity_history::open_outputs_dir(&state, kind)?
         }
+        "/chat/append" => append_chat_turns(&state, &payload)?,
         "/media/transcription/restore" => {
             let raw_id = payload["id"].as_str().ok_or_else(|| anyhow!("请先打开节目"))?;
             let id = media::resolve_episode_id(&state, raw_id)?;
@@ -163,18 +226,15 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             state.rt.block_on(async {
-                let sources = if sync_sources
-                    || state.rss_db.lock().list_qiaomu_sources()?.is_empty()
-                {
-                    rss_api::sync_qiaomu_sources(&state).await?
-                } else {
-                    state.rss_db.lock().list_qiaomu_sources()?
-                };
+                if sync_sources || !state.rss_read().has_qiaomu_sources()? {
+                    rss_api::sync_qiaomu_sources(&state).await?;
+                }
                 let page = if source_id.is_none() && divider.is_some_and(|d| !d.is_empty()) {
                     rss_api::sync_qiaomu_divider_entries(&state, divider.unwrap(), 10).await?
                 } else {
                     rss_api::sync_qiaomu_entries(&state, source_id, cursor, limit).await?
                 };
+                let sources = state.rss_read().list_qiaomu_sources()?;
                 Ok::<Value, anyhow::Error>(json!({
                     "sources": sources,
                     "sync": page,
@@ -195,38 +255,81 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let query = payload.get("query").and_then(Value::as_str);
+            let sort = payload.get("sort").and_then(Value::as_str).unwrap_or("latest");
+            let session_id = payload.get("sessionId").and_then(Value::as_str);
+            let refresh_seed = payload.get("refreshSeed").and_then(Value::as_u64).unwrap_or(0);
             let limit = payload.get("limit").and_then(Value::as_i64).unwrap_or(120).clamp(1, 500);
             let offset = payload.get("offset").and_then(Value::as_i64).unwrap_or(0).max(0);
-            let mut articles = state.rss_read().list_articles_paged(
-                origin,
-                source_id,
-                divider,
-                group_name,
-                only_bookmarked,
-                only_unread,
-                query,
-                limit + 1,
-                offset,
-            )?;
-            let has_more = articles.len() > limit as usize;
-            if has_more {
-                articles.truncate(limit as usize);
+            if sort == "recommended" {
+                stream_ranker::rank_article_stream(
+                    &state,
+                    origin,
+                    source_id,
+                    divider,
+                    group_name,
+                    only_bookmarked,
+                    only_unread,
+                    query,
+                    limit as usize,
+                    offset as usize,
+                    session_id,
+                    refresh_seed,
+                )?
+            } else {
+                let mut articles = state.rss_read().list_articles_paged(
+                    origin,
+                    source_id,
+                    divider,
+                    group_name,
+                    only_bookmarked,
+                    only_unread,
+                    query,
+                    limit + 1,
+                    offset,
+                )?;
+                let has_more = articles.len() > limit as usize;
+                if has_more {
+                    articles.truncate(limit as usize);
+                }
+                json!({ "articles": articles, "hasMore": has_more })
             }
-            json!({ "articles": articles, "hasMore": has_more })
         }
         "/rss/article" => {
             let id = payload
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("缺少文章 id"))?;
-            let cached = state.rss_read().get_article(id)?;
+            let mark_read = payload.get("markRead").and_then(Value::as_bool).unwrap_or(true);
+            let mut cached = state.rss_read().get_article(id)?;
             if cached.is_none() {
                 if let Some(preview_art) = state.get_preview_article(id) {
+                    let preview_art = if crate::x_client::needs_x_article_hydration(&preview_art) {
+                        match state
+                            .rt
+                            .block_on(crate::x_client::hydrate_x_article(&state, &preview_art, false))
+                        {
+                            Ok(h) => {
+                                state.cache_preview_article(h.clone());
+                                h
+                            }
+                            Err(_) => preview_art,
+                        }
+                    } else {
+                        preview_art
+                    };
                     let chat = state.rss_read().get_article_chat(id);
                     return Ok(serde_json::to_string(&json!({
                         "article": preview_art,
                         "chat": chat,
                     }))?);
+                }
+            }
+            // 在等待网络前登记本次打开。慢响应不能覆盖用户随后点的“标为未读”。
+            let opened_directly = cached.is_none();
+            if mark_read {
+                if let Some(article) = cached.as_mut() {
+                    state.rss_db.lock().set_read(id, true)?;
+                    article.is_read = true;
                 }
             }
             let needs_remote = match &cached {
@@ -254,49 +357,51 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let needs_weibo_hydration = cached
                 .as_ref()
                 .is_some_and(crate::weibo::needs_weibo_longtext_hydration);
-            let article = if needs_remote {
+            let needs_x_article_hydration = cached
+                .as_ref()
+                .is_some_and(crate::x_client::needs_x_article_hydration);
+            let mut article = if needs_remote {
                 match state
                     .rt
                     .block_on(rss_api::fetch_qiaomu_article_detail(&state, id))
                 {
                     Ok(a) => a,
-                    Err(e) => {
-                        if let Some(c) = cached {
-                            let _ = state.rss_db.lock().set_read(id, true);
-                            c
-                        } else {
-                            return Err(e);
-                        }
-                    }
+                    Err(e) => cached.ok_or(e)?,
                 }
             } else if needs_xhs_hydration {
                 let existing = cached.unwrap();
-                let hydrated = match state
+                match state
                     .rt
                     .block_on(crate::xiaohongshu::hydrate_xiaohongshu_article(&state, &existing))
                 {
                     Ok(h) => h,
                     Err(_) => existing,
-                };
-                let _ = state.rss_db.lock().set_read(id, true);
-                hydrated
+                }
             } else if needs_weibo_hydration {
                 let existing = cached.unwrap();
-                let hydrated = match state
+                match state
                     .rt
                     .block_on(crate::weibo::hydrate_weibo_article(&state, &existing, false))
                 {
                     Ok((h, _)) => h,
                     Err(_) => existing,
-                };
-                let _ = state.rss_db.lock().set_read(id, true);
-                hydrated
+                }
+            } else if needs_x_article_hydration {
+                let existing = cached.unwrap();
+                match state
+                    .rt
+                    .block_on(crate::x_client::hydrate_x_article(&state, &existing, true))
+                {
+                    Ok(h) => h,
+                    Err(_) => existing,
+                }
             } else {
-                let db = state.rss_db.lock();
-                db.set_read(id, true)?;
-                db.get_article(id)?
-                    .ok_or_else(|| anyhow!("文章不存在：{id}"))?
+                cached.ok_or_else(|| anyhow!("文章不存在：{id}"))?
             };
+            if mark_read && opened_directly {
+                state.rss_db.lock().set_read(id, true)?;
+                article.is_read = true;
+            }
             let chat = state.rss_read().get_article_chat(id);
             json!({ "article": article, "chat": chat })
         }
@@ -505,7 +610,10 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .unwrap_or("full");
             obsidian_source::export_to_obsidian_vault(&state, target_dir, query_dsl, mode)?
         }
-        "/obsidian/revision" => json!({ "revision": obsidian_source::current_vault_revision() }),
+        "/obsidian/revision" => json!({
+            "revision": obsidian_source::current_vault_revision(),
+            "pendingClip": crate::web_clipper::take_pending_clip_arrival(),
+        }),
         // ── 外部链接抓取为本地图文 Markdown（Obsidian Web Clipper 体验）──
         "/clip/folder/get" => {
             let (dir, is_default) = crate::web_clipper::resolve_clip_folder(&state);
@@ -598,6 +706,28 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(6) as usize;
             ambient_brain::find_ambient_connections(&state, article_id, query_text, limit)?
         }
+        "/knowledge/ambient/refine" => {
+            let article_id = payload
+                .get("articleId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少文章 articleId"))?;
+            let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(4) as usize;
+            let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
+            state
+                .rt
+                .block_on(ambient_brain::refine_ambient_connections_ai(&state, article_id, limit, force))?
+        }
+        "/knowledge/ambient/dismiss" => {
+            let article_id = payload
+                .get("articleId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少文章 articleId"))?;
+            let target_key = payload
+                .get("targetKey")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少 targetKey"))?;
+            ambient_brain::dismiss_ambient_connection(&state, article_id, target_key)?
+        }
         "/knowledge/search" => {
             let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
             let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
@@ -627,6 +757,8 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 "status": mcp_server::get_mcp_status_payload(&state),
             })
         }
+        "/diagnostics/run" => serde_json::to_value(crate::diagnostics::run_diagnostics(&state))?,
+        "/capabilities/list" => crate::capabilities::capabilities_catalog_json(),
         "/rss/mark-all-read" => {
             let origin = payload.get("origin").and_then(Value::as_str);
             let source_id = payload.get("sourceId").and_then(Value::as_str);
@@ -785,9 +917,10 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 "folders": folders,
             })
         }
-        "/rss/sources/batch-read" => {
-            let source_ids: Vec<String> = payload
-                .get("sourceIds")
+        "/rss/sources/batch-read" | "/rss/articles/batch-read" => {
+            let by_article = route == "/rss/articles/batch-read";
+            let ids: Vec<String> = payload
+                .get(if by_article { "articleIds" } else { "sourceIds" })
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
@@ -796,7 +929,11 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 })
                 .unwrap_or_default();
             let db = state.rss_db.lock();
-            let count = db.batch_mark_sources_read(&source_ids)?;
+            let count = if by_article {
+                db.batch_mark_articles_read(&ids)?
+            } else {
+                db.batch_mark_sources_read(&ids)?
+            };
             let personal_feeds = db.list_personal_feeds()?;
             let obsidian_sources = db.list_obsidian_sources().unwrap_or_default();
             let qiaomu_sources = db.list_qiaomu_sources().unwrap_or_default();
@@ -1043,9 +1180,82 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
         "/media/shows" => media::list_shows(&state)?,
         "/media/episodes" => {
             let show_id = payload.get("showId").and_then(Value::as_str);
+            let collection = payload.get("collection").and_then(Value::as_str);
+            let platform = payload.get("platform").and_then(Value::as_str);
             let limit = payload.get("limit").and_then(Value::as_i64).unwrap_or(80);
-            media::list_episodes(&state, show_id, limit, payload.get("offset").and_then(Value::as_i64).unwrap_or(0))?
+            let offset = payload.get("offset").and_then(Value::as_i64).unwrap_or(0);
+            media::list_episodes(&state, show_id, collection, platform, limit, offset)?
         }
+        "/media/episode/delete" => {
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少 episode id"))?;
+            let delete_managed_file = payload
+                .get("deleteManagedFile")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            media::delete_episode(&state, id, delete_managed_file)?
+        }
+        "/media/episode/rename" => {
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少 episode id"))?;
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            media::rename_episode(&state, id, title)?
+        }
+        "/media/local/import" => {
+            let mut paths: Vec<String> = payload
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                if let Some(p) = payload.get("path").and_then(Value::as_str) {
+                    paths.push(p.to_string());
+                }
+            }
+            let mode = payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("managed");
+            crate::local_media::import_local_files(state.clone(), paths, mode)?
+        }
+        "/media/local/relocate" => {
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少 episode id"))?;
+            let path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少新的本地文件路径"))?;
+            crate::local_media::relocate_local_file(&state, id, path)?
+        }
+        "/media/local/reveal" => {
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少 episode id"))?;
+            crate::local_media::reveal_local_file(&state, id)?
+        }
+        "/media/local/pick" => {
+            let multiple = payload
+                .get("multiple")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            crate::local_media::pick_local_media_files(multiple)?
+        }
+        "/media/local/stats" => crate::local_media::local_media_stats(&state)?,
         "/media/subscribe" => {
             let input = payload
                 .get("input")
@@ -1055,7 +1265,8 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let mut shows = subcast_core::db::list_shows(&state.subcast.db.lock())?;
             let db = state.rss_db.lock();
             apply_media_show_names(&db, &mut shows);
-            json!({ "added": res, "shows": shows })
+            let (link_count, local_count) = subcast_core::db::count_single_collections(&state.subcast.db.lock()).unwrap_or((0, 0));
+            json!({ "added": res, "shows": shows, "collections": { "linkCount": link_count, "localCount": local_count } })
         }
         "/media/refresh" => {
             let show_id = payload.get("showId").and_then(Value::as_str);
@@ -1184,11 +1395,50 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .rt
                 .block_on(crate::bilibili::list_followings(&state, page, page_size))?
         }
+        "/media/ted-auth/status" => {
+            state.rt.block_on(crate::ted::auth_status(false))?
+        }
+        "/media/ted-auth/refresh" => {
+            state.rt.block_on(crate::ted::auth_status(true))?
+        }
+        "/media/ted-auth/sign-out" => {
+            state
+                .rt
+                .block_on(tokio::task::spawn_blocking(crate::ted::logout))
+                .unwrap_or_else(|_| json!({ "ok": true, "signedIn": false }))
+        }
+        "/media/ted/search" => {
+            let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(12) as usize;
+            state.rt.block_on(crate::ted::search(&state, query, limit))?
+        }
+        "/media/ted/browse" => {
+            let topic = payload.get("topic").and_then(Value::as_str).unwrap_or("newest");
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(16) as usize;
+            state.rt.block_on(crate::ted::browse(&state, topic, limit))?
+        }
+        "/media/ted/my-list" => {
+            state.rt.block_on(crate::ted::list_my_list(&state))?
+        }
+        "/media/ted/ensure-latest" => {
+            let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
+            state.rt.block_on(crate::ted::ensure_latest_show(&state, force))?
+        }
         "/labs/bluesky-filter" => {
             if let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) {
                 social::set_bluesky_filter_bypassed(&state, enabled)?;
             }
             json!({ "bypassBlueskyFilter": social::bluesky_filter_bypassed(&state) })
+        }
+        "/media/seed-starter" => {
+            let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
+            media::seed_bundled_showcase_episode(&state, force)?
         }
         "/media/transcript/fetch" => {
             let id = payload
@@ -1299,7 +1549,11 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            state.rt.block_on(media::translate_titles(&state, items))?
+            let force = payload
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state.rt.block_on(media::translate_titles(&state, items, force))?
         }
         "/media/deep-article" => {
             let id = payload
@@ -1342,6 +1596,9 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let provider_id = payload.get("providerId").and_then(Value::as_str);
             let model = payload.get("model").and_then(Value::as_str);
             let stream_key = payload.get("streamKey").and_then(Value::as_str);
+            let target_count = payload
+                .get("targetCount")
+                .map(|v| v.as_u64().map(|n| n.min(u32::MAX as u64) as u32));
             state.rt.block_on(cards::generate_xhs_slides(
                 &state,
                 id,
@@ -1351,6 +1608,7 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 provider_id,
                 model,
                 stream_key,
+                target_count,
             ))?
         }
         "/rss/xhs-generate" => {
@@ -1373,6 +1631,9 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let provider_id = payload.get("providerId").and_then(Value::as_str);
             let model = payload.get("model").and_then(Value::as_str);
             let stream_key = payload.get("streamKey").and_then(Value::as_str);
+            let target_count = payload
+                .get("targetCount")
+                .map(|v| v.as_u64().map(|n| n.min(u32::MAX as u64) as u32));
             let article_fallback: Option<crate::rss_db::RssArticle> = payload
                 .get("article")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -1386,6 +1647,7 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 model,
                 article_fallback,
                 stream_key,
+                target_count,
             ))?
         }
         "/media/xhs-render" => state.rt.block_on(cards::render_xhs_slides(&payload))?,
@@ -1713,6 +1975,11 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .block_on(subcast_core::oauth::sign_out_oauth(provider))?;
             json!({ "ok": true, "provider": provider, "revoked": revoked })
         }
+
+        // ── Guided AI Reading Memory (MEMORY.md) Generator ───────────────────
+        "/ai/memory-generate" => state
+            .rt
+            .block_on(crate::ai_memory::generate_ai_memory(&state, &payload))?,
 
         // ── Conversational Image Generation (Seedream / Jimeng / Codex / Gemini / OpenAI)
         "/ai/image-gen" => state
@@ -2226,7 +2493,28 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let event_type = payload.get("eventType").and_then(Value::as_str).unwrap_or("");
             let value = payload.get("value").and_then(Value::as_f64).unwrap_or(1.0);
             let meta_text = payload.get("metaText").and_then(Value::as_str).unwrap_or("");
-            recommender::record_event(&state, item_id, item_kind, source_id, event_type, value, meta_text)?
+            let res = recommender::record_event(&state, item_id, item_kind, source_id, event_type, value, meta_text)?;
+            state.invalidate_stream_profile_cache();
+            res
+        }
+        "/recommend/impressions" => {
+            let items: Vec<(String, String)> = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            let id = v.get("id").and_then(Value::as_str)?.trim();
+                            if id.is_empty() {
+                                return None;
+                            }
+                            let sid = v.get("sourceId").and_then(Value::as_str).unwrap_or("").trim();
+                            Some((id.to_string(), sid.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            stream_ranker::record_impressions(&state, &items)?
         }
         "/recommend/daily-briefing" => {
             let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
@@ -2269,6 +2557,36 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             state
                 .rt
                 .block_on(daily_briefing::replace_briefing_deep_item(&state, dismissed_id, &exclude_ids))?
+        }
+        "/recommend/briefing/video-assets" => {
+            let date = payload
+                .get("date")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let force = payload.get("force").and_then(Value::as_bool).unwrap_or(false);
+            state
+                .rt
+                .block_on(briefing_video::prewarm_briefing_assets(&state, date, force))?
+        }
+        "/recommend/briefing/video-state" => {
+            let date = payload
+                .get("date")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            briefing_video::get_briefing_video_state(&state, date)?
+        }
+        "/recommend/briefing/video-start" => {
+            briefing_video::start_briefing_video(&state, payload)?
+        }
+        "/recommend/briefing/video-export-cover" => {
+            briefing_video::export_briefing_cover(&payload)?
+        }
+        "/recommend/briefing/export-audio" => {
+            state
+                .rt
+                .block_on(briefing_audio_export::export_briefing_audio(&state, &payload))?
         }
 
         // ── X (Twitter) Bookmarks Sync, Tombstones, Native GraphQL & OAuth 2.0 ─
@@ -2368,7 +2686,7 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .block_on(x_sync_sources::enrich_x_bookmark_external_link(&state, id))?
         }
 
-        // ── Social (X / Weibo / Bluesky / RSSHub) ────────────────────────────
+        // ── Social (X / Weibo / Bluesky / Jike / Zhihu / Reddit) ─────────────
         "/social/config" => social::get_social_config(&state),
         "/social/config/save" => social::save_social_config(&state, &payload)?,
         "/social/reset-circuit" => social::reset_x_circuit(&state),
@@ -2377,7 +2695,8 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 .get("platform")
                 .and_then(Value::as_str)
                 .unwrap_or("x");
-            social::capture_webview_cookie(&state, platform)?
+            let token = payload.get("token").and_then(Value::as_str);
+            social::capture_webview_cookie(&state, platform, token)?
         }
         "/social/logout-cookie" => {
             let platform = payload
@@ -2394,6 +2713,26 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let cleared = crate::wk_cookies::clear_platform_wk_cookies(platform);
             json!({ "ok": true, "clearedCookies": cleared })
         }
+        "/social/open-native-login" => {
+            let url = payload
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("登录账号");
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err(anyhow!("无效的登录链接"));
+            }
+            let ok = crate::wk_cookies::open_native_login_window(url, title);
+            json!({ "ok": ok })
+        }
+        "/social/close-native-login" => {
+            crate::wk_cookies::close_native_login_window();
+            json!({ "ok": true })
+        }
         "/social/test" => {
             let platform = payload
                 .get("platform")
@@ -2402,6 +2741,59 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             state
                 .rt
                 .block_on(social::test_social_connection(&state, platform))?
+        }
+        "/wechat/search" => {
+            let keyword = payload
+                .get("keyword")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(5);
+            let (accounts, cached, remain_money, source) = state
+                .rt
+                .block_on(crate::wechat_mp::search_wechat_accounts(&state, keyword, limit))?;
+            json!({
+                "accounts": accounts,
+                "cached": cached,
+                "remainMoney": remain_money,
+                "source": source,
+            })
+        }
+        "/wechat/search-articles" => {
+            let keyword = payload
+                .get("keyword")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (articles, cached, remain_money) = state
+                .rt
+                .block_on(crate::wechat_mp::search_wechat_articles(&state, keyword))?;
+            json!({
+                "articles": articles,
+                "cached": cached,
+                "remainMoney": remain_money,
+            })
+        }
+        "/wechat/subscribe-by-name" => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少公众号名称"))?;
+            let biz = payload.get("biz").and_then(Value::as_str);
+            let ghid = payload.get("ghid").and_then(Value::as_str);
+            let avatar = payload.get("avatar").and_then(Value::as_str);
+            let group = payload.get("group").and_then(Value::as_str);
+            let (feed, count) = state.rt.block_on(crate::wechat_mp::subscribe_wechat_by_name(
+                &state, name, biz, ghid, avatar, group,
+            ))?;
+            let personal_feeds = state.rss_db.lock().list_personal_feeds()?;
+            json!({
+                "feed": feed,
+                "count": count,
+                "personalFeeds": personal_feeds,
+            })
         }
         "/social/search" => {
             let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
@@ -2413,6 +2805,18 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             state
                 .rt
                 .block_on(social::search_people(&state, query, platform, limit))?
+        }
+        "/social/starter-packs" => crate::social_discover::list_starter_packs(&state),
+        "/social/search-content" => {
+            let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+            let platform = payload.get("platform").and_then(Value::as_str).unwrap_or("all");
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(16) as usize;
+            state.rt.block_on(
+                crate::social_discover::search_platform_content(&state, platform, query, limit),
+            )?
         }
         "/social/readwise-leaderboard" => {
             let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("threads");
@@ -2462,6 +2866,13 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             state
                 .rt
                 .block_on(crate::zhihu::list_zhihu_following(&state, query, refresh))?
+        }
+        "/social/reddit-following" => {
+            let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
+            let refresh = payload.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+            state
+                .rt
+                .block_on(social::list_reddit_following(&state, query, refresh))?
         }
         "/social/preview" => {
             let input = payload
@@ -2539,7 +2950,11 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                         .lock()
                         .get_personal_feed(fid)?
                         .ok_or_else(|| anyhow!("动态订阅源不存在：{fid}"))?;
-                    let (count, added) = social::refresh_social_feed(&state, &feed).await?;
+                    let (count, added) = if feed.feed_kind == "social" {
+                        social::refresh_social_feed(&state, &feed).await?
+                    } else {
+                        rss_api::refresh_personal_feed(&state, fid).await?
+                    };
                     let feeds = state.rss_read().list_personal_feeds()?;
                     Ok::<Value, anyhow::Error>(json!({ "count": count, "added": added, "personalFeeds": feeds }))
                 } else {
@@ -2649,10 +3064,226 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
     Ok(serde_json::to_string(&result)?)
 }
 
+fn append_chat_turns(state: &SipState, payload: &Value) -> Result<Value> {
+    let target_key = payload
+        .get("targetKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let Some((scope, raw_id)) = target_key.split_once(':') else {
+        return Err(anyhow!("无效的 targetKey：{target_key}"));
+    };
+    let id = raw_id.trim();
+    if id.is_empty() {
+        return Err(anyhow!("targetKey 缺少目标 ID"));
+    }
+    let raw_turns = payload
+        .get("turns")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("缺少 turns 数组"))?;
+    if raw_turns.is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+
+    match scope {
+        "media" => {
+            let ep_id = media::resolve_episode_id(state, id).unwrap_or_else(|_| id.to_string());
+            let db = state.subcast.db.lock();
+            let mut history: Vec<subcast_core::ai::ChatTurn> =
+                subcast_core::db::get_blob(&db, &ep_id, "chat")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+            for item in raw_turns {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let model = item
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                history.push(subcast_core::ai::ChatTurn {
+                    role: role.to_string(),
+                    content: content.to_string(),
+                    model,
+                });
+            }
+            if history.len() > 100 {
+                let drain_n = history.len() - 100;
+                history.drain(0..drain_n);
+            }
+            subcast_core::db::set_blob(&db, &ep_id, "chat", &serde_json::to_string(&history)?)?;
+            Ok(json!({ "ok": true, "chat": history }))
+        }
+        "article" => {
+            let mut persisted = state.rss_db.lock().get_article_chat(id);
+            for item in raw_turns {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let mut turn = json!({
+                    "role": role,
+                    "content": content,
+                });
+                if let Some(m) = item
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    turn["model"] = json!(m);
+                }
+                if let Some(ts) = item.get("createdAt").and_then(Value::as_i64) {
+                    turn["createdAt"] = json!(ts);
+                }
+                persisted.push(turn);
+            }
+            if persisted.len() > 80 {
+                let drain_n = persisted.len() - 80;
+                persisted.drain(0..drain_n);
+            }
+            state.rss_db.lock().save_article_chat(id, &persisted)?;
+            Ok(json!({ "ok": true, "chat": persisted }))
+        }
+        "book" => {
+            let session_id_hint = payload
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let now = chrono::Utc::now().timestamp_millis();
+            let db = state.book_db.lock();
+            let sessions = db.list_chats(id)?;
+            let mut session = session_id_hint
+                .and_then(|sid| sessions.iter().find(|s| s.id == sid).cloned())
+                .or_else(|| sessions.into_iter().next())
+                .unwrap_or_else(|| {
+                    let first_text = raw_turns
+                        .first()
+                        .and_then(|v| v.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("AI 伴读");
+                    let title: String = first_text.chars().take(28).collect();
+                    crate::book_db::BookChatSession {
+                        id: format!("chat-{now}"),
+                        book_id: id.to_string(),
+                        title: if title.trim().is_empty() {
+                            "AI 伴读".to_string()
+                        } else {
+                            title
+                        },
+                        turns: Vec::new(),
+                        updated_at: now,
+                    }
+                });
+            for item in raw_turns {
+                let role = item.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let model = item
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let created_at = item
+                    .get("createdAt")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(now);
+                session.turns.push(crate::book_db::BookChatTurn {
+                    role: role.to_string(),
+                    content: content.to_string(),
+                    model,
+                    source_quote: None,
+                    source_label: None,
+                    source_cfi: None,
+                    source_page: None,
+                    sources: Vec::new(),
+                    interrupted: false,
+                    created_at,
+                });
+            }
+            session.updated_at = now;
+            db.save_chat(&session)?;
+            let updated_sessions = db.list_chats(id)?;
+            Ok(json!({
+                "ok": true,
+                "session": session,
+                "sessions": updated_sessions,
+            }))
+        }
+        _ => Err(anyhow!("不支持的聊天目标类型：{scope}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rss_db::{PersonalFeed, RssArticle};
+
+    #[test]
+    fn article_batch_read_only_marks_requested_items() -> Result<()> {
+        let state = SipState::global()?;
+        let ids = ["local:batch-hit", "local:batch-miss"];
+        {
+            let mut db = state.rss_db.lock();
+            db.upsert_articles(&ids.map(|id| RssArticle {
+                id: id.into(),
+                source_id: "pf-batch-scope".into(),
+                origin: "personal".into(),
+                title: id.into(),
+                ..Default::default()
+            }))?;
+            for id in ids {
+                db.set_read(id, false)?;
+            }
+        }
+        let batch = |payload: Value| -> Result<Value> {
+            let raw = dispatch("/rss/articles/batch-read", &payload.to_string())?;
+            Ok(serde_json::from_str(&raw)?)
+        };
+        assert_eq!(batch(json!({ "articleIds": [] }))?["count"], 0);
+        assert_eq!(batch(json!({ "sourceIds": ["pf-batch-scope"] }))?["count"], 0);
+        let subset = json!({ "articleIds": [ids[0], ids[0], "missing"] });
+        assert_eq!(batch(subset.clone())?["count"], 1);
+        assert_eq!(batch(subset)?["count"], 0);
+        assert!(state.rss_read().get_article(ids[0])?.unwrap().is_read);
+        assert!(!state.rss_read().get_article(ids[1])?.unwrap().is_read);
+        Ok(())
+    }
+
+    #[test]
+    fn article_prefetch_preserves_read_state_until_open() -> Result<()> {
+        let state = SipState::global()?;
+        let id = "local:prefetch-read-state";
+        state.rss_db.lock().upsert_articles(&[RssArticle {
+            id: id.into(),
+            source_id: "pf-prefetch".into(),
+            origin: "personal".into(),
+            title: "预取测试".into(),
+            content_html: Some("<p>下一篇</p>".into()),
+            ..Default::default()
+        }])?;
+        state.rss_db.lock().set_read(id, false)?;
+        let read_status = |payload: Value| -> Result<bool> {
+            let raw = dispatch("/rss/article", &payload.to_string())?;
+            let parsed: Value = serde_json::from_str(&raw)?;
+            let stored = state.rss_read().get_article(id)?.unwrap().is_read;
+            assert_eq!(parsed["article"]["isRead"], stored);
+            Ok(stored)
+        };
+        assert!(!read_status(json!({ "id": id, "markRead": false }))?);
+        assert!(read_status(json!({ "id": id }))?);
+        assert!(read_status(json!({ "id": id, "markRead": false }))?);
+        Ok(())
+    }
 
     #[test]
     fn opening_short_personal_article_never_blocks_on_remote_feed_refresh() -> Result<()> {

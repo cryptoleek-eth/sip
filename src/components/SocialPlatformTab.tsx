@@ -1,7 +1,7 @@
 /**
  * [INPUT]: depends on nsh primitives (signal, Text, View), nsh/base (Input), nsh/desktop (Menu), sipApi, SocialConfigStatus, PlatformIcon, SipButton, SocialPlatformSubsCard, and Icons
- * [OUTPUT]: exports SocialPlatformTab unified per-platform workspace for Weibo, Jike, Zhihu, and Xiaohongshu (friendly account status, one-click login, follow import, inline subscription list, and collapsed manual credential drawer)
- * [POS]: Platform tab component mounted inside SettingsSocialPanel for Weibo / Jike / Zhihu / Xiaohongshu
+ * [OUTPUT]: exports SocialPlatformTab unified per-platform workspace for Weibo, Jike, Zhihu, Xiaohongshu, and Reddit (friendly account status, one-click login, follow import, inline subscription list, and collapsed manual credential drawer)
+ * [POS]: Platform tab component mounted inside SettingsSocialPanel for Weibo / Jike / Zhihu / Xiaohongshu / Reddit
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { signal, Text, View } from "nsh";
@@ -14,7 +14,7 @@ import { PlatformIcon } from "./PlatformIcon";
 import { SipButton } from "./SipButton";
 import { SocialPlatformSubsCard } from "./SocialPlatformSubsCard";
 
-export type ManagedSocialPlatform = "weibo" | "jike" | "zhihu" | "xiaohongshu";
+export type ManagedSocialPlatform = "weibo" | "jike" | "zhihu" | "xiaohongshu" | "reddit";
 
 interface PlatformSpecCopy {
   name: string;
@@ -22,6 +22,7 @@ interface PlatformSpecCopy {
   loginLabel: string;
   disconnectedBadge: string;
   supportsImport: boolean;
+  importLabel?: string;
   importBtnTestId?: string;
   subsTitle: string;
   addPlaceholder: string;
@@ -30,7 +31,7 @@ interface PlatformSpecCopy {
   emptyHint: string;
   manualLabel: string;
   manualPlaceholder: string;
-  patchKey: "weiboCookie" | "jikeCookie" | "zhihuCookie" | "xhsCookie";
+  patchKey: "weiboCookie" | "jikeCookie" | "zhihuCookie" | "xhsCookie" | "redditCookie";
 }
 
 const PLATFORM_COPY: Record<ManagedSocialPlatform, PlatformSpecCopy> = {
@@ -94,6 +95,22 @@ const PLATFORM_COPY: Record<ManagedSocialPlatform, PlatformSpecCopy> = {
     manualPlaceholder: "粘贴小红书 Cookie（含 web_session=...）",
     patchKey: "xhsCookie",
   },
+  reddit: {
+    name: "Reddit",
+    desc: "一键登录后可导入已加入社区，或粘贴链接双语精读。",
+    loginLabel: "登录 Reddit",
+    disconnectedBadge: "未登录",
+    supportsImport: true,
+    importLabel: "导入已加入社区",
+    importBtnTestId: "social-reddit-import-btn",
+    subsTitle: "已订阅的 Reddit 社区与用户",
+    addPlaceholder: "粘贴 Reddit 社区或用户链接，如 https://www.reddit.com/r/LocalLLaMA 或 r/ClaudeAI",
+    emptyTitle: "还没有订阅 Reddit 社区",
+    emptyHint: "登录后点击上方「导入已加入社区」即可同步你在 Reddit 已订阅的论坛板块，或直接粘贴 r/LocalLLaMA 等社区链接。",
+    manualLabel: "手动填入 Reddit 登录凭证",
+    manualPlaceholder: "粘贴 Reddit Cookie（含 reddit_session=... 或 token_v2=...）",
+    patchKey: "redditCookie",
+  },
 };
 
 export function SocialPlatformTab(props: {
@@ -126,6 +143,8 @@ export function SocialPlatformTab(props: {
         return Boolean(c.zhihuCookieConfigured);
       case "xiaohongshu":
         return Boolean(c.xhsCookieConfigured);
+      case "reddit":
+        return Boolean(c.redditCookieConfigured);
     }
   };
 
@@ -218,7 +237,7 @@ export function SocialPlatformTab(props: {
                   testID={spec().importBtnTestId}
                   size="sm"
                   variant="primary"
-                  label="导入关注"
+                  label={spec().importLabel ?? "导入关注"}
                   onPress={() => props.onOpenImport?.()}
                 />
               </If>
@@ -260,7 +279,7 @@ export function SocialPlatformTab(props: {
         emptyHint={spec().emptyHint}
         importAction={
           spec().supportsImport && isConnected() && props.onOpenImport
-            ? { label: "导入关注", onPress: props.onOpenImport }
+            ? { label: spec().importLabel ?? "导入关注", onPress: props.onOpenImport }
             : undefined
         }
         managerPlatformFilter={props.platform}

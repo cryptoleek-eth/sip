@@ -1,11 +1,11 @@
 /**
- * [INPUT]: depends on crate::video_prompt::{VideoDirectorPlan, VideoScene}, anyhow, std::fs, std::path::{Path, PathBuf}, std::process::Command
- * [OUTPUT]: exports synthesize_soundbed_wav and mix_narration_with_soundbed
- * [POS]: Procedural zero-dependency SFX + ambient soundbed synthesizer and FFmpeg auto-ducking audio master mixer for ext/sip-native/src/video_gen.rs
+ * [INPUT]: video_prompt 提供分镜和音效时刻。FFmpeg 读取配音和本地音乐。
+ * [OUTPUT]: 合成音效、混音和响度归一化。按最终帧数给旁白补静音。
+ * [POS]: 原生和自由模式共用混音与音轨终点规则。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::video_prompt::{VideoDirectorPlan, VideoScene};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -13,6 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SAMPLE_RATE: u32 = 44_100;
+
+/// 用画面帧数决定终点。以编码队列先结束的流为准会丢掉停顿或多出一帧静音。
+#[cfg(target_os = "macos")]
+pub(crate) fn fit_audio(frames: usize, fps: u32) -> String {
+    format!("apad,atrim=end={:.9}", frames as f64 / fps as f64)
+}
 
 const BGM_WARM_AMBIENT: &[u8] = include_bytes!("../assets/video-bgm/warm-ambient.m4a");
 const BGM_EDITORIAL_PULSE: &[u8] = include_bytes!("../assets/video-bgm/editorial-pulse.m4a");
@@ -78,52 +84,53 @@ fn render_ambient_bed(buf_l: &mut [f32], buf_r: &mut [f32], total_sec: f64, mood
     }
 
     // 4-bar chord progressions (root, fifth, ninth/third) for podcast/documentary warmth
-    let (chords, bar_sec, base_gain, pulse_bpm): ([[f64; 3]; 4], f64, f64, f64) = match mood_norm.as_str() {
-        "cinematic-deep" => (
-            [
-                [65.41, 98.00, 146.83],  // Csus2
-                [55.00, 82.41, 130.81],  // Am7
-                [58.27, 87.31, 130.81],  // Bbmaj7
-                [65.41, 98.00, 123.47],  // Cmaj7
-            ],
-            4.2,
-            0.030,
-            0.0,
-        ),
-        "crisp-tech" => (
-            [
-                [110.00, 164.81, 246.94], // Asus2
-                [98.00, 146.83, 220.00],  // Gsus2
-                [87.31, 130.81, 196.00],  // Fmaj9
-                [98.00, 146.83, 246.94],  // G6
-            ],
-            3.2,
-            0.022,
-            92.0,
-        ),
-        "editorial-pulse" => (
-            [
-                [98.00, 146.83, 220.00],  // Gsus2
-                [82.41, 123.47, 196.00],  // Em7
-                [130.81, 196.00, 293.66], // Csus2
-                [110.00, 164.81, 246.94], // Asus2
-            ],
-            3.6,
-            0.024,
-            84.0,
-        ),
-        _ => (
-            [
-                [87.31, 130.81, 196.00],  // Fmaj9
-                [98.00, 146.83, 220.00],  // Gsus2
-                [110.00, 164.81, 261.63], // Am7
-                [130.81, 196.00, 246.94], // Cmaj7
-            ],
-            4.0,
-            0.026,
-            0.0,
-        ),
-    };
+    let (chords, bar_sec, base_gain, pulse_bpm): ([[f64; 3]; 4], f64, f64, f64) =
+        match mood_norm.as_str() {
+            "cinematic-deep" => (
+                [
+                    [65.41, 98.00, 146.83], // Csus2
+                    [55.00, 82.41, 130.81], // Am7
+                    [58.27, 87.31, 130.81], // Bbmaj7
+                    [65.41, 98.00, 123.47], // Cmaj7
+                ],
+                4.2,
+                0.030,
+                0.0,
+            ),
+            "crisp-tech" => (
+                [
+                    [110.00, 164.81, 246.94], // Asus2
+                    [98.00, 146.83, 220.00],  // Gsus2
+                    [87.31, 130.81, 196.00],  // Fmaj9
+                    [98.00, 146.83, 246.94],  // G6
+                ],
+                3.2,
+                0.022,
+                92.0,
+            ),
+            "editorial-pulse" => (
+                [
+                    [98.00, 146.83, 220.00],  // Gsus2
+                    [82.41, 123.47, 196.00],  // Em7
+                    [130.81, 196.00, 293.66], // Csus2
+                    [110.00, 164.81, 246.94], // Asus2
+                ],
+                3.6,
+                0.024,
+                84.0,
+            ),
+            _ => (
+                [
+                    [87.31, 130.81, 196.00],  // Fmaj9
+                    [98.00, 146.83, 220.00],  // Gsus2
+                    [110.00, 164.81, 261.63], // Am7
+                    [130.81, 196.00, 246.94], // Cmaj7
+                ],
+                4.0,
+                0.026,
+                0.0,
+            ),
+        };
 
     let n = buf_l.len();
     let sr = SAMPLE_RATE as f64;
@@ -134,7 +141,11 @@ fn render_ambient_bed(buf_l: &mut [f32], buf_r: &mut [f32], total_sec: f64, mood
 
     for i in 0..n {
         let t = i as f64 / sr;
-        let env_in = if fade_in > 0.0 { (t / fade_in).clamp(0.0, 1.0) } else { 1.0 };
+        let env_in = if fade_in > 0.0 {
+            (t / fade_in).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let env_out = if fade_out > 0.0 {
             ((total_sec - t) / fade_out).clamp(0.0, 1.0)
         } else {
@@ -167,8 +178,10 @@ fn render_ambient_bed(buf_l: &mut [f32], buf_r: &mut [f32], total_sec: f64, mood
         let env = env_in * env_out * lfo * pulse_env * base_gain;
 
         let s0 = (2.0 * PI * f0 * t).sin() * 0.48 + (2.0 * PI * f0 * 2.0 * t).sin() * 0.10;
-        let s1_l = (2.0 * PI * (f1 - 0.16) * t).sin() * 0.30 + (2.0 * PI * f1 * 2.0 * t).sin() * 0.06;
-        let s1_r = (2.0 * PI * (f1 + 0.16) * t).sin() * 0.30 + (2.0 * PI * f1 * 2.0 * t).sin() * 0.06;
+        let s1_l =
+            (2.0 * PI * (f1 - 0.16) * t).sin() * 0.30 + (2.0 * PI * f1 * 2.0 * t).sin() * 0.06;
+        let s1_r =
+            (2.0 * PI * (f1 + 0.16) * t).sin() * 0.30 + (2.0 * PI * f1 * 2.0 * t).sin() * 0.06;
         let s2_l = (2.0 * PI * (f2 + 0.22) * t).sin() * 0.18;
         let s2_r = (2.0 * PI * (f2 - 0.22) * t).sin() * 0.18;
 
@@ -226,16 +239,84 @@ fn render_sfx_cue(buf_l: &mut [f32], buf_r: &mut [f32], start_sec: f64, cue: &st
                 );
             }
         }
-        "impact" => {
-            let dur = 0.36;
+        "impact" | "boom" => {
+            let dur = if norm == "boom" { 0.48 } else { 0.36 };
+            let len = (dur * sr) as usize;
+            let mut phase = 0.0;
+            let mut sub_gain = if norm == "boom" { 0.145 } else { 0.10 };
+            for k in 0..len {
+                let u = k as f64 / len as f64;
+                let freq = if norm == "boom" {
+                    98.0 * (-4.6 * u).exp() + 34.0
+                } else {
+                    82.0 * (-4.2 * u).exp() + 36.0
+                };
+                phase += 2.0 * PI * freq / sr;
+                let sub = phase.sin() * (u * 20.0).min(1.0) * (1.0 - u).powf(2.4) * sub_gain;
+                sub_gain = sub_gain.max(0.0);
+                add_sample(buf_l, buf_r, start_idx + k, sub, sub);
+            }
+        }
+        "boing" | "spring" => {
+            // Classic playful variety-show spring bounce
+            let dur = 0.34;
             let len = (dur * sr) as usize;
             let mut phase = 0.0;
             for k in 0..len {
+                let t = k as f64 / sr;
                 let u = k as f64 / len as f64;
-                let freq = 82.0 * (-4.2 * u).exp() + 36.0;
+                let freq = 240.0
+                    + 185.0 * (2.0 * PI * 11.5 * t).sin() * (-4.2 * u).exp()
+                    + 90.0 * (1.0 - u);
                 phase += 2.0 * PI * freq / sr;
-                let sub = phase.sin() * (u * 18.0).min(1.0) * (1.0 - u).powf(2.6) * 0.10;
-                add_sample(buf_l, buf_r, start_idx + k, sub, sub);
+                let env = (u * 22.0).min(1.0) * (-3.8 * u).exp() * 0.068;
+                let v = phase.sin() * env;
+                add_sample(buf_l, buf_r, start_idx + k, v, v * 0.96);
+            }
+        }
+        "ding" | "spark" => {
+            // Crisp high-clarity comedy / insight ding
+            let dur = 0.42;
+            let len = (dur * sr) as usize;
+            for k in 0..len {
+                let t = k as f64 / sr;
+                let u = k as f64 / len as f64;
+                let env = (t / 0.004).min(1.0) * (-7.2 * u).exp() * 0.062;
+                let v1 = (2.0 * PI * 1567.98 * t).sin() * 0.62;
+                let v2 = (2.0 * PI * 2349.32 * t).sin() * 0.28;
+                let v3 = (2.0 * PI * 3135.96 * t).sin() * 0.14;
+                let s = (v1 + v2 + v3) * env;
+                add_sample(buf_l, buf_r, start_idx + k, s * 0.94, s);
+            }
+        }
+        "shutter" | "snap" => {
+            // Freeze-frame camera shutter click for comedic reaction holds
+            let dur = 0.095;
+            let len = (dur * sr) as usize;
+            for k in 0..len {
+                let u = k as f64 / len as f64;
+                let click1 = (-(u - 0.10).powi(2) / 0.0016).exp();
+                let click2 = (-(u - 0.56).powi(2) / 0.0024).exp() * 0.72;
+                let noise = rng.next_f64();
+                let v = noise * (click1 + click2) * 0.11;
+                add_sample(buf_l, buf_r, start_idx + k, v, v);
+            }
+        }
+        "whip" => {
+            // Fast whip-pan air cut
+            let dur = 0.16;
+            let len = (dur * sr) as usize;
+            let mut lp = 0.0;
+            let mut lp_prev = 0.0;
+            for k in 0..len {
+                let u = k as f64 / len as f64;
+                let env = (PI * u).sin().powf(1.3) * 0.078;
+                let alpha = 0.05 + 0.22 * (PI * u).sin();
+                let n = rng.next_f64();
+                lp = lp + alpha * (n - lp);
+                let hp = lp - lp_prev * 0.85;
+                lp_prev = lp;
+                add_sample(buf_l, buf_r, start_idx + k, hp * env, hp * env);
             }
         }
         "highlight" | "page-turn" => {
@@ -332,12 +413,27 @@ pub fn synthesize_soundbed_wav(
     };
     render_ambient_bed(&mut buf_l, &mut buf_r, clamped_dur, mood);
 
-    // Keep SFX restrained: at most 3 intentional accents across the whole video,
-    // spaced >= 4.5s apart, preferring explicit director sfx_cue and subtle beat accents.
+    let finish_hint = plan.color_script["finish"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let style_blob = format!(
+        "{finish_hint} {} {}",
+        plan.visual_direction.to_lowercase(),
+        plan.archetype.to_lowercase()
+    );
+    let energetic = ["variety", "viral", "综艺", "抖音", "tiktok", "爆款"]
+        .iter()
+        .any(|k| style_blob.contains(k));
+    let (max_sfx, min_gap, beat_gap) = if energetic {
+        (10usize, 1.8_f64, 2.2_f64)
+    } else {
+        (6usize, 2.6_f64, 3.6_f64)
+    };
     let mut sfx_used = 0usize;
     let mut last_sfx_sec = -100.0_f64;
     for (idx, scene) in plan.scenes.iter().enumerate() {
-        if sfx_used >= 3 {
+        if sfx_used >= max_sfx {
             break;
         }
         let cue = pick_scene_cue(scene);
@@ -347,7 +443,7 @@ pub fn synthesize_soundbed_wav(
             } else {
                 (scene.start_sec - 0.06).max(0.0)
             };
-            if hit_sec - last_sfx_sec >= 4.5 {
+            if hit_sec - last_sfx_sec >= min_gap {
                 render_sfx_cue(
                     &mut buf_l,
                     &mut buf_r,
@@ -360,15 +456,19 @@ pub fn synthesize_soundbed_wav(
             }
         }
         // Optional subtle sub-beat micro-SFX on key data/highlight moments
-        if sfx_used < 3 {
+        if sfx_used < max_sfx {
             for (bi, beat) in scene.beats.iter().enumerate() {
-                if sfx_used >= 3 || beat.at_sec - last_sfx_sec < 5.5 {
+                if sfx_used >= max_sfx || beat.at_sec - last_sfx_sec < beat_gap {
                     continue;
                 }
                 let mapped = match beat.cue.trim().to_ascii_lowercase().as_str() {
                     "counter-pop" | "pop" | "stat" => "pop",
                     "highlight" | "quote" => "highlight",
-                    "flip" | "reveal" | "impact" => "impact",
+                    "flip" | "reveal" | "impact" | "boom" => "boom",
+                    "boing" | "spring" => "boing",
+                    "ding" | "spark" => "ding",
+                    "shutter" | "snap" => "shutter",
+                    "whip" => "whip",
                     _ => "",
                 };
                 if !mapped.is_empty() && beat.at_sec > 0.2 {
@@ -503,14 +603,19 @@ mod tests {
     #[test]
     fn synthesizes_non_empty_soundbed_wav() {
         let plan = VideoDirectorPlan {
+            insight: String::new(),
+            concepts: vec![],
+            social: Default::default(),
             title: "测试视频".into(),
             archetype: "动态机制图解型".into(),
             palette_preset: "warm-editorial".into(),
             color_mood: "暖纸墨黑".into(),
+            color_script: Default::default(),
             layout_metaphor: "三层视差".into(),
             visual_direction: "清晰灵动".into(),
             hero_scene_id: "s2".into(),
             audio_mood: "warm-ambient".into(),
+            issue_tag: None,
             scenes: vec![
                 VideoScene {
                     id: "s1".into(),
@@ -530,6 +635,7 @@ mod tests {
                     est_sec: 3.0,
                     start_sec: 0.0,
                     end_sec: 3.0,
+                    ..Default::default()
                 },
                 VideoScene {
                     id: "s2".into(),
@@ -549,6 +655,7 @@ mod tests {
                     est_sec: 3.0,
                     start_sec: 3.0,
                     end_sec: 6.0,
+                    ..Default::default()
                 },
             ],
         };
@@ -562,11 +669,30 @@ mod tests {
 
     #[test]
     fn bundles_four_real_bgm_tracks() {
-        for mood in ["warm-ambient", "editorial-pulse", "cinematic-deep", "crisp-tech"] {
+        for mood in [
+            "warm-ambient",
+            "editorial-pulse",
+            "cinematic-deep",
+            "crisp-tech",
+        ] {
             let (k, bytes) = bundled_bgm_for_mood(mood).expect("bundled bgm should exist");
             assert_eq!(k, mood);
             assert!(bytes.len() > 100_000, "{mood} bgm should be real audio");
         }
         assert!(bundled_bgm_for_mood("none").is_none());
+    }
+
+    #[test]
+    fn renders_variety_sfx_cues_with_audible_energy() {
+        for cue in ["boing", "ding", "shutter", "boom", "whip"] {
+            let mut l = vec![0.0_f32; SAMPLE_RATE as usize];
+            let mut r = vec![0.0_f32; SAMPLE_RATE as usize];
+            render_sfx_cue(&mut l, &mut r, 0.1, cue, 42);
+            let peak = l
+                .iter()
+                .chain(r.iter())
+                .fold(0.0_f32, |m, v| m.max(v.abs()));
+            assert!(peak > 0.005, "{cue} peak was too quiet: {peak}");
+        }
     }
 }

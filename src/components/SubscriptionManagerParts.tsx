@@ -1,6 +1,6 @@
 /**
  * [INPUT]: subscriptionManagerModel 提供 UnifiedSubRow/UndoSnapshot 与辅助函数。appStore/FeedGroups/SocialAvatar/PlatformIcon/SipButton 提供操作原语。
- * [OUTPUT]: exports FilterChip, RowGroupPicker, SubscriptionRow, SubscriptionBatchDock 与 DockMode。
+ * [OUTPUT]: BatchAction 指定唯一忙碌按钮。撤销入口只显示可恢复项。exports FilterChip, RowGroupPicker, SubscriptionRow, SubscriptionBatchDock 与 DockMode。
  * [POS]: SubscriptionManager 的视图子组件集合，分离单行渲染与底部批量操作坞以保持单文件精简。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -37,6 +37,7 @@ import {
   type UnifiedSubRow,
 } from "./subscriptionManagerModel";
 
+export type BatchAction = "move" | "read" | "mute" | "unsubscribe" | "subscribe";
 export type DockMode = "idle" | "new-folder" | "confirm-unsub";
 
 export function FilterChip(p: {
@@ -206,7 +207,9 @@ export function SubscriptionRow(p: SubscriptionRowProps) {
                   </If>
                 </View>
                 <Text class={groupHint + " line-clamp-1"}>
-                  {p.isRefreshing() ? "刷新中…" : p.row().subtitleMeta}
+                  {p.isRemoving() && p.row().kind === "show"
+                    ? "将移除未转写单集，无法撤销"
+                    : p.isRefreshing() ? "刷新中…" : p.row().subtitleMeta}
                 </Text>
               </View>
             </View>
@@ -310,6 +313,7 @@ export interface SubscriptionBatchDockProps {
   dockMode: Signal<DockMode>;
   newFolderName: Signal<string>;
   batchBusy: () => boolean;
+  action: () => BatchAction | null;
   undoSnapshot: Signal<UndoSnapshot | null>;
   undoBusy: () => boolean;
   onOpenMoveMenu: () => void;
@@ -357,8 +361,8 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                 size="xs"
                 variant="primary"
                 label={`创建并移入 (${p.selectedRows().length})`}
-                loading={p.batchBusy}
-                disabled={() => !p.newFolderName().trim()}
+                loading={() => p.action() === "move"}
+                disabled={() => p.batchBusy() || !p.newFolderName().trim()}
                 onPress={() => p.onRunMove(p.newFolderName())}
               />
             </View>
@@ -371,7 +375,9 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                   确认取消选中的 {p.selectedRows().filter((r) => r.kind !== "obsidian").length} 个订阅？
                 </Text>
                 <Text class="text-[11px] text-muted-foreground">
-                  已收藏文章、金句与划线将完整保留
+                  {p.selectedRows().some((r) => r.kind === "show")
+                    ? "音视频退订会移除未转写的单集，无法撤销。"
+                    : "保留收藏、划线和笔记原文。撤销后需重新同步普通文章。"}
                   {p.selectedRows().some((r) => r.kind === "obsidian")
                     ? `（已跳过 ${p.selectedRows().filter((r) => r.kind === "obsidian").length} 个本地文件夹）`
                     : ""}
@@ -392,7 +398,8 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                   variant="danger"
                   icon={Trash2}
                   label="确认取消订阅"
-                  loading={p.batchBusy}
+                  loading={() => p.action() === "unsubscribe"}
+                  disabled={p.batchBusy}
                   loadingLabel="取消中…"
                   onPress={p.onConfirmUnsubscribe}
                 />
@@ -423,7 +430,8 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                         variant="secondary"
                         icon={Folder}
                         label="移至分组"
-                        loading={p.batchBusy}
+                        loading={() => p.action() === "move"}
+                        disabled={p.batchBusy}
                         onPress={p.onOpenMoveMenu}
                       />
                       <If when={p.selectedReadableCount() > 0}>
@@ -433,7 +441,8 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                           variant="secondary"
                           icon={CheckCircle2}
                           label="标为已读"
-                          loading={p.batchBusy}
+                          loading={() => p.action() === "read"}
+                          disabled={p.batchBusy}
                           onPress={p.onRunMarkRead}
                         />
                       </If>
@@ -444,7 +453,8 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                           variant="secondary"
                           icon={p.allSelectedSocialsMuted() ? Volume2 : VolumeX}
                           label={p.allSelectedSocialsMuted() ? "恢复红点" : "静默"}
-                          loading={p.batchBusy}
+                          loading={() => p.action() === "mute"}
+                          disabled={p.batchBusy}
                           onPress={p.onRunMuteToggle}
                         />
                       </If>
@@ -455,7 +465,8 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                           variant="danger"
                           icon={Trash2}
                           label="批量取消订阅"
-                          loading={p.batchBusy}
+                          loading={() => p.action() === "unsubscribe"}
+                          disabled={p.batchBusy}
                           onPress={p.onRequestUnsubscribe}
                         />
                       </If>
@@ -467,7 +478,8 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                     size="xs"
                     variant="primary"
                     label="批量订阅"
-                    loading={p.batchBusy}
+                    loading={() => p.action() === "subscribe"}
+                    disabled={p.batchBusy}
                     onPress={p.onRunSubscribeCatalog}
                   />
                 </If>
@@ -477,7 +489,7 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
         </View>
       </If>
 
-      <If when={p.selectedRows().length === 0 ? p.undoSnapshot() : null}>
+      <If when={p.dockMode() === "idle" ? p.undoSnapshot() : null}>
         {(snap) => (
           <View
             testID="sub-undo-banner"
@@ -488,7 +500,7 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
               已取消 {snap().count} 个订阅
               {snap().restorableCount < snap().count
                 ? `（其中 ${snap().restorableCount} 个支持撤销）`
-                : " · 误删可随时一键撤销"}
+                : "，可在此恢复订阅"}
             </Text>
             <View class="flex-row items-center gap-1.5">
               <SipButton
@@ -498,13 +510,14 @@ export function SubscriptionBatchDock(p: SubscriptionBatchDockProps) {
                 icon={RotateCcw}
                 label="撤销恢复"
                 loading={p.undoBusy}
+                disabled={p.batchBusy}
                 onPress={p.onRunUndo}
               />
               <SipButton
                 size="xs"
                 variant="ghost"
                 label="关闭"
-                disabled={p.undoBusy}
+                disabled={p.batchBusy}
                 onPress={() => p.undoSnapshot.set(null)}
               />
             </View>

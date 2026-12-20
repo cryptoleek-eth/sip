@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on foliate-js, pdfjs-dist/legacy, marked, qiaomu-reader PDF CMaps/WASM & text-book logic
- * [OUTPUT]: self-contained offline book canvas engine communicating with Sip NSH host via window.nsh.postMessage
+ * [OUTPUT]: videoChapterReady 只向视频任务返回当前章，独立于普通问答的长度预算。self-contained offline book canvas engine communicating with Sip NSH host via window.nsh.postMessage
  * [POS]: Embedded WKWebView rendering core supporting EPUB, PDF, MOBI, AZW3, FB2, CBZ, Markdown, TXT, and HTML
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -13,6 +13,9 @@ import { render as renderPeleMermaid } from "../../src/vendor/pele.js";
 import { getDocument, Util } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { WorkerMessageHandler } from "pdfjs-dist/legacy/build/pdf.worker.mjs";
 import { PDF_CMAP_OPTIONS } from "../../../qiaomu-reader/src/pdf-cmaps.js";
+import { buildPdfObjectColors } from "./pdf-theme.js";
+import { buildAnnotatedPdfBytes } from "./pdf-annot-export.js";
+import { PdfFourViewController } from "./pdf-bilingual-view.js";
 import {
   packPdfDocumentContext,
   pdfPageKind,
@@ -468,9 +471,20 @@ class SipBookController {
     this.pdfPageMeta = [];
     this.pdfRenderedPages = new Set();
     this.pdfTextCache = new Map();
+    this.pdfTextContentCache = new Map();
+    this.pdfAnnotationsCache = new Map();
+    this.pdfCanvasCache = new Map();
+    this.pdfActiveTasks = new Map();
+    this.pdfRenderEpoch = 0;
+    this.pdfLayoutMode = "";
+    this.pdfReturnStack = [];
+    this.pdfHoverTimer = null;
+    this.pdfHoverPreviewEl = null;
+    this.pdfReturnPillEl = null;
     this.pdfObserver = null;
     this.pdfSearchHits = [];
     this.pdfToc = [];
+    this.pdfFourView = new PdfFourViewController(this, postToHost);
     this.ttsOverlayId = null;
     this.activeTtsCfi = null;
     this.ttsNavigating = false;
@@ -507,13 +521,23 @@ class SipBookController {
       this.pdfObserver.disconnect();
       this.pdfObserver = null;
     }
+    this.cancelAllPdfRenderTasks();
+    this.clearPdfCanvasCache();
+    this.hidePdfLinkPreview();
+    this.pdfReturnPillEl?.remove();
+    this.pdfReturnPillEl = null;
+    this.pdfReturnStack = [];
+    this.pdfFourView?.reset();
     if (this.pdfDoc) {
       try { this.pdfDoc.destroy(); } catch {}
       this.pdfDoc = null;
     }
     this.pdfRenderedPages.clear();
     this.pdfTextCache.clear();
+    this.pdfTextContentCache.clear();
+    this.pdfAnnotationsCache.clear();
     this.pdfPageMeta = [];
+    this.pdfLayoutMode = "";
     this.paintedFoliateCfis = new Set();
     const fHost = document.getElementById("sip-foliate-host");
     const pHost = document.getElementById("sip-pdf-host");
@@ -890,6 +914,13 @@ class SipBookController {
       return;
     }
 
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === "z" || e.key === "Z")) {
+      e.preventDefault();
+      e.stopPropagation();
+      postToHost("undoHighlight");
+      return;
+    }
+
     if ((e.metaKey || e.ctrlKey) && this.mode === "pdf") {
       if (e.key === "=" || e.key === "+") {
         e.preventDefault();
@@ -1098,18 +1129,123 @@ class SipBookController {
     return { slotW, cols };
   }
 
-  async renderPdfLayout() {
+  getPdfPageColors() {
+    return buildPdfObjectColors(this.appearance.bg, this.appearance.text);
+  }
+
+  cancelAllPdfRenderTasks() {
+    for (const entry of this.pdfActiveTasks.values()) {
+      try { entry.task?.cancel?.(); } catch {}
+    }
+    this.pdfActiveTasks.clear();
+  }
+
+  clearPdfCanvasCache() {
+    for (const entry of this.pdfCanvasCache.values()) {
+      if (entry?.url && entry.url.startsWith("blob:")) {
+        try { URL.revokeObjectURL(entry.url); } catch {}
+      }
+    }
+    this.pdfCanvasCache.clear();
+  }
+
+  putPdfCanvasCache(key, entry) {
+    if (this.pdfCanvasCache.has(key)) {
+      this.pdfCanvasCache.delete(key);
+    }
+    this.pdfCanvasCache.set(key, entry);
+    // Keep up to 24 rendered page densities (LRU) for instant zoom-back & scroll-back
+    while (this.pdfCanvasCache.size > 24) {
+      const oldestKey = this.pdfCanvasCache.keys().next().value;
+      const oldest = this.pdfCanvasCache.get(oldestKey);
+      this.pdfCanvasCache.delete(oldestKey);
+      if (oldest?.url && oldest.url.startsWith("blob:")) {
+        try { URL.revokeObjectURL(oldest.url); } catch {}
+      }
+    }
+  }
+
+  getCachedPdfTextContent(page, pageNum) {
+    const existing = this.pdfTextContentCache.get(pageNum);
+    if (existing) return existing;
+    const promise = page.getTextContent().catch((err) => {
+      this.pdfTextContentCache.delete(pageNum);
+      throw err;
+    });
+    this.pdfTextContentCache.set(pageNum, promise);
+    return promise;
+  }
+
+  getCachedPdfAnnotations(page, pageNum) {
+    const existing = this.pdfAnnotationsCache.get(pageNum);
+    if (existing) return existing;
+    const promise = page.getAnnotations({ intent: "display" }).catch(() => {
+      this.pdfAnnotationsCache.delete(pageNum);
+      return [];
+    });
+    this.pdfAnnotationsCache.set(pageNum, promise);
+    return promise;
+  }
+
+  async renderPdfLayout(opts = {}) {
     const host = document.getElementById("sip-pdf-host");
     if (!host || !this.pdfDoc) return;
+    const { slotW, cols } = this.computePdfFitWidth();
+    const isScroll = this.appearance.readMode === "scroll";
+    const layoutKey = `${isScroll ? "scroll" : "paged"}:${cols}`;
+    const pageColors = this.getPdfPageColors();
+    const paperBg = pageColors?.background || "#ffffff";
+
+    this.pdfRenderEpoch += 1;
+    const epoch = this.pdfRenderEpoch;
+    this.cancelAllPdfRenderTasks();
+    this.hidePdfLinkPreview();
+
+    const canReuse =
+      opts.reuseShells === true &&
+      isScroll &&
+      this.pdfLayoutMode === layoutKey &&
+      host.querySelectorAll(".sip-pdf-page-shell").length === this.pdfTotalPages;
+
+    if (canReuse) {
+      // Zero-flash in-place zoom / theme update: keep existing canvases visible until new frames land
+      this.pdfRenderedPages.clear();
+      const shells = host.querySelectorAll(".sip-pdf-page-shell");
+      const visible = [];
+      const hostRect = host.getBoundingClientRect();
+      shells.forEach((shell) => {
+        const p = Number(shell.getAttribute("data-pdf-page"));
+        if (!p) return;
+        const meta = this.pdfPageMeta[p - 1] || { width: 612, height: 792 };
+        const displayW = Math.round(slotW * this.pdfZoom);
+        const displayH = Math.round(displayW * (meta.height / Math.max(1, meta.width)));
+        shell.style.width = `${displayW}px`;
+        shell.style.height = `${displayH}px`;
+        shell.style.background = paperBg;
+        // Scale fixed-scale text layer via single CSS transform (patch 10)
+        const tl = shell.querySelector(".sip-pdf-text-layer");
+        if (tl && tl.dataset.baseWidth) {
+          const ratio = displayW / Math.max(1, Number(tl.dataset.baseWidth));
+          tl.style.transform = `scale(${ratio})`;
+        }
+        const rect = shell.getBoundingClientRect();
+        if (rect.bottom >= hostRect.top - 450 && rect.top <= hostRect.bottom + 450) {
+          visible.push({ p, shell });
+        }
+      });
+      for (const { p, shell } of visible) {
+        void this.hydratePdfPage(p, shell, slotW, epoch);
+      }
+      return;
+    }
+
     if (this.pdfObserver) {
       this.pdfObserver.disconnect();
       this.pdfObserver = null;
     }
     this.pdfRenderedPages.clear();
+    this.pdfLayoutMode = layoutKey;
     host.replaceChildren();
-
-    const { slotW, cols } = this.computePdfFitWidth();
-    const isScroll = this.appearance.readMode === "scroll";
     host.classList.toggle("sip-pdf-paginated", !isScroll);
 
     if (!isScroll) {
@@ -1119,32 +1255,32 @@ class SipBookController {
         ? [this.pdfPage, this.pdfPage + 1]
         : [this.pdfPage];
       for (const p of pages) {
-        const shell = this.createPdfPageShell(p, slotW);
+        const shell = this.createPdfPageShell(p, slotW, paperBg);
         spread.appendChild(shell);
-        void this.hydratePdfPage(p, shell, slotW);
+        void this.hydratePdfPage(p, shell, slotW, epoch);
       }
       host.appendChild(spread);
       host.scrollTop = 0;
     } else {
       for (let p = 1; p <= this.pdfTotalPages; p++) {
-        const shell = this.createPdfPageShell(p, slotW);
+        const shell = this.createPdfPageShell(p, slotW, paperBg);
         host.appendChild(shell);
       }
       this.pdfObserver = new IntersectionObserver(
         (entries) => {
+          const curEpoch = this.pdfRenderEpoch;
+          const { slotW: curSlotW } = this.computePdfFitWidth();
           for (const entry of entries) {
             if (!entry.isIntersecting) continue;
             const p = Number(entry.target.getAttribute("data-pdf-page"));
             if (p) {
-              void this.hydratePdfPage(p, entry.target, slotW);
-              // Small prefetch window (+1)
+              void this.hydratePdfPage(p, entry.target, curSlotW, curEpoch);
               if (p + 1 <= this.pdfTotalPages) {
                 const nextEl = host.querySelector(`[data-pdf-page="${p + 1}"]`);
-                if (nextEl) void this.hydratePdfPage(p + 1, nextEl, slotW);
+                if (nextEl) void this.hydratePdfPage(p + 1, nextEl, curSlotW, curEpoch);
               }
             }
           }
-          // Update current visible page
           const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => b.intersectionRatio - a.intersectionRatio);
           if (visible[0]) {
             const p = Number(visible[0].target.getAttribute("data-pdf-page"));
@@ -1160,12 +1296,12 @@ class SipBookController {
       const target = host.querySelector(`[data-pdf-page="${this.pdfPage}"]`);
       if (target) {
         target.scrollIntoView({ block: "start" });
-        void this.hydratePdfPage(this.pdfPage, target, slotW);
+        void this.hydratePdfPage(this.pdfPage, target, slotW, epoch);
       }
     }
   }
 
-  createPdfPageShell(pageNum, slotW) {
+  createPdfPageShell(pageNum, slotW, paperBg = "#ffffff") {
     const meta = this.pdfPageMeta[pageNum - 1] || { width: 612, height: 792 };
     const ratio = meta.height / Math.max(1, meta.width);
     const displayW = Math.round(slotW * this.pdfZoom);
@@ -1176,6 +1312,7 @@ class SipBookController {
     shell.setAttribute("data-pdf-page", String(pageNum));
     shell.style.width = `${displayW}px`;
     shell.style.height = `${displayH}px`;
+    shell.style.background = paperBg;
 
     const ph = document.createElement("div");
     ph.className = "sip-pdf-page-placeholder";
@@ -1187,70 +1324,433 @@ class SipBookController {
     badge.textContent = `${pageNum} / ${this.pdfTotalPages}`;
     shell.appendChild(badge);
 
+    this.bindPdfRegionSelect(shell, pageNum);
     return shell;
   }
 
-  async hydratePdfPage(pageNum, shell, slotW) {
-    if (!this.pdfDoc || this.pdfRenderedPages.has(pageNum)) return;
+  async hydratePdfPage(pageNum, shell, slotW, epoch = this.pdfRenderEpoch) {
+    if (!this.pdfDoc || epoch !== this.pdfRenderEpoch) return;
+    if (this.pdfRenderedPages.has(pageNum)) return;
     this.pdfRenderedPages.add(pageNum);
     try {
       const page = await this.pdfDoc.getPage(pageNum);
+      if (epoch !== this.pdfRenderEpoch || !shell.isConnected) return;
       const baseVp = page.getViewport({ scale: 1 });
       this.pdfPageMeta[pageNum - 1] = { page: pageNum, width: baseVp.width, height: baseVp.height };
 
+      // Stable 1px-rounded page dimensions (patch 08)
       const displayW = Math.round(slotW * this.pdfZoom);
       const displayH = Math.round(displayW * (baseVp.height / Math.max(1, baseVp.width)));
+      const pageColors = this.getPdfPageColors();
       shell.style.width = `${displayW}px`;
       shell.style.height = `${displayH}px`;
+      shell.style.background = pageColors?.background || "#ffffff";
 
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       const renderScale = (displayW / Math.max(1, baseVp.width)) * dpr;
-      const vp = page.getViewport({ scale: renderScale });
+      const quantizedScale = Math.round(renderScale * 20) / 20;
+      const themeKey = pageColors?.cacheKey || "white";
+      const cacheKey = `${pageNum}|${quantizedScale}|${themeKey}`;
 
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.ceil(vp.width);
-      canvas.height = Math.ceil(vp.height);
-      await page.render({ canvasContext: canvas.getContext("2d"), viewport: vp }).promise;
-      const imgUrl = canvas.toDataURL("image/jpeg", 0.9);
-      canvas.width = canvas.height = 0;
+      let imgUrl = "";
+      const cached = this.pdfCanvasCache.get(cacheKey);
+      if (cached) {
+        imgUrl = cached.url;
+        this.putPdfCanvasCache(cacheKey, cached);
+      } else {
+        const vp = page.getViewport({ scale: renderScale });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext("2d", { alpha: false });
 
-      if (!shell.isConnected) return;
+        const prevTask = this.pdfActiveTasks.get(pageNum);
+        if (prevTask) {
+          try { prevTask.task?.cancel?.(); } catch {}
+        }
+        const renderParams = { canvasContext: ctx, viewport: vp };
+        if (pageColors) renderParams.pageColors = pageColors;
+        const renderTask = page.render(renderParams);
+        this.pdfActiveTasks.set(pageNum, { task: renderTask, epoch });
+        try {
+          await renderTask.promise;
+        } catch (renderErr) {
+          if (renderErr?.name === "RenderingCancelledException") {
+            canvas.width = canvas.height = 0;
+            this.pdfRenderedPages.delete(pageNum);
+            return;
+          }
+          throw renderErr;
+        } finally {
+          if (this.pdfActiveTasks.get(pageNum)?.task === renderTask) {
+            this.pdfActiveTasks.delete(pageNum);
+          }
+        }
+        if (epoch !== this.pdfRenderEpoch || !shell.isConnected) {
+          canvas.width = canvas.height = 0;
+          return;
+        }
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.92));
+        imgUrl = blob ? URL.createObjectURL(blob) : canvas.toDataURL("image/jpeg", 0.9);
+        canvas.width = canvas.height = 0;
+        this.putPdfCanvasCache(cacheKey, { url: imgUrl, width: displayW, height: displayH });
+      }
+
+      if (epoch !== this.pdfRenderEpoch || !shell.isConnected) return;
       shell.querySelector(".sip-pdf-page-placeholder")?.remove();
 
-      const img = document.createElement("img");
-      img.className = "sip-pdf-page-img";
+      // Atomic swap of page image (keeps old image on screen until new frame is ready)
+      let img = shell.querySelector("img.sip-pdf-page-img");
+      if (!img) {
+        img = document.createElement("img");
+        img.className = "sip-pdf-page-img";
+        shell.prepend(img);
+      }
       img.src = imgUrl;
-      shell.prepend(img);
 
-      // Build transparent selectable TextLayer
-      const textContent = await page.getTextContent();
-      const plainText = pdfPageTextForAi(textContent.items);
-      this.pdfTextCache.set(pageNum, plainText);
-      const kind = pdfPageKind(plainText.length, false);
-      shell.setAttribute("data-pdf-kind", kind);
+      // Defer text & annotation layer construction slightly so visible page paints first (patch 05)
+      const buildOverlays = async () => {
+        if (epoch !== this.pdfRenderEpoch || !shell.isConnected) return;
+        const existingTl = shell.querySelector(".sip-pdf-text-layer");
+        if (existingTl && existingTl.dataset.baseWidth) {
+          const ratio = displayW / Math.max(1, Number(existingTl.dataset.baseWidth));
+          existingTl.style.transform = `scale(${ratio})`;
+          this.paintPdfHighlightsForPage(shell, pageNum, existingTl);
+        } else {
+          const textContent = await this.getCachedPdfTextContent(page, pageNum);
+          if (epoch !== this.pdfRenderEpoch || !shell.isConnected) return;
+          const plainText = pdfPageTextForAi(textContent.items);
+          this.pdfTextCache.set(pageNum, plainText);
+          const kind = pdfPageKind(plainText.length, false);
+          shell.setAttribute("data-pdf-kind", kind);
 
-      if (kind === "text") {
-        const textLayer = document.createElement("div");
-        textLayer.className = "sip-pdf-text-layer";
-        const cssVp = page.getViewport({ scale: displayW / Math.max(1, baseVp.width) });
-        for (const item of textContent.items) {
-          if (!item.str) continue;
-          const tx = Util.transform(cssVp.transform, item.transform);
-          const fontHeight = Math.max(6, Math.hypot(tx[2], tx[3]));
-          const span = document.createElement("span");
-          span.textContent = item.str;
-          span.style.left = `${tx[4]}px`;
-          span.style.top = `${tx[5] - fontHeight}px`;
-          span.style.fontSize = `${fontHeight}px`;
-          textLayer.appendChild(span);
+          if (kind === "text") {
+            const textLayer = document.createElement("div");
+            textLayer.className = "sip-pdf-text-layer";
+            textLayer.dataset.baseWidth = String(baseVp.width);
+            textLayer.style.width = `${baseVp.width}px`;
+            textLayer.style.height = `${baseVp.height}px`;
+            textLayer.style.transformOrigin = "0 0";
+            textLayer.style.transform = `scale(${displayW / Math.max(1, baseVp.width)})`;
+            const frag = document.createDocumentFragment();
+            for (const item of textContent.items) {
+              if (!item.str) continue;
+              const tx = Util.transform(baseVp.transform, item.transform);
+              const fontHeight = Math.max(6, Math.hypot(tx[2], tx[3]));
+              const span = document.createElement("span");
+              span.textContent = item.str;
+              span.style.left = `${tx[4]}px`;
+              span.style.top = `${tx[5] - fontHeight}px`;
+              span.style.fontSize = `${fontHeight}px`;
+              frag.appendChild(span);
+            }
+            textLayer.appendChild(frag);
+            shell.appendChild(textLayer);
+            this.bindPdfTextEvents(textLayer, pageNum);
+            this.paintPdfHighlightsForPage(shell, pageNum, textLayer);
+          }
         }
-        shell.appendChild(textLayer);
-        this.bindPdfTextEvents(textLayer, pageNum);
-        this.paintPdfHighlightsForPage(shell, pageNum, textLayer);
+        // Build internal/external PDF link layer with hover preview (patch 06 + citation preview)
+        await this.renderPdfLinksForPage(page, pageNum, shell, baseVp, displayW, epoch);
+      };
+
+      if (typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(() => { void buildOverlays(); }, { timeout: 120 });
+      } else {
+        setTimeout(() => { void buildOverlays(); }, 0);
       }
     } catch (err) {
+      if (err?.name === "RenderingCancelledException") return;
+      this.pdfRenderedPages.delete(pageNum);
       const ph = shell.querySelector(".sip-pdf-page-placeholder");
       if (ph) ph.textContent = `第 ${pageNum} 页渲染失败：${err?.message || err}`;
+    }
+  }
+
+  async resolvePdfDestPage(dest) {
+    if (!this.pdfDoc || !dest) return null;
+    try {
+      const resolved = typeof dest === "string" ? await this.pdfDoc.getDestination(dest) : dest;
+      if (!Array.isArray(resolved) || !resolved[0]) return null;
+      const idx = typeof resolved[0] === "number" ? resolved[0] : await this.pdfDoc.getPageIndex(resolved[0]);
+      if (!Number.isInteger(idx)) return null;
+      const pageNum = idx + 1;
+      const yPdf = typeof resolved[3] === "number" ? resolved[3] : null;
+      return { pageNum, yPdf };
+    } catch {
+      return null;
+    }
+  }
+
+  async renderPdfLinksForPage(page, pageNum, shell, baseVp, displayW, epoch) {
+    if (!this.pdfDoc || epoch !== this.pdfRenderEpoch || !shell.isConnected) return;
+    const annots = await this.getCachedPdfAnnotations(page, pageNum);
+    if (epoch !== this.pdfRenderEpoch || !shell.isConnected) return;
+    shell.querySelector(".sip-pdf-link-layer")?.remove();
+    const links = annots.filter((a) => a && a.subtype === "Link" && Array.isArray(a.rect) && (a.dest || a.url));
+    if (!links.length) return;
+
+    const scale = displayW / Math.max(1, baseVp.width);
+    const layer = document.createElement("div");
+    layer.className = "sip-pdf-link-layer";
+    for (const link of links) {
+      const rect = baseVp.convertToViewportRectangle(link.rect);
+      const x0 = Math.min(rect[0], rect[2]) * scale;
+      const y0 = Math.min(rect[1], rect[3]) * scale;
+      const w = Math.max(6, Math.abs(rect[2] - rect[0]) * scale);
+      const h = Math.max(6, Math.abs(rect[3] - rect[1]) * scale);
+      const a = document.createElement("a");
+      a.className = "sip-pdf-link";
+      a.style.left = `${x0}px`;
+      a.style.top = `${y0}px`;
+      a.style.width = `${w}px`;
+      a.style.height = `${h}px`;
+
+      if (link.dest) {
+        a.addEventListener("mouseenter", (ev) => {
+          clearTimeout(this.pdfHoverTimer);
+          this.pdfHoverTimer = setTimeout(() => {
+            void this.showPdfLinkPreview(link.dest, ev.clientX, ev.clientY);
+          }, 260);
+        });
+        a.addEventListener("mouseleave", () => {
+          clearTimeout(this.pdfHoverTimer);
+          this.hidePdfLinkPreview();
+        });
+        a.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.hidePdfLinkPreview();
+          const target = await this.resolvePdfDestPage(link.dest);
+          if (!target) return;
+          if (target.pageNum !== this.pdfPage) {
+            this.pushPdfReturnPoint(this.pdfPage);
+            await this.navigate({ action: "gotoPage", target: target.pageNum });
+          }
+        });
+      } else if (link.url) {
+        a.title = link.url;
+        a.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          postToHost("openExternalUrl", { url: link.url });
+        });
+      }
+      layer.appendChild(a);
+    }
+    shell.appendChild(layer);
+  }
+
+  hidePdfLinkPreview() {
+    clearTimeout(this.pdfHoverTimer);
+    this.pdfHoverPreviewEl?.remove();
+    this.pdfHoverPreviewEl = null;
+  }
+
+  async showPdfLinkPreview(dest, clientX, clientY) {
+    const target = await this.resolvePdfDestPage(dest);
+    if (!target || !this.pdfDoc) return;
+    try {
+      const page = await this.pdfDoc.getPage(target.pageNum);
+      const baseVp = page.getViewport({ scale: 1 });
+      const previewW = 340;
+      const scale = previewW / Math.max(1, baseVp.width);
+      const vp = page.getViewport({ scale: scale * Math.min(2, window.devicePixelRatio || 1) });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+      const pageColors = this.getPdfPageColors();
+      const renderParams = { canvasContext: canvas.getContext("2d", { alpha: false }), viewport: vp };
+      if (pageColors) renderParams.pageColors = pageColors;
+      await page.render(renderParams).promise;
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+      canvas.width = canvas.height = 0;
+
+      this.hidePdfLinkPreview();
+      const card = document.createElement("div");
+      card.className = "sip-pdf-ref-preview";
+      const header = document.createElement("div");
+      header.className = "sip-pdf-ref-preview-head";
+      header.textContent = `引用预览 · 第 ${target.pageNum} 页（点击跳转）`;
+      const imgWrap = document.createElement("div");
+      imgWrap.className = "sip-pdf-ref-preview-body";
+      const img = document.createElement("img");
+      img.src = dataUrl;
+      img.style.width = `${previewW}px`;
+      if (target.yPdf != null) {
+        const yRatio = Math.max(0, Math.min(0.75, 1 - target.yPdf / Math.max(1, baseVp.height)));
+        img.style.marginTop = `-${Math.round(yRatio * baseVp.height * scale)}px`;
+      }
+      imgWrap.appendChild(img);
+      card.appendChild(header);
+      card.appendChild(imgWrap);
+
+      const left = Math.max(12, Math.min(window.innerWidth - previewW - 24, clientX + 14));
+      const top = Math.max(12, Math.min(window.innerHeight - 260, clientY + 14));
+      card.style.left = `${left}px`;
+      card.style.top = `${top}px`;
+      document.body.appendChild(card);
+      this.pdfHoverPreviewEl = card;
+    } catch {}
+  }
+
+  pushPdfReturnPoint(fromPage) {
+    this.pdfReturnStack.push(fromPage);
+    if (this.pdfReturnStack.length > 10) this.pdfReturnStack.shift();
+    this.renderPdfReturnPill();
+  }
+
+  renderPdfReturnPill() {
+    this.pdfReturnPillEl?.remove();
+    this.pdfReturnPillEl = null;
+    if (!this.pdfReturnStack.length) return;
+    const prevPage = this.pdfReturnStack[this.pdfReturnStack.length - 1];
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "sip-pdf-return-pill";
+    pill.textContent = `↩ 返回第 ${prevPage} 页`;
+    pill.addEventListener("click", () => {
+      const target = this.pdfReturnStack.pop();
+      this.renderPdfReturnPill();
+      if (target) void this.navigate({ action: "gotoPage", target });
+    });
+    document.body.appendChild(pill);
+    this.pdfReturnPillEl = pill;
+  }
+
+  async exportAnnotatedPdf(requestId) {
+    if (this.mode !== "pdf" || !this.pdfDoc) {
+      postToHost("annotatedPdfReady", { requestId, error: "当前文档不是 PDF" });
+      return;
+    }
+    try {
+      const { bytes, exported, skipped } = await buildAnnotatedPdfBytes(this.pdfDoc, this.highlights);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      const base64 = btoa(binary);
+      postToHost("annotatedPdfReady", { requestId, base64, exported, skipped });
+    } catch (err) {
+      postToHost("annotatedPdfReady", { requestId, error: String(err?.message || err) });
+    }
+  }
+
+  /** Option/Alt + drag on a PDF page to select any figure/table/formula box for annotation or AI explanation. */
+  bindPdfRegionSelect(shell, pageNum) {
+    if (shell.dataset.regionBound === "1") return;
+    shell.dataset.regionBound = "1";
+    shell.addEventListener("mousedown", (ev) => {
+      if (!ev.altKey || ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const shellRect = shell.getBoundingClientRect();
+      const startX = ev.clientX - shellRect.left;
+      const startY = ev.clientY - shellRect.top;
+      const box = document.createElement("div");
+      box.className = "sip-pdf-region-marquee";
+      box.style.left = `${startX}px`;
+      box.style.top = `${startY}px`;
+      box.style.width = "0px";
+      box.style.height = "0px";
+      shell.appendChild(box);
+
+      const onMove = (me) => {
+        const curX = Math.max(0, Math.min(shellRect.width, me.clientX - shellRect.left));
+        const curY = Math.max(0, Math.min(shellRect.height, me.clientY - shellRect.top));
+        box.style.left = `${Math.min(startX, curX)}px`;
+        box.style.top = `${Math.min(startY, curY)}px`;
+        box.style.width = `${Math.abs(curX - startX)}px`;
+        box.style.height = `${Math.abs(curY - startY)}px`;
+      };
+
+      const onUp = (ue) => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        const endX = Math.max(0, Math.min(shellRect.width, ue.clientX - shellRect.left));
+        const endY = Math.max(0, Math.min(shellRect.height, ue.clientY - shellRect.top));
+        const x = Math.min(startX, endX);
+        const y = Math.min(startY, endY);
+        const w = Math.abs(endX - startX);
+        const h = Math.abs(endY - startY);
+        box.remove();
+        if (w < 18 || h < 18) return;
+        const norm = {
+          x: Number((x / Math.max(1, shellRect.width)).toFixed(4)),
+          y: Number((y / Math.max(1, shellRect.height)).toFixed(4)),
+          width: Number((w / Math.max(1, shellRect.width)).toFixed(4)),
+          height: Number((h / Math.max(1, shellRect.height)).toFixed(4)),
+        };
+        const pageText = this.pdfTextCache.get(pageNum) || "";
+        const surrounding = pageText.slice(0, 600);
+        const label = `[图表区域 · 第 ${pageNum} 页]`;
+        postToHost("pdfRegionSelected", {
+          page: pageNum,
+          cfi: `pdf-page:${pageNum}#region=${norm.x},${norm.y},${norm.width},${norm.height}`,
+          regionRect: norm,
+          label,
+          surrounding,
+          rect: {
+            x: Math.round(shellRect.left + x),
+            y: Math.round(shellRect.top + y),
+            width: Math.round(w),
+            height: Math.round(h),
+          },
+        });
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
+
+  async flashPdfQuote(pageNum, quote) {
+    if (this.mode !== "pdf" || !this.pdfDoc) return;
+    const p = Math.max(1, Math.min(this.pdfTotalPages, Number(pageNum) || 1));
+    if (p !== this.pdfPage) {
+      this.pushPdfReturnPoint(this.pdfPage);
+      await this.navigate({ action: "gotoPage", target: p });
+    }
+    const needle = String(quote || "").replace(/\s+/g, "").slice(0, 28).toLowerCase();
+    if (!needle) return;
+    // Wait briefly for text layer hydration
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const shell = document.querySelector(`.sip-pdf-page-shell[data-pdf-page="${p}"]`);
+      const tl = shell?.querySelector(".sip-pdf-text-layer");
+      if (shell && tl) {
+        const spans = Array.from(tl.querySelectorAll("span"));
+        const shellRect = shell.getBoundingClientRect();
+        const flashLayer = document.createElement("div");
+        flashLayer.className = "sip-pdf-citation-flash-layer";
+        let matched = 0;
+        let firstTop = null;
+        for (const span of spans) {
+          const st = (span.textContent || "").replace(/\s+/g, "").toLowerCase();
+          if (!st || st.length < 2) continue;
+          if (needle.includes(st) || st.includes(needle.slice(0, 12))) {
+            const sr = span.getBoundingClientRect();
+            if (sr.width < 2 || sr.height < 2) continue;
+            const box = document.createElement("div");
+            box.className = "sip-pdf-citation-flash";
+            box.style.left = `${sr.left - shellRect.left}px`;
+            box.style.top = `${sr.top - shellRect.top}px`;
+            box.style.width = `${sr.width}px`;
+            box.style.height = `${sr.height}px`;
+            flashLayer.appendChild(box);
+            if (firstTop == null) firstTop = sr.top;
+            matched++;
+            if (matched >= 14) break;
+          }
+        }
+        if (matched > 0) {
+          shell.querySelector(".sip-pdf-citation-flash-layer")?.remove();
+          shell.appendChild(flashLayer);
+          setTimeout(() => flashLayer.remove(), 2600);
+        }
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 120));
     }
   }
 
@@ -1314,9 +1814,31 @@ class SipBookController {
     const spans = Array.from(textLayer.querySelectorAll("span"));
 
     for (const hl of pageHls) {
+      const fill = HIGHLIGHT_FILLS[hl.colorId || "amber"] || HIGHLIGHT_FILLS.amber;
+      // Support figure/table/formula box region annotations (`pdf-page:N#region=x,y,w,h`)
+      const regMatch = /#region=([\d.]+),([\d.]+),([\d.]+),([\d.]+)/.exec(String(hl.locationCfi || ""));
+      if (regMatch) {
+        const box = document.createElement("div");
+        box.className = "sip-pdf-hl-rect sip-pdf-hl-region";
+        box.setAttribute("data-hl-id", hl.id);
+        box.style.left = `${Number(regMatch[1]) * 100}%`;
+        box.style.top = `${Number(regMatch[2]) * 100}%`;
+        box.style.width = `${Number(regMatch[3]) * 100}%`;
+        box.style.height = `${Number(regMatch[4]) * 100}%`;
+        box.style.background = fill;
+        box.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const br = box.getBoundingClientRect();
+          postToHost("highlightClick", {
+            id: hl.id,
+            rect: { x: Math.round(br.left), y: Math.round(br.top), width: Math.round(br.width), height: Math.round(br.height) },
+          });
+        });
+        hlLayer.appendChild(box);
+        continue;
+      }
       const needle = String(hl.quoteOrig || "").replace(/\s+/g, "").slice(0, 28).toLowerCase();
       if (!needle) continue;
-      const fill = HIGHLIGHT_FILLS[hl.colorId || "amber"] || HIGHLIGHT_FILLS.amber;
       for (const span of spans) {
         const st = (span.textContent || "").replace(/\s+/g, "").toLowerCase();
         if (!st) continue;
@@ -1359,6 +1881,7 @@ class SipBookController {
       chapterIndex: this.pdfPage - 1,
       reason,
     });
+    this.pdfFourView?.onOriginalPageChanged(this.pdfPage);
   }
 
   // ── Unified Commands ─────────────────────────────────────────────────────
@@ -1414,6 +1937,8 @@ class SipBookController {
   async setAppearance(next) {
     const prevMode = this.appearance.readMode;
     const prevCols = this.appearance.columns;
+    const prevBg = this.appearance.bg;
+    const prevText = this.appearance.text;
     this.appearance = { ...this.appearance, ...next };
     applyRootTheme(this.appearance);
 
@@ -1424,15 +1949,23 @@ class SipBookController {
       for (const item of this.foliateView.renderer?.getContents?.() || []) {
         if (item.doc) this.injectSectionStyle(item.doc);
       }
-    } else if (this.mode === "pdf" && (prevMode !== this.appearance.readMode || prevCols !== this.appearance.columns)) {
-      await this.renderPdfLayout();
+    } else if (this.mode === "pdf") {
+      const layoutChanged = prevMode !== this.appearance.readMode || prevCols !== this.appearance.columns;
+      const colorChanged = prevBg !== this.appearance.bg || prevText !== this.appearance.text;
+      if (layoutChanged) {
+        await this.renderPdfLayout({ reuseShells: false });
+      } else if (colorChanged) {
+        await this.renderPdfLayout({ reuseShells: true });
+      }
     }
   }
 
   async setPdfZoom(scale) {
     if (this.mode !== "pdf") return;
-    this.pdfZoom = Math.max(0.5, Math.min(3.0, Number(scale) || 1.0));
-    await this.renderPdfLayout();
+    const nextZoom = Math.round(Math.max(0.5, Math.min(3.0, Number(scale) || 1.0)) * 100) / 100;
+    if (Math.abs(nextZoom - this.pdfZoom) < 0.005) return;
+    this.pdfZoom = nextZoom;
+    await this.renderPdfLayout({ reuseShells: true });
     postToHost("pdfZoomChanged", { zoom: this.pdfZoom });
   }
 
@@ -1673,7 +2206,7 @@ class SipBookController {
     }
   }
 
-  async extractAiContext(mode = "auto") {
+  async extractAiContext(mode = "auto", requestId) {
     if (this.mode === "pdf" && this.pdfDoc) {
       const targetBookId = this.bookId;
       if (mode === "page") {
@@ -1747,15 +2280,24 @@ class SipBookController {
       const currentText = contents
         .map((c) => (c.doc?.body?.innerText || c.doc?.body?.textContent || "").replace(/\s+/g, " ").trim())
         .filter(Boolean)
-        .join("\n\n")
-        .slice(0, 24000);
+        .join("\n\n");
+      if (mode === "videoChapter") {
+        // 超长章节保留开头、中段和结论，避免桥接载荷无上限。
+        const text = currentText.length <= 240000 ? currentText : [0, 0.5, 1].map((part) => {
+          const start = Math.round(part * (currentText.length - 80000));
+          return currentText.slice(start, start + 80000).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "");
+        }).join("\n[…原文中段省略…]\n");
+        postToHost("videoChapterReady", { requestId, bookId: this.bookId, text });
+        return;
+      }
+      const pageText = currentText.slice(0, 24000);
       const loc = this.foliateView.lastLocation || {};
       postToHost("aiContextReady", {
         kind: "page",
         label: loc.tocItem?.label ? `当前章 · ${loc.tocItem.label}` : "当前页",
-        text: currentText,
+        text: pageText,
         pageCount: 1,
-        sourceChars: currentText.length,
+        sourceChars: pageText.length,
         truncated: false,
         cfi: loc.cfi || "",
         page: (loc.index ?? 0) + 1,
@@ -2091,6 +2633,25 @@ class SipBookController {
       case "setPdfZoom":
         void this.setPdfZoom(msg.zoom);
         break;
+      case "flashPdfQuote":
+        void this.flashPdfQuote(msg.page, msg.quote);
+        break;
+      case "exportAnnotatedPdf":
+        void this.exportAnnotatedPdf(msg.requestId || "");
+        break;
+      case "setPdfViewMode":
+        void this.pdfFourView?.setViewMode(msg.mode || "original").then(() => {
+          if (msg.mode === "split" || msg.mode === "original") {
+            void this.renderPdfLayout({ reuseShells: true });
+          }
+        });
+        break;
+      case "applyPdfBlockTranslations":
+        this.pdfFourView?.applyTranslations(msg.items || []);
+        break;
+      case "translatePdfPage":
+        this.pdfFourView?.requestTranslatePage(Number(msg.page) || this.pdfPage, Boolean(msg.force));
+        break;
       case "syncHighlights":
         this.syncHighlights(msg.items || []);
         break;
@@ -2110,7 +2671,7 @@ class SipBookController {
         this.foliateView?.clearSearch?.();
         break;
       case "extractAiContext":
-        void this.extractAiContext(msg.mode || "auto");
+        void this.extractAiContext(msg.mode || "auto", msg.requestId);
         break;
       case "ttsExtract":
         void this.extractTtsItems(msg.scope || "currentPage");

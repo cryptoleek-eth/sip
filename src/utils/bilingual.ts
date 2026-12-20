@@ -1,7 +1,7 @@
 /**
- * [INPUT]: depends on BilingualDisplayMode from "../types"
- * [OUTPUT]: exports BilingualBlockKind, TranslatableBlock, isNonChineseText, isPredominantlyForeignArticle, extractTranslatableBlocks, and composeBilingualHtml
- * [POS]: Core bilingual line/paragraph segmentation & non-natural-language filtering shared by BilingualArticleBody, ArticleReader, and SocialStreamView
+ * [INPUT]: BilingualDisplayMode 定义显示方式。调用方提供翻译接口和任务有效性检查。
+ * [OUTPUT]: exports BilingualBlockKind, TranslatableBlock, isNonChineseText, isPredominantlyForeignArticle, extractTranslatableBlocks, translateArticleBatches, and composeBilingualHtml
+ * [POS]: 阅读器和动态流共用段落切分。按原生接口上限串行翻译，每批只交付当前任务的有效译文。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { signal } from "nsh";
@@ -203,6 +203,35 @@ function splitParagraphInnerLines(part: string): string[] {
   return [pMatch ? trimmed : `<p>${trimmed}</p>`];
 }
 
+// /article/bilingual-translate 每次只接收前 48 段，限制应作用于单次请求。
+const ARTICLE_BATCH_SIZE = 48;
+
+export async function translateArticleBatches(
+  texts: string[],
+  request: (batch: string[]) => Promise<{ translations: (string | null)[] }>,
+  isCurrent: () => boolean,
+  apply: (translations: Record<string, string>) => void,
+): Promise<number> {
+  let count = 0;
+  for (let start = 0; start < texts.length; start += ARTICLE_BATCH_SIZE) {
+    if (!isCurrent()) break;
+    const batch = texts.slice(start, start + ARTICLE_BATCH_SIZE);
+    const result = await request(batch);
+    // 等待期间可能已经切换文章，旧请求不能写入新文章或继续发起下一批。
+    if (!isCurrent()) break;
+    const translated: Record<string, string> = Object.create(null);
+    batch.forEach((text, index) => {
+      const zh = result?.translations?.[index]?.trim();
+      if (zh) {
+        translated[text] = zh;
+        count++;
+      }
+    });
+    if (Object.keys(translated).length) apply(translated);
+  }
+  return count;
+}
+
 /**
  * 将 HTML 或纯文本拆分为可独立逐行/逐段对照的翻译单元，跳过代码块、纯 URL 与数字行。
  */
@@ -240,8 +269,7 @@ export function extractTranslatableBlocks(htmlOrText: string): {
     const canTranslate =
       kind !== "code" &&
       plain.length >= 4 &&
-      isNonChineseText(plain) &&
-      translatableTexts.length < 48;
+      isNonChineseText(plain);
 
     blocks.push({
       kind,

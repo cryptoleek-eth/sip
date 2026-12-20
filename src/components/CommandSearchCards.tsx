@@ -601,8 +601,10 @@ export function QiaomuGrid(props: {
                         <Text class="line-clamp-1 text-[13.5px] font-semibold text-foreground">
                           {src().name}
                         </Text>
-                        <Text class="line-clamp-1 text-[11.5px] text-muted-foreground">
-                          {`乔木精选 · ${src().divider}`}
+                        <Text class="line-clamp-2 text-[11.5px] leading-[16px] text-muted-foreground">
+                          {src().description?.trim()
+                            ? `${src().divider} · ${src().description!.trim()}`
+                            : `乔木精选 · ${src().divider}`}
                         </Text>
                       </View>
                     </View>

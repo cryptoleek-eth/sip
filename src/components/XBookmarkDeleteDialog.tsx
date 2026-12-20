@@ -61,7 +61,7 @@ export function XBookmarkDeleteDialog() {
           if (!deletingMode()) xDeleteDialogTarget.set(null);
         }}
         title="移除这条 X 书签"
-        subtitle="可选择仅从 Sip 移除（不再重复导入），或同步取消 X 端书签"
+        subtitle="选择仅从 Sip 移除，或同步取消 X 端书签"
         size="sm"
         bodyClass="px-5 py-4 gap-3"
         footerLeft={
@@ -114,7 +114,7 @@ export function XBookmarkDeleteDialog() {
               • 仅从 Sip 移除：写入本机忽略列表，保留 X 原书签，后续增量同步不会再次导入（可在「设置 → X 书签」中恢复）。
             </Text>
             <Text class="text-[11.5px] leading-[18px] text-muted-foreground">
-              • 同时取消 X 书签：若已登录 X 账号或配置 X API v2 将立即同步取消；否则自动入队，下次在 Chrome 打开 X 时由乔木剪藏代为取消。
+              • 同时取消 X 书签：若已在 Sip「设置 → X 书签」登录 X 账号或配置 X API v2，将立即同步取消 X 端书签；否则保留待取消队列。
             </Text>
           </View>
       </SipDialog>

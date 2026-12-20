@@ -5,8 +5,8 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::card_ai::{
-    distill_cards_with_ai, has_ready_cards_provider, is_mechanical_fallback_deck, CardAiOutcome,
-    CardContentKind,
+    distill_cards_with_ai, has_ready_cards_provider, is_mechanical_fallback_deck,
+    normalize_card_target_count, CardAiOutcome, CardContentKind,
 };
 use crate::rss_db::RssArticle;
 use crate::state::SipState;
@@ -218,7 +218,17 @@ async fn upload_shared_cards(
     let _ = shared::upload_article(keys, title, show, "zh-CN", model, &text, install).await;
 }
 
-/// Generates an uncapped, content-proportional Xiaohongshu carousel deck from the episode transcript or deep article.
+fn resolve_effective_target_count(
+    state: &SipState,
+    override_opt: Option<Option<u32>>,
+) -> Option<usize> {
+    match override_opt {
+        Some(explicit) => normalize_card_target_count(explicit),
+        None => normalize_card_target_count(state.rss_db.lock().get_sip_settings().card_target_count),
+    }
+}
+
+/// Generates a content-proportional or fixed-count Xiaohongshu carousel deck from the episode transcript or deep article.
 pub async fn generate_xhs_slides(
     state: &SipState,
     episode_id: &str,
@@ -228,7 +238,13 @@ pub async fn generate_xhs_slides(
     provider_id: Option<&str>,
     model: Option<&str>,
     stream_key: Option<&str>,
+    target_count_override: Option<Option<u32>>,
 ) -> Result<Value> {
+    let target_count = resolve_effective_target_count(state, target_count_override);
+    let blob_key = match target_count {
+        Some(n) => format!("xhs-slides-v2:n{n}"),
+        None => "xhs-slides-v2".to_string(),
+    };
     let ai_ready = !fast && has_ready_cards_provider(state, provider_id, model);
     let (ep, transcript, zh, deep_article, cached_slides, cached_title_zh) = {
         let conn = state.subcast.db.lock();
@@ -244,7 +260,7 @@ pub async fn generate_xhs_slides(
         let cached: Option<Vec<XhsSlide>> = if regenerate {
             None
         } else {
-            db::get_blob(&conn, eid, "xhs-slides-v2")?
+            db::get_blob(&conn, eid, &blob_key)?
                 .and_then(|raw| serde_json::from_str::<Vec<XhsSlide>>(&raw).ok())
                 .filter(|slides| !(ai_ready && is_mechanical_fallback_deck(slides)))
         };
@@ -264,25 +280,27 @@ pub async fn generate_xhs_slides(
             "showTitle": show_title,
             "episodeTitle": display_title,
             "source": "本地缓存",
+            "targetCount": target_count,
             "themes": themes_json(),
         }));
     }
 
-    // Community shared card deck lookup (0s instant hit, 0 tokens, aligns with SubCast sharing!)
+    // Community shared card deck lookup (only for unlimited/auto mode so fixed-count requests stay exact)
     let card_keys = episode_card_keys(&ep);
-    if !regenerate && !fast {
+    if !regenerate && !fast && target_count.is_none() {
         if let Some(shared_slides) = lookup_shared_cards(&card_keys)
             .await
             .filter(|s| !is_mechanical_fallback_deck(s))
         {
             if let Ok(raw) = serde_json::to_string(&shared_slides) {
-                let _ = db::set_blob(&state.subcast.db.lock(), episode_id, "xhs-slides-v2", &raw);
+                let _ = db::set_blob(&state.subcast.db.lock(), episode_id, &blob_key, &raw);
             }
             return Ok(json!({
                 "slides": shared_slides,
                 "showTitle": show_title,
                 "episodeTitle": display_title,
                 "source": "社区共享",
+                "targetCount": target_count,
                 "themes": themes_json(),
             }));
         }
@@ -295,6 +313,7 @@ pub async fn generate_xhs_slides(
             "episodeTitle": display_title,
             "source": "",
             "notGenerated": true,
+            "targetCount": target_count,
             "themes": themes_json(),
         }));
     }
@@ -303,7 +322,7 @@ pub async fn generate_xhs_slides(
 
     let (slides, source, shared_model, ai_warning, should_persist) = if fast {
         (
-            build_fallback_slides(&display_title, &show_title, &t.segments, zh.as_deref()),
+            build_fallback_slides(&display_title, &show_title, &t.segments, zh.as_deref(), target_count),
             "极速全文切片".to_string(),
             None,
             None,
@@ -325,6 +344,7 @@ pub async fn generate_xhs_slides(
             provider_id,
             model,
             stream_key,
+            target_count,
         )
         .await?
         {
@@ -339,7 +359,7 @@ pub async fn generate_xhs_slides(
                 source_note,
                 warning,
             } => (
-                build_fallback_slides(&display_title, &show_title, &t.segments, zh.as_deref()),
+                build_fallback_slides(&display_title, &show_title, &t.segments, zh.as_deref(), target_count),
                 source_note,
                 None,
                 warning,
@@ -350,11 +370,13 @@ pub async fn generate_xhs_slides(
 
     if should_persist {
         if let Ok(raw) = serde_json::to_string(&slides) {
-            let _ = db::set_blob(&state.subcast.db.lock(), episode_id, "xhs-slides-v2", &raw);
+            let _ = db::set_blob(&state.subcast.db.lock(), episode_id, &blob_key, &raw);
         }
     }
-    if let Some(ref mdl) = shared_model {
-        upload_shared_cards(state, &card_keys, &display_title, &show_title, mdl, &slides).await;
+    if target_count.is_none() {
+        if let Some(ref mdl) = shared_model {
+            upload_shared_cards(state, &card_keys, &display_title, &show_title, mdl, &slides).await;
+        }
     }
 
     Ok(json!({
@@ -363,6 +385,7 @@ pub async fn generate_xhs_slides(
         "episodeTitle": display_title,
         "source": source,
         "aiWarning": ai_warning,
+        "targetCount": target_count,
         "themes": themes_json(),
     }))
 }
@@ -557,9 +580,23 @@ fn assign_article_images(slides: &mut [XhsSlide], images: &[String]) {
     }
 }
 
-fn build_article_fallback_slides(title: &str, source_name: &str, paragraphs: &[String]) -> Vec<XhsSlide> {
+fn build_article_fallback_slides(
+    title: &str,
+    source_name: &str,
+    paragraphs: &[String],
+    target_count: Option<usize>,
+) -> Vec<XhsSlide> {
     let total_chars: usize = paragraphs.iter().map(|s| s.chars().count()).sum();
-    let point_count = ((total_chars / 360).max(3)).min(22).min(paragraphs.len().max(1));
+    let point_count = match target_count {
+        Some(n) if n >= 3 => {
+            if paragraphs.is_empty() {
+                0
+            } else {
+                (n - 2).min(paragraphs.len())
+            }
+        }
+        _ => ((total_chars / 360).max(3)).min(22).min(paragraphs.len().max(1)),
+    };
     let chunk_size = (paragraphs.len() / point_count.max(1)).max(1);
     let mut slides = Vec::new();
 
@@ -638,7 +675,7 @@ fn build_article_fallback_slides(title: &str, source_name: &str, paragraphs: &[S
     slides
 }
 
-/// Generates an uncapped, image-enriched Xiaohongshu carousel deck from any RSS, Social, or Preview article.
+/// Generates a content-proportional or fixed-count, image-enriched Xiaohongshu carousel deck from any RSS, Social, or Preview article.
 pub async fn generate_article_xhs_slides(
     state: &SipState,
     article_id: &str,
@@ -649,9 +686,14 @@ pub async fn generate_article_xhs_slides(
     model: Option<&str>,
     article_fallback: Option<RssArticle>,
     stream_key: Option<&str>,
+    target_count_override: Option<Option<u32>>,
 ) -> Result<Value> {
+    let target_count = resolve_effective_target_count(state, target_count_override);
     let ai_ready = !fast && has_ready_cards_provider(state, provider_id, model);
-    let cache_key = format!("xhs_article_v2:{article_id}");
+    let cache_key = match target_count {
+        Some(n) => format!("xhs_article_v2:{article_id}:n{n}"),
+        None => format!("xhs_article_v2:{article_id}"),
+    };
     let article = state
         .resolve_article_or_cache(article_id, article_fallback)?
         .ok_or_else(|| anyhow!("文章不存在：{article_id}"))?;
@@ -681,13 +723,14 @@ pub async fn generate_article_xhs_slides(
             "showTitle": show_title,
             "episodeTitle": display_title,
             "source": "本地缓存",
+            "targetCount": target_count,
             "themes": themes_json(),
         }));
     }
 
-    // Community shared article card deck lookup (0s instant hit, 0 tokens!)
+    // Community shared article card deck lookup (only for unlimited/auto mode so fixed-count requests stay exact)
     let card_keys = article_card_keys(&article);
-    if !regenerate && !fast {
+    if !regenerate && !fast && target_count.is_none() {
         if let Some(shared_slides) = lookup_shared_cards(&card_keys)
             .await
             .filter(|s| !is_mechanical_fallback_deck(s))
@@ -701,6 +744,7 @@ pub async fn generate_article_xhs_slides(
                 "showTitle": show_title,
                 "episodeTitle": display_title,
                 "source": "社区共享",
+                "targetCount": target_count,
                 "themes": themes_json(),
             }));
         }
@@ -713,6 +757,7 @@ pub async fn generate_article_xhs_slides(
             "episodeTitle": display_title,
             "source": "",
             "notGenerated": true,
+            "targetCount": target_count,
             "themes": themes_json(),
         }));
     }
@@ -726,7 +771,7 @@ pub async fn generate_article_xhs_slides(
 
     let (mut slides, source, shared_model, ai_warning, should_persist) = if fast {
         (
-            build_article_fallback_slides(&display_title, &show_title, &paragraphs),
+            build_article_fallback_slides(&display_title, &show_title, &paragraphs, target_count),
             "极速全文切片".to_string(),
             None,
             None,
@@ -748,6 +793,7 @@ pub async fn generate_article_xhs_slides(
             provider_id,
             model,
             stream_key,
+            target_count,
         )
         .await?
         {
@@ -762,7 +808,7 @@ pub async fn generate_article_xhs_slides(
                 source_note,
                 warning,
             } => (
-                build_article_fallback_slides(&display_title, &show_title, &paragraphs),
+                build_article_fallback_slides(&display_title, &show_title, &paragraphs, target_count),
                 source_note,
                 None,
                 warning,
@@ -780,8 +826,10 @@ pub async fn generate_article_xhs_slides(
             let _ = state.rss_db.lock().set_kv(&cache_key, &raw);
         }
     }
-    if let Some(ref mdl) = shared_model {
-        upload_shared_cards(state, &card_keys, &display_title, &show_title, mdl, &slides).await;
+    if target_count.is_none() {
+        if let Some(ref mdl) = shared_model {
+            upload_shared_cards(state, &card_keys, &display_title, &show_title, mdl, &slides).await;
+        }
     }
 
     Ok(json!({
@@ -790,6 +838,7 @@ pub async fn generate_article_xhs_slides(
         "episodeTitle": display_title,
         "source": source,
         "aiWarning": ai_warning,
+        "targetCount": target_count,
         "themes": themes_json(),
     }))
 }
@@ -804,6 +853,10 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
     let provider_id = payload.get("providerId").and_then(Value::as_str);
     let model = payload.get("model").and_then(Value::as_str);
     let stream_key = payload.get("streamKey").and_then(Value::as_str);
+    let target_count_override = payload
+        .get("targetCount")
+        .map(|v| v.as_u64().map(|n| n.min(u32::MAX as u64) as u32));
+    let target_count = resolve_effective_target_count(state, target_count_override);
     let chapter_text = payload.get("chapterText").and_then(Value::as_str).unwrap_or("");
     let ai_ready = !fast && has_ready_cards_provider(state, provider_id, model);
 
@@ -812,7 +865,10 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
         .lock()
         .get_book(book_id)?
         .ok_or_else(|| anyhow!("书籍不存在：{book_id}"))?;
-    let cache_key = format!("xhs_book_v1:{book_id}");
+    let cache_key = match target_count {
+        Some(n) => format!("xhs_book_v1:{book_id}:n{n}"),
+        None => format!("xhs_book_v1:{book_id}"),
+    };
     if !regenerate {
         if let Some(raw) = state.book_db.lock().get_kv(&cache_key) {
             if let Ok(slides) = serde_json::from_str::<Vec<XhsSlide>>(&raw) {
@@ -822,6 +878,7 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
                         "showTitle": book.author,
                         "episodeTitle": book.title,
                         "source": "本地缓存",
+                        "targetCount": target_count,
                         "themes": themes_json(),
                     }));
                 }
@@ -858,7 +915,7 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
 
     let (slides, source, ai_warning, should_persist) = if fast || paragraphs.is_empty() {
         (
-            build_article_fallback_slides(&book.title, &book.author, &paragraphs),
+            build_article_fallback_slides(&book.title, &book.author, &paragraphs, target_count),
             "读书笔记切片".to_string(),
             None,
             fast,
@@ -880,6 +937,7 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
             provider_id,
             model,
             stream_key,
+            target_count,
         )
         .await?
         {
@@ -890,7 +948,7 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
                 source_note,
                 warning,
             } => (
-                build_article_fallback_slides(&book.title, &book.author, &paragraphs),
+                build_article_fallback_slides(&book.title, &book.author, &paragraphs, target_count),
                 source_note,
                 warning,
                 false,
@@ -908,6 +966,7 @@ pub async fn generate_book_xhs_slides(state: &SipState, payload: &Value) -> Resu
         "episodeTitle": book.title,
         "source": source,
         "aiWarning": ai_warning,
+        "targetCount": target_count,
         "themes": themes_json(),
     }))
 }
@@ -992,6 +1051,7 @@ fn build_fallback_slides(
     show_title: &str,
     segments: &[subcast_core::model::Segment],
     zh: Option<&[Option<String>]>,
+    target_count: Option<usize>,
 ) -> Vec<XhsSlide> {
     let lines: Vec<(f64, String)> = segments
         .iter()
@@ -1011,10 +1071,19 @@ fn build_fallback_slides(
         })
         .collect();
 
-    // Scale card count naturally with total transcript density (no arbitrary 5-card cap!)
+    // Scale card count naturally with total transcript density (or honor user-specified count)
     let total_chars: usize = lines.iter().map(|(_, s)| s.chars().count()).sum();
-    let point_count = ((total_chars / 380).max(4)).min(26).min(lines.len().max(1));
-    let chunk_size = (lines.len() / point_count).max(1);
+    let point_count = match target_count {
+        Some(n) if n >= 3 => {
+            if lines.is_empty() {
+                0
+            } else {
+                (n - 2).min(lines.len())
+            }
+        }
+        _ => ((total_chars / 380).max(4)).min(26).min(lines.len().max(1)),
+    };
+    let chunk_size = (lines.len() / point_count.max(1)).max(1);
     let mut slides = Vec::new();
 
     slides.push(XhsSlide {
@@ -2044,5 +2113,94 @@ mod tests {
 
         let very_short = "<p>早安</p>";
         assert_eq!(strip_markup_to_paragraphs(very_short), vec!["早安"]);
+    }
+
+    #[test]
+    fn fallback_slides_honor_target_count_and_unlimited_mode() {
+        let paras: Vec<String> = (1..=12)
+            .map(|i| format!("第 {i} 段核心观点：这是一段用于测试知识卡片分卡逻辑的足够长内容。"))
+            .collect();
+        assert_eq!(build_article_fallback_slides("标题", "来源", &paras, Some(4)).len(), 4);
+        assert_eq!(build_article_fallback_slides("标题", "来源", &paras, Some(6)).len(), 6);
+        assert_eq!(build_article_fallback_slides("标题", "来源", &paras, Some(9)).len(), 9);
+        assert_eq!(build_article_fallback_slides("标题", "来源", &paras, None).len(), 5);
+        assert_eq!(build_article_fallback_slides("标题", "来源", &[], Some(4)).len(), 2);
+
+        let segs: Vec<subcast_core::model::Segment> = (0..10)
+            .map(|i| subcast_core::model::Segment {
+                start: (i * 30) as f64,
+                end: (i * 30 + 25) as f64,
+                text: format!("Segment {i}: detailed explanation of topic {i} for card slicing."),
+                speaker: None,
+                words: None,
+            })
+            .collect();
+        assert_eq!(build_fallback_slides("节目", "频道", &segs, None, Some(4)).len(), 4);
+        assert_eq!(build_fallback_slides("节目", "频道", &segs, None, Some(6)).len(), 6);
+        assert_eq!(build_fallback_slides("节目", "频道", &segs, None, None).len(), 6);
+    }
+
+    #[test]
+    fn rss_xhs_generate_isolates_cache_keys_by_target_count_and_inherits_setting() {
+        let state = SipState::global().expect("state");
+        let art_id = format!("test:card-count-cache:{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        let html = (1..=10)
+            .map(|i| format!("<p>第 {i} 段分析：关于知识卡片数量隔离与缓存继承的测试正文。</p>"))
+            .collect::<String>();
+        let prev_count = {
+            let mut db = state.rss_db.lock();
+            db.upsert_articles(&[RssArticle {
+                id: art_id.clone(),
+                source_id: "test-src".into(),
+                source_name: "Test Source".into(),
+                origin: "rss".into(),
+                title: "Card Count Test".into(),
+                summary: "Summary".into(),
+                link: format!("https://example.com/{art_id}"),
+                published_ts: 1_700_000_300_000,
+                content_html: Some(html),
+                ..Default::default()
+            }])
+            .expect("upsert article");
+            let mut s = db.get_sip_settings();
+            let prev = s.card_target_count;
+            s.card_target_count = Some(6);
+            db.save_sip_settings(&s).expect("save settings");
+            prev
+        };
+
+        let call = |body: Value| -> Value {
+            let raw = crate::router::dispatch("/rss/xhs-generate", &body.to_string()).expect("dispatch");
+            serde_json::from_str(&raw).expect("json")
+        };
+
+        // Omitted targetCount inherits SipSettings.card_target_count (6)
+        let inherited = call(json!({ "id": art_id, "fast": true }));
+        assert_eq!(inherited["targetCount"].as_u64(), Some(6));
+        assert_eq!(inherited["slides"].as_array().map(|a| a.len()), Some(6));
+
+        // Explicit targetCount=4 uses separate cache key (:n4)
+        let four = call(json!({ "id": art_id, "fast": true, "targetCount": 4 }));
+        assert_eq!(four["targetCount"].as_u64(), Some(4));
+        assert_eq!(four["slides"].as_array().map(|a| a.len()), Some(4));
+
+        // Explicit targetCount=null overrides global default to unlimited
+        let auto = call(json!({ "id": art_id, "fast": true, "targetCount": Value::Null }));
+        assert!(auto["targetCount"].is_null());
+
+        // Subsequent cacheOnly check for 6 vs 4 hits their own cached decks
+        let hit6 = call(json!({ "id": art_id, "cacheOnly": true, "targetCount": 6 }));
+        assert_eq!(hit6["source"].as_str(), Some("本地缓存"));
+        assert_eq!(hit6["slides"].as_array().map(|a| a.len()), Some(6));
+
+        let hit4 = call(json!({ "id": art_id, "cacheOnly": true, "targetCount": 4 }));
+        assert_eq!(hit4["source"].as_str(), Some("本地缓存"));
+        assert_eq!(hit4["slides"].as_array().map(|a| a.len()), Some(4));
+
+        // Restore global setting
+        let db = state.rss_db.lock();
+        let mut s = db.get_sip_settings();
+        s.card_target_count = prev_count;
+        let _ = db.save_sip_settings(&s);
     }
 }

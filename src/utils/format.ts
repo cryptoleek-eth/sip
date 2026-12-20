@@ -1,9 +1,10 @@
 /**
- * [INPUT]: none
- * [OUTPUT]: exports relative time, duration, timestamp formatting, isEpisodeWatched (matching subcast-core IS_WATCHED_SQL), YouTube URL helpers, and social/media URL classifiers (incl. TikTok/Douyin/Mastodon/Reddit/GitHub/Substack/V2EX)
+ * [INPUT]: depends on t from ./i18n for locale-aware relative time labels
+ * [OUTPUT]: exports relative time, duration, timestamp formatting, isEpisodeWatched (matching subcast-core IS_WATCHED_SQL), YouTube URL helpers, and social/media URL classifiers (incl. Mastodon/Reddit/GitHub/Substack/V2EX)
  * [POS]: Pure formatting utility module used by stream rows, media players, and transcript views
  * [PROTOCOL]: Update this header on change, then check GEMINI.md
  */
+import { t } from "./i18n";
 
 export function formatRelativeTime(tsMs?: number | null): string {
   if (!tsMs || tsMs <= 0) return "";
@@ -11,10 +12,10 @@ export function formatRelativeTime(tsMs?: number | null): string {
   const ms = tsMs < 1e12 ? tsMs * 1000 : tsMs;
   const diffSec = Math.floor((Date.now() - ms) / 1000);
   if (diffSec >= -300) {
-    if (diffSec < 60) return "刚刚";
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
-    if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}天前`;
+    if (diffSec < 60) return t("time.justNow");
+    if (diffSec < 3600) return t("time.minutesAgo", { n: Math.floor(diffSec / 60) });
+    if (diffSec < 86400) return t("time.hoursAgo", { n: Math.floor(diffSec / 3600) });
+    if (diffSec < 86400 * 7) return t("time.daysAgo", { n: Math.floor(diffSec / 86400) });
   }
   const d = new Date(ms);
   const y = d.getFullYear();
@@ -90,7 +91,6 @@ export function looksLikeLink(input: string): boolean {
     low.startsWith("feed://") ||
     low.startsWith("podcast://") ||
     low.startsWith("itpc://") ||
-    low.startsWith("rsshub://") ||
     low.startsWith("x:") ||
     low.startsWith("twitter:") ||
     low.startsWith("weibo:") ||
@@ -134,7 +134,6 @@ function isMastodonProfileUrl(s: string): boolean {
 export function isLikelySocialUrl(input: string): boolean {
   const s = input.trim().toLowerCase();
   return (
-    s.startsWith("rsshub://") ||
     s.startsWith("x:") ||
     s.startsWith("twitter:") ||
     s.startsWith("weibo:") ||
@@ -171,9 +170,7 @@ export function isLikelySocialUrl(input: string): boolean {
     s.includes("xiaohongshu.com/") ||
     s.includes("xhslink.com/") ||
     s.includes("threads.net/") ||
-    s.includes("threads.com/") ||
-    s.includes("rsshub.app/") ||
-    s.includes("rsshub.")
+    s.includes("threads.com/")
   );
 }
 
@@ -186,6 +183,9 @@ export function isLikelyMediaUrl(input: string): boolean {
     s.includes("bilibili.com") ||
     s.includes("b23.tv") ||
     /^bv[0-9a-z]{10}$/i.test(s) ||
+    s.includes("ted.com/talks/") ||
+    s.includes("ted.com/topics/") ||
+    s.startsWith("ted:") ||
     s.includes("podcasts.apple.com") ||
     s.includes("xiaoyuzhoufm.com") ||
     s.includes("xyzfm.space") ||
@@ -271,6 +271,12 @@ export function classifyClipboardUrl(raw: string): ClassifiedClipboardUrl | null
   }
   if (low.includes("mp.weixin.qq.com/s")) {
     return { url: s, kind: "article", label: "公众号文章" };
+  }
+  if (/ted\.com\/talks\/[a-z0-9][a-z0-9_-]{2,}/i.test(s)) {
+    return { url: s, kind: "media", platform: "ted", label: "TED 演讲" };
+  }
+  if (/ted\.com\/topics\/[a-z0-9][a-z0-9_+-]*/i.test(s)) {
+    return { url: s, kind: "media", platform: "ted", label: "TED 主题" };
   }
   if (isLikelyMediaUrl(s)) {
     return { url: s, kind: "media", label: "播客 / 视频频道" };

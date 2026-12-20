@@ -29,6 +29,61 @@ static LOCAL_FILES: Lazy<Mutex<HashMap<String, std::path::PathBuf>>> = Lazy::new
 const HOST_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const PIN_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const HEADER_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const DYNAMIC_HOST_TTL: Duration = Duration::from_secs(1800);
+static DYNAMIC_HOSTS: Lazy<Mutex<HashMap<String, Instant>>> = Lazy::new(Default::default);
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub fn is_safe_public_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") {
+        return false;
+    }
+    let bare = h.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return !is_disallowed_ip(ip);
+    }
+    true
+}
+
+/// Registers an upstream host (for 30 minutes) so `hlsproxy` may proxy progressive/HLS streams
+/// discovered by `generic_media` without opening the proxy to arbitrary SSRF targets.
+pub fn register_allowed_host(url_str: &str) -> Result<()> {
+    let u = Url::parse(url_str.trim()).map_err(|_| anyhow!("无效的媒体流地址"))?;
+    if !matches!(u.scheme(), "https" | "http") {
+        return Err(anyhow!("仅允许代理 http/https 媒体流"));
+    }
+    let host = u.host_str().ok_or_else(|| anyhow!("媒体流缺少主机名"))?;
+    if !is_safe_public_host(host) {
+        return Err(anyhow!("拒绝代理私有或本地地址：{host}"));
+    }
+    let mut map = DYNAMIC_HOSTS.lock();
+    let now = Instant::now();
+    if map.len() >= 256 {
+        map.retain(|_, at| now.duration_since(*at) < DYNAMIC_HOST_TTL);
+    }
+    map.insert(host.to_ascii_lowercase(), now);
+    Ok(())
+}
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -314,10 +369,16 @@ fn local_type(path: &std::path::Path) -> &'static str {
         "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
         "m4a" | "m4b" => "audio/mp4",
         "mp3" => "audio/mpeg",
         "aac" => "audio/aac",
         "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
         _ => "application/octet-stream",
     }
 }
@@ -633,7 +694,27 @@ fn absolute(playlist: &str, from: &Url) -> String {
 }
 
 fn allowed(url: &Url) -> bool {
-    url.scheme() == "https" && url.host_str().is_some_and(|h| h == "youtube.com" || h.ends_with(".youtube.com") || h.ends_with(".googlevideo.com"))
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    let Some(h) = url.host_str() else { return false; };
+    let low = h.to_ascii_lowercase();
+    if url.scheme() == "https"
+        && (low == "youtube.com" || low.ends_with(".youtube.com") || low.ends_with(".googlevideo.com"))
+    {
+        return true;
+    }
+    if !is_safe_public_host(&low) {
+        return false;
+    }
+    let mut map = DYNAMIC_HOSTS.lock();
+    if let Some(at) = map.get(&low).copied() {
+        if Instant::now().duration_since(at) < DYNAMIC_HOST_TTL {
+            return true;
+        }
+        map.remove(&low);
+    }
+    false
 }
 
 /// Points every URI in a playlist (entry lines and `URI="…"` attributes) back through the proxy,
@@ -641,7 +722,10 @@ fn allowed(url: &Url) -> bool {
 fn rewrite(playlist: &str, from: &Url, base: &str, hdr_id: Option<&str>) -> String {
     let abs = |u: &str| {
         from.join(u.trim())
-            .map(|x| wrap(base, x.as_str(), hdr_id))
+            .map(|x| {
+                let _ = register_allowed_host(x.as_str());
+                wrap(base, x.as_str(), hdr_id)
+            })
             .unwrap_or_else(|_| u.to_string())
     };
     playlist.lines().map(|line| {

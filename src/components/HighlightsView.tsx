@@ -5,15 +5,17 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
+import { t } from "../utils/i18n";
 import { Clipboard, computed, effect, openUrl, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, TextView } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
   activeChannel,
   activeEpisodeDetail,
   episodes,
+  escapeDismissTick,
   selectedEpisodeId,
-  openArticle,
+  openArticleNotesFromKnowledge,
   deleteHighlightById,
   highlights,
   highlightsLoading,
@@ -31,6 +33,7 @@ import { playbackTime } from "../store/study";
 import { resolveFontFamily } from "../utils/fonts";
 import { openBookFromDeepLink } from "../store/bookStore";
 import { parseHighlightColor, stripHighlightColorTag } from "../utils/textHighlights";
+import { isDocNoteHighlight } from "../utils/tagSuggestions";
 import { formatRelativeTime } from "../utils/format";
 import {
   BookMarked,
@@ -38,6 +41,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   FolderSync,
   Highlighter,
   Ico,
@@ -50,6 +54,7 @@ import {
   X,
 } from "./Icons";
 import { Popup, popupAnchor } from "./Popup";
+import { SipButton } from "./SipButton";
 import { SipEmptyState } from "./SipEmptyState";
 import { SipTooltip } from "./SipTooltip";
 
@@ -81,15 +86,16 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
         if (!h.sourceUrl) { notify("找不到这期节目", "error"); return; }
       }
     }
-    if (h.sourceKind === "obsidian" && !h.sourceUrl && h.sourceId) {
-      activeChannel.set({ mode: "obsidian", label: h.sourceAuthor || "本地文件夹" });
-      await openArticle(h.sourceId);
+    if ((h.sourceKind === "article" || h.sourceKind === "obsidian") && h.sourceId) {
+      await openArticleNotesFromKnowledge(h.sourceId, h.sourceKind);
       return;
     }
     if (h.sourceUrl) void openUrl(h.sourceUrl);
   }
 
   const filterKind = signal<"all" | "article" | "media" | "book" | "obsidian" | "weread">("all");
+  const entryFilter = signal<"all" | "doc_note" | "highlight">("all");
+  const activeTagFilter = signal<string | null>(null);
   const query = signal("");
   const focusedHighlightId = signal<string | null>(null);
   const displayLimit = signal(PAGE_SIZE);
@@ -99,11 +105,21 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
     if (!target) return;
     pendingHighlightFocus.set(null);
     filterKind.set("all");
+    entryFilter.set("all");
+    activeTagFilter.set(null);
     query.set("");
     displayLimit.set(PAGE_SIZE);
     focusedHighlightId.set(target.id);
   });
   const composeOpen = signal(false);
+  let lastHlEsc = escapeDismissTick();
+  effect(() => {
+    const tick = escapeDismissTick();
+    if (tick !== lastHlEsc) {
+      lastHlEsc = tick;
+      composeOpen.set(false);
+    }
+  });
   const exportMenuOpen = signal(false);
   const exportAnchor = popupAnchor();
   const newQuote = signal("");
@@ -114,11 +130,36 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
 
   const activeFontFamily = computed(() => resolveFontFamily(sipSettings().fontFamily));
 
+  const availableTags = computed(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const h of highlights()) {
+      for (const raw of h.tags ?? []) {
+        const clean = raw.trim().replace(/^#/, "");
+        if (!clean || clean === "金句") continue;
+        const key = clean.toLowerCase();
+        const prev = counts.get(key);
+        if (prev) prev.count += 1;
+        else counts.set(key, { label: clean, count: 1 });
+      }
+    }
+    return Array.from(counts.values())
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+      .slice(0, 14)
+      .map((x) => x.label);
+  });
+
   const queryMatchedHighlights = computed(() => {
     const q = query().trim().toLowerCase();
-    if (!q) return highlights();
+    const ef = entryFilter();
+    const tagF = activeTagFilter()?.toLowerCase() ?? null;
     return highlights().filter((h) => {
-      const hay = `${h.quoteOrig} ${h.quoteZh} ${h.note} ${h.sourceTitle} ${h.sourceAuthor}`.toLowerCase();
+      if (ef === "doc_note" && !isDocNoteHighlight(h)) return false;
+      if (ef === "highlight" && isDocNoteHighlight(h)) return false;
+      if (tagF && !(h.tags ?? []).some((t) => t.trim().replace(/^#/, "").toLowerCase() === tagF)) {
+        return false;
+      }
+      if (!q) return true;
+      const hay = `${h.quoteOrig} ${h.quoteZh} ${h.note} ${h.sourceTitle} ${h.sourceAuthor} ${(h.tags ?? []).join(" ")}`.toLowerCase();
       return hay.includes(q);
     });
   });
@@ -168,7 +209,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
     try {
       const { markdown } = await sipApi.exportHighlightsMarkdown();
       await Clipboard.write({ text: markdown });
-      notify("已复制全部金句笔记为 Markdown");
+      notify("已复制全部笔记为 Markdown");
     } catch (e) {
       notify(`导出失败：${String(e)}`, "error");
     }
@@ -180,9 +221,9 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
       <If when={!props.embedded}>
         <View
           desktop={{ windowDrag: true }}
-          class="flex-row items-center justify-between pr-5 border-b border-border bg-sidebar/65"
+          class="flex-row items-center justify-between pr-5 border-b border-border bg-background"
           style={{
-            height: 46,
+            height: SIP_LAYOUT.TOP_BAR_H,
             paddingLeft: sidebarVisible() ? 20 : SIP_LAYOUT.TRAFFIC_LIGHT_SAFE_LEFT,
           }}
         >
@@ -190,8 +231,8 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
             <View
               onPress={() => sidebarVisible.update((v) => !v)}
               role="button"
-              accessibilityLabel={sidebarVisible() ? "收起边栏" : "展开边栏"}
-              tooltip={<SipTooltip label={() => (sidebarVisible() ? "收起边栏" : "展开边栏")} />}
+              accessibilityLabel={sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar")}
+              tooltip={<SipTooltip label={() => (sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar"))} />}
               style={{ cursor: "pointer" }}
               class="p-1.5 rounded-md hover:bg-accent active:opacity-75"
             >
@@ -202,24 +243,24 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
               />
             </View>
             <Ico icon={Highlighter} size={15} class={SIP_ACCENT.icon} />
-            <Text class="text-[14px] font-semibold text-foreground">金句与海报</Text>
+            <Text class="text-[14px] font-semibold text-foreground">{t("highlights.title")}</Text>
           </View>
         </View>
       </If>
 
-      {/* Single Unified Contextual Toolbar */}
-      <View class="border-b border-border/60 bg-background px-8 py-2.5 items-center">
+      {/* Single Unified Contextual Toolbar + Entry Type & Tag Filters */}
+      <View class="border-b border-border/60 bg-background px-8 py-2.5 items-center gap-2">
         <View class="w-full flex-row flex-wrap items-center justify-between gap-2.5" style={{ maxWidth: 880 }}>
           {/* Source Filter Pills */}
-          <View class="flex-row items-center gap-1">
+          <View class="flex-row items-center gap-1 flex-wrap">
             <Each
               of={[
-                { id: "all" as const, label: "全部" },
-                { id: "article" as const, label: "文章" },
-                { id: "obsidian" as const, label: "本地" },
-                { id: "weread" as const, label: "微信读书" },
-                { id: "media" as const, label: "音视频" },
-                { id: "book" as const, label: "书籍划线" },
+                { id: "all" as const, label: () => t("highlights.filterAll") },
+                { id: "article" as const, label: () => t("highlights.filterArticle") },
+                { id: "obsidian" as const, label: () => t("highlights.filterLocal") },
+                { id: "weread" as const, label: () => t("highlights.filterWeRead") },
+                { id: "media" as const, label: () => t("highlights.filterMedia") },
+                { id: "book" as const, label: () => t("highlights.filterBook") },
               ]}
             >
               {(f) => {
@@ -246,7 +287,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                           : "text-[12px] text-muted-foreground"
                       }
                     >
-                      {f().label}
+                      {f().label()}
                     </Text>
                     <If when={f().id === "all"}>
                       <Text class="text-[11px] tabular-nums text-muted-foreground/80">
@@ -263,12 +304,12 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
           <View class="flex-row items-center gap-2">
             <View
               class="flex-row items-center gap-1.5 rounded-lg border border-border/60 bg-muted/45 px-2.5 py-1"
-              style={{ width: 196 }}
+              style={{ width: 204 }}
             >
               <Ico icon={Search} size={12.5} class="text-muted-foreground" />
               <Input
                 value={query()}
-                placeholder="搜索金句或出处…"
+                placeholder={t("highlights.searchPlaceholder")}
                 onChange={(e) => {
                   query.set(e.value);
                   focusedHighlightId.set(null);
@@ -276,6 +317,21 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                 }}
                 class="flex-1 text-[12px] text-foreground"
               />
+              <If when={query().length > 0}>
+                <View
+                  onPress={() => {
+                    query.set("");
+                    focusedHighlightId.set(null);
+                    displayLimit.set(PAGE_SIZE);
+                  }}
+                  role="button"
+                  accessibilityLabel="清除搜索"
+                  style={{ cursor: "pointer" }}
+                  class="rounded p-0.5 hover:bg-accent active:opacity-75"
+                >
+                  <Ico icon={X} size={11.5} class="text-muted-foreground" />
+                </View>
+              </If>
             </View>
 
             <View
@@ -287,7 +343,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
             >
               <Ico icon={composeOpen() ? X : Plus} size={12.5} class="text-primary-foreground" />
               <Text class="text-[12px] font-medium text-primary-foreground">
-                {composeOpen() ? "收起" : "新增摘录"}
+                {composeOpen() ? t("highlights.collapse") : t("highlights.addHighlight")}
               </Text>
             </View>
 
@@ -300,10 +356,91 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
               class="flex-row items-center gap-1 rounded-lg border border-border/75 bg-card px-2.5 py-1.5 hover:bg-muted/60 active:opacity-75"
             >
               <Ico icon={Download} size={12.5} class="text-muted-foreground" />
-              <Text class="text-[12px] text-foreground">导出</Text>
+              <Text class="text-[12px] text-foreground">{t("highlights.export")}</Text>
               <Ico icon={ChevronDown} size={11.5} class="text-muted-foreground" />
             </View>
           </View>
+        </View>
+
+        {/* Secondary Row: Entry Type Switch (全部 / 整篇笔记 / 划线笔记) + Clickable User Tags */}
+        <View class="w-full flex-row flex-wrap items-center justify-between gap-2" style={{ maxWidth: 880 }}>
+          <View class="flex-row items-center gap-1 rounded-lg bg-muted/70 p-0.5">
+            <Each
+              of={[
+                { id: "all" as const, label: "全部" },
+                { id: "doc_note" as const, label: "整篇笔记" },
+                { id: "highlight" as const, label: "划线笔记" },
+              ]}
+            >
+              {(et) => {
+                const active = () => entryFilter() === et().id;
+                return (
+                  <View
+                    testID={`highlights-entry-${et().id}`}
+                    onPress={() => {
+                      entryFilter.set(et().id);
+                      focusedHighlightId.set(null);
+                      displayLimit.set(PAGE_SIZE);
+                    }}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class={
+                      active()
+                        ? "rounded-md bg-card px-2.5 py-0.5 shadow-xs"
+                        : "rounded-md px-2.5 py-0.5 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] active:opacity-75"
+                    }
+                  >
+                    <Text
+                      class={
+                        active()
+                          ? "text-[11.5px] font-medium text-foreground"
+                          : "text-[11.5px] text-muted-foreground"
+                      }
+                    >
+                      {et().label}
+                    </Text>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+
+          <If when={availableTags().length > 0}>
+            <View class="flex-row flex-wrap items-center gap-1">
+              <Each of={availableTags()}>
+                {(tg) => {
+                  const active = () =>
+                    activeTagFilter()?.toLowerCase() === tg().toLowerCase();
+                  return (
+                    <View
+                      onPress={() => {
+                        activeTagFilter.set(active() ? null : tg());
+                        focusedHighlightId.set(null);
+                        displayLimit.set(PAGE_SIZE);
+                      }}
+                      role="button"
+                      style={{ cursor: "pointer" }}
+                      class={
+                        active()
+                          ? "rounded-md bg-sip-dot/15 px-2 py-0.5"
+                          : "rounded-md bg-muted/60 px-2 py-0.5 hover:bg-muted active:opacity-75"
+                      }
+                    >
+                      <Text
+                        class={
+                          active()
+                            ? `text-[11px] font-medium ${SIP_ACCENT.text}`
+                            : "text-[11px] text-muted-foreground"
+                        }
+                      >
+                        #{tg()}
+                      </Text>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
         </View>
       </View>
 
@@ -320,7 +457,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
               class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-muted/70 active:opacity-75"
             >
               <Ico icon={Copy} size={13} class="text-muted-foreground" />
-              <Text class="text-[12.5px] text-foreground">导出 Markdown</Text>
+              <Text class="text-[12.5px] text-foreground">{t("highlights.exportMarkdown")}</Text>
             </View>
             <View
               onPress={() => {
@@ -332,7 +469,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
               class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-muted/70 active:opacity-75"
             >
               <Ico icon={FolderSync} size={13} class={SIP_ACCENT.icon} />
-              <Text class="text-[12.5px] text-foreground">导出到文件夹</Text>
+              <Text class="text-[12.5px] text-foreground">{t("highlights.exportToFolder")}</Text>
             </View>
             <View
               onPress={() => {
@@ -344,7 +481,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
               class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-muted/70 active:opacity-75"
             >
               <Ico icon={BookMarked} size={13} class="text-muted-foreground" />
-              <Text class="text-[12.5px] text-foreground">微信读书同步</Text>
+              <Text class="text-[12.5px] text-foreground">{t("highlights.wereadSync")}</Text>
             </View>
           </View>
         </Popup>
@@ -359,7 +496,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                 <Input
                   value={newQuote()}
                   multiline
-                  placeholder="输入原文金句（中文或英文）…"
+                  placeholder={t("highlights.quotePlaceholder")}
                   onChange={(e) => newQuote.set(e.value)}
                   style={{ height: 54 }}
                   class="text-[13px] text-foreground"
@@ -369,7 +506,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                 <Input
                   value={newZh()}
                   multiline
-                  placeholder="中文对照译文（可选，用于双语海报）…"
+                  placeholder={t("highlights.translationPlaceholder")}
                   onChange={(e) => newZh.set(e.value)}
                   style={{ height: 54 }}
                   class="text-[13px] text-foreground"
@@ -380,7 +517,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
               <View class="flex-1 rounded-lg border border-border/75 bg-card px-3 py-1.5">
                 <Input
                   value={newSource()}
-                  placeholder="出处标题（例如书名、文章或播客名）"
+                  placeholder={t("highlights.sourcePlaceholder")}
                   onChange={(e) => newSource.set(e.value)}
                   class="text-[12px] text-foreground"
                 />
@@ -388,7 +525,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
               <View class="flex-1 rounded-lg border border-border/75 bg-card px-3 py-1.5">
                 <Input
                   value={newNote()}
-                  placeholder="你的思考批注…"
+                  placeholder={t("highlights.notePlaceholder")}
                   onChange={(e) => newNote.set(e.value)}
                   class="text-[12px] text-foreground"
                 />
@@ -399,7 +536,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                 style={{ cursor: "pointer" }}
                 class="rounded-lg border border-border/75 bg-card px-3 py-1.5 hover:bg-muted/60 active:opacity-75"
               >
-                <Text class="text-[12px] text-muted-foreground">取消</Text>
+                <Text class="text-[12px] text-muted-foreground">{t("highlights.cancel")}</Text>
               </View>
               <View
                 onPress={() => void handleAddManual()}
@@ -411,7 +548,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                 class="rounded-lg bg-primary px-4 py-1.5 hover:opacity-90 active:opacity-80"
               >
                 <Text class="text-[12px] font-medium text-primary-foreground">
-                  {savingManual() ? "保存中…" : "保存金句"}
+                  {savingManual() ? t("highlights.saving") : t("highlights.saveHighlight")}
                 </Text>
               </View>
             </View>
@@ -425,41 +562,72 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
           <If
             when={visibleHighlights().length > 0}
             else={
-              <SipEmptyState
-                kind="quotes"
-                title={highlightsLoading() ? "正在加载…" : "暂无金句摘录"}
-                hint="阅读文章、电子书或听播客时划线即可保存"
+              <If
+                when={query().trim().length > 0 || filterKind() !== "all" || entryFilter() !== "all" || Boolean(activeTagFilter())}
+                else={
+                  <SipEmptyState
+                    kind="quotes"
+                    title={highlightsLoading() ? "正在加载…" : t("highlights.emptyTitle")}
+                    hint={t("highlights.emptyHint")}
+                  >
+                    <View
+                      onPress={() => void loadHighlights()}
+                      role="button"
+                      style={{ cursor: "pointer" }}
+                      class="rounded-lg border border-border hover:bg-muted/60 active:opacity-75 px-3.5 py-1.5"
+                    >
+                      <Text class="text-[12px] text-muted-foreground">{t("highlights.refresh")}</Text>
+                    </View>
+                  </SipEmptyState>
+                }
               >
-                <View
-                  onPress={() => void loadHighlights()}
-                  role="button"
-                  style={{ cursor: "pointer" }}
-                  class="rounded-lg border border-border hover:bg-muted/60 active:opacity-75 px-3.5 py-1.5"
+                <SipEmptyState
+                  kind="quotes"
+                  title="没有匹配的摘录"
+                  hint="当前搜索或来源筛选下暂无金句"
                 >
-                  <Text class="text-[12px] text-muted-foreground">刷新</Text>
-                </View>
-              </SipEmptyState>
+                  <SipButton
+                    label="清除筛选"
+                    size="sm"
+                    variant="secondary"
+                    onPress={() => {
+                      query.set("");
+                      filterKind.set("all");
+                      entryFilter.set("all");
+                      activeTagFilter.set(null);
+                      focusedHighlightId.set(null);
+                      displayLimit.set(PAGE_SIZE);
+                    }}
+                  />
+                </SipEmptyState>
+              </If>
             }
           >
             <Each of={pagedHighlights()}>
               {(h) => {
                 const isFocused = () => focusedHighlightId() === h().id;
+                const isDocNote = () => isDocNoteHighlight(h());
                 const pal = () => parseHighlightColor(h().color, h().note || "");
                 const cleanNote = () => stripHighlightColorTag(h().note || "");
+                const userTags = () =>
+                  (h().tags ?? [])
+                    .map((tg) => tg.trim().replace(/^#/, ""))
+                    .filter((tg) => Boolean(tg) && tg !== "金句");
                 const kindLabel = () => {
+                  if (isDocNote()) return "整篇笔记";
                   switch (h().sourceKind) {
                     case "media":
-                      return "音视频金句";
+                      return t("highlights.kindMedia");
                     case "book":
-                      return "书籍划线";
+                      return t("highlights.kindBook");
                     case "weread":
-                      return "微信读书";
+                      return t("highlights.kindWeRead");
                     case "obsidian":
-                      return "本地文件夹";
+                      return t("highlights.kindLocal");
                     case "web_clip":
-                      return "网页剪藏";
+                      return t("highlights.kindWebClip");
                     default:
-                      return "文章摘录";
+                      return t("highlights.kindArticle");
                   }
                 };
                 return (
@@ -474,10 +642,17 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                     {/* Meta Header */}
                     <View class="flex-row items-center justify-between gap-2">
                       <View class="flex-row items-center gap-2 flex-1 min-w-0">
-                        <View
-                          class="rounded-full"
-                          style={{ width: 6, height: 6, backgroundColor: pal().dot, flexShrink: 0 }}
-                        />
+                        <If
+                          when={isDocNote()}
+                          else={
+                            <View
+                              class="rounded-full"
+                              style={{ width: 6, height: 6, backgroundColor: pal().dot, flexShrink: 0 }}
+                            />
+                          }
+                        >
+                          <Ico icon={FileText} size={12.5} class={SIP_ACCENT.text} />
+                        </If>
                         <If when={isFocused()}>
                           <View
                             testID={`highlight-focused-badge-${h().id}`}
@@ -488,8 +663,20 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                             </Text>
                           </View>
                         </If>
-                        <View class="rounded-md bg-muted/65 px-2 py-0.5">
-                          <Text class="text-[10.5px] font-medium text-muted-foreground">
+                        <View
+                          class={
+                            isDocNote()
+                              ? "rounded-md bg-sip-dot/12 px-2 py-0.5"
+                              : "rounded-md bg-muted/65 px-2 py-0.5"
+                          }
+                        >
+                          <Text
+                            class={
+                              isDocNote()
+                                ? `text-[10.5px] font-medium ${SIP_ACCENT.text}`
+                                : "text-[10.5px] font-medium text-muted-foreground"
+                            }
+                          >
                             {kindLabel()}
                           </Text>
                         </View>
@@ -510,74 +697,129 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                       </View>
                     </View>
 
-                    {/* Direct Editorial Quote Body (No box-in-box nesting) */}
-                    <View class="gap-1.5">
-                      <If when={h().quoteOrig !== ""}>
-                        <Text
-                          class="text-[15.5px] leading-[27px] text-foreground"
-                          style={{ fontFamily: activeFontFamily() }}
-                        >
-                          {h().quoteOrig}
-                        </Text>
-                      </If>
-                      <If when={h().quoteZh !== ""}>
-                        <Text
-                          class="text-[13.5px] leading-[23px] text-muted-foreground"
-                          style={{ fontFamily: activeFontFamily() }}
-                        >
-                          {h().quoteZh}
-                        </Text>
-                      </If>
-                    </View>
+                    {/* Body: Markdown Document Note OR Editorial Highlight Quote */}
+                    <If
+                      when={isDocNote()}
+                      else={
+                        <View class="gap-2">
+                          <View class="gap-1.5">
+                            <If when={h().quoteOrig !== ""}>
+                              <Text
+                                class="text-[15.5px] leading-[27px] text-foreground"
+                                style={{ fontFamily: activeFontFamily() }}
+                              >
+                                {h().quoteOrig}
+                              </Text>
+                            </If>
+                            <If when={h().quoteZh !== ""}>
+                              <Text
+                                class="text-[13.5px] leading-[23px] text-muted-foreground"
+                                style={{ fontFamily: activeFontFamily() }}
+                              >
+                                {h().quoteZh}
+                              </Text>
+                            </If>
+                          </View>
 
-                    <If when={cleanNote() !== ""}>
-                      <View class="rounded-lg bg-muted/45 px-3 py-2">
-                        <Text class="text-[12px] leading-[19px] text-muted-foreground">
-                          批注：{cleanNote()}
-                        </Text>
+                          <If when={cleanNote() !== ""}>
+                            <View class="rounded-lg bg-muted/45 px-3 py-2">
+                              <Text class="text-[12.5px] leading-[20px] text-muted-foreground">
+                                想法：{cleanNote()}
+                              </Text>
+                            </View>
+                          </If>
+                        </View>
+                      }
+                    >
+                      <TextView
+                        markdown={cleanNote() || h().note || ""}
+                        selectable
+                        styles={{
+                          root: {
+                            fontSize: 15,
+                            lineHeight: 25,
+                            fontFamily: activeFontFamily(),
+                          },
+                          paragraph: { marginBottom: 6 },
+                        }}
+                        class="text-foreground"
+                      />
+                    </If>
+
+                    <If when={userTags().length > 0}>
+                      <View class="flex-row flex-wrap gap-1.5">
+                        <Each of={userTags()}>
+                          {(tg) => (
+                            <View
+                              onPress={() => {
+                                activeTagFilter.set(tg());
+                                displayLimit.set(PAGE_SIZE);
+                              }}
+                              role="button"
+                              style={{ cursor: "pointer" }}
+                              class="rounded-md bg-secondary/75 px-2 py-0.5 hover:bg-muted active:opacity-75"
+                            >
+                              <Text class="text-[11px] text-muted-foreground">#{tg()}</Text>
+                            </View>
+                          )}
+                        </Each>
                       </View>
                     </If>
 
                     {/* Quiet Ghost Action Footer */}
                     <View class="flex-row items-center justify-between pt-2 border-t border-border/45">
                       <View class="flex-row items-center gap-1">
-                        <View
-                          onPress={() =>
-                            openPosterForQuote({
-                              quoteOrig: h().quoteOrig,
-                              quoteZh: h().quoteZh,
-                              showTitle: h().sourceAuthor || "Sip · 细品",
-                              episodeTitle: h().sourceTitle,
-                              timeLabel: h().timeLabel,
-                              shareUrl: h().sourceUrl,
-                            })
-                          }
-                          role="button"
-                          style={{ cursor: "pointer" }}
-                          class="flex-row items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted active:opacity-75"
-                        >
-                          <Ico icon={ImageIcon} size={12} class={SIP_ACCENT.icon} />
-                          <Text class="text-[11.5px] font-medium text-foreground">
-                            生成金句海报
-                          </Text>
-                        </View>
+                        <If when={!isDocNote()}>
+                          <View
+                            onPress={() =>
+                              openPosterForQuote({
+                                quoteOrig: h().quoteOrig,
+                                quoteZh: h().quoteZh,
+                                showTitle: h().sourceAuthor || "Sip · 细品",
+                                episodeTitle: h().sourceTitle,
+                                timeLabel: h().timeLabel,
+                                shareUrl: h().sourceUrl,
+                              })
+                            }
+                            role="button"
+                            style={{ cursor: "pointer" }}
+                            class="flex-row items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted active:opacity-75"
+                          >
+                            <Ico icon={ImageIcon} size={12} class={SIP_ACCENT.icon} />
+                            <Text class="text-[11.5px] font-medium text-foreground">
+                              {t("highlights.makePoster")}
+                            </Text>
+                          </View>
+                        </If>
                         <View
                           onPress={() => {
                             const cn = cleanNote();
-                            const text = [h().quoteOrig, h().quoteZh, cn ? `—— ${cn}` : ""]
-                              .filter(Boolean)
-                              .join("\n");
+                            const text = isDocNote()
+                              ? [h().sourceTitle ? `## ${h().sourceTitle}` : "", cn || h().note]
+                                  .filter(Boolean)
+                                  .join("\n\n")
+                              : [h().quoteOrig, h().quoteZh, cn ? `—— ${cn}` : ""]
+                                  .filter(Boolean)
+                                  .join("\n");
                             void Clipboard.write({ text });
-                            notify("已复制金句文本");
+                            notify("已复制笔记内容");
                           }}
                           role="button"
                           style={{ cursor: "pointer" }}
                           class="flex-row items-center gap-1 rounded-md px-2 py-1 hover:bg-muted active:opacity-75"
                         >
                           <Ico icon={Copy} size={11.5} class="text-muted-foreground" />
-                          <Text class="text-[11.5px] text-muted-foreground">复制</Text>
+                          <Text class="text-[11.5px] text-muted-foreground">
+                            {t("highlights.copy")}
+                          </Text>
                         </View>
-                        <If when={!!h().sourceUrl || (!!h().sourceId && ["media", "obsidian"].includes(h().sourceKind))}>
+                        <If
+                          when={
+                            !!h().sourceUrl ||
+                            (!!h().sourceId &&
+                              ["media", "obsidian", "article"].includes(h().sourceKind))
+                          }
+                        >
                           <View
                             testID={"quote-source-" + h().id}
                             onPress={() => void openSource(h())}
@@ -588,10 +830,15 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                             <Ico icon={ExternalLink} size={11.5} class="text-muted-foreground" />
                             <Text class="text-[11.5px] text-muted-foreground">
                               {h().sourceKind === "media" && h().sourceId
-                                ? "回到节目"
+                                ? t("highlights.backToEpisode")
                                 : h().sourceUrl.startsWith("sip://book/")
-                                  ? "返回原书"
-                                  : "查看出处"}
+                                  ? t("highlights.backToBook")
+                                  : isDocNote() ||
+                                      ((h().sourceKind === "article" ||
+                                        h().sourceKind === "obsidian") &&
+                                        !!h().sourceId)
+                                    ? "回到原文"
+                                    : t("highlights.viewSource")}
                             </Text>
                           </View>
                         </If>
@@ -620,7 +867,7 @@ export function HighlightsView(props: { embedded?: boolean } = {}) {
                   class="rounded-lg border border-border/75 bg-card px-4 py-1.5 hover:bg-muted/60 active:opacity-75"
                 >
                   <Text class="text-[12px] text-muted-foreground">
-                    显示更多（还有 {remainingCount()} 条）
+                    {t("highlights.showMore", { n: remainingCount() })}
                   </Text>
                 </View>
               </View>

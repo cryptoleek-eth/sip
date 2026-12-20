@@ -683,7 +683,7 @@ export function SystemFontModal() {
                 testID="system-font-search"
                 value={query()}
                 onChange={(e) => query.set(e.value)}
-                placeholder="搜索本机字体（支持中文名或英文名，如 楷体、仓耳、Songti）"
+                placeholder="搜索本机字体（中英文名均可）"
                 class="text-[12.5px] text-foreground"
               />
             </View>
@@ -767,7 +767,7 @@ export function SystemFontModal() {
                   </Text>
                   <Text class="text-[11.5px] text-muted-foreground text-center leading-relaxed">
                     {tab() === "user" && !query().trim()
-                      ? "可在 macOS「字体册」安装常用字体（如仓耳今楷02、方正书宋等）后点刷新，或直接导入 .ttf / .otf / .woff2 文件。"
+                      ? "在系统「字体册」安装后点刷新，或直接导入字体文件。"
                       : "试试更换关键词，或切换到「全部字体」查看系统内嵌字体。"}
                   </Text>
                   <If when={tab() === "user" && !query().trim()}>

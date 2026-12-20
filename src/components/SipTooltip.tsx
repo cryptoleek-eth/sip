@@ -1,13 +1,20 @@
 /**
- * [INPUT]: depends on nsh primitives (Text, View) and Tooltip / TooltipProps from "nsh/base"
- * [OUTPUT]: exports SipTooltip (with SipTooltipProps) and formatPlatformShortcut, a custom theme-aware floating tooltip pill supporting cross-platform monospaced keyboard shortcut keycaps and zero hover jitter
+ * [INPUT]: os 提供运行平台。depends on nsh primitives (Text, View) and Tooltip / TooltipProps from "nsh/base"
+ * [OUTPUT]: isMacPlatform 选择快捷键标记。exports SipTooltip (with SipTooltipProps) and formatPlatformShortcut, a custom theme-aware floating tooltip pill supporting cross-platform monospaced keyboard shortcut keycaps and zero hover jitter
  * [POS]: Shared custom tooltip primitive replacing native OS/browser tooltips across all icon-only toolbar controls, collapsed navigation rails, and compact icon buttons
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { Text, View } from "nsh";
 import { Tooltip, type TooltipProps } from "nsh/base";
+import { platform } from "os";
 
 export function isMacPlatform(): boolean {
+  try {
+    const os = platform();
+    if (os) return os === "macos" || os === "darwin";
+  } catch {
+    // Fallback below for non-OS environments
+  }
   const nav = (globalThis as { navigator?: { userAgent?: string; platform?: string } }).navigator;
   const ua = `${nav?.platform ?? ""} ${nav?.userAgent ?? ""}`;
   if (!ua.trim()) return true;
@@ -86,14 +93,14 @@ export function SipTooltip(props: SipTooltipProps) {
       margin={8}
       delay={props.delay ?? 260}
       disabled={resolvedDisabled()}
-      class="flex-row items-center gap-1.5 rounded-lg border border-white/10 dark:border-[#3D3A35] bg-[#181715] dark:bg-[#2A2825] px-2.5 py-1 shadow-md"
+      class="flex-row items-center gap-1.5 rounded-lg border border-transparent dark:border-border bg-primary dark:bg-popover px-2.5 py-1 shadow-md"
     >
-      <Text class="text-[11.5px] leading-[16px] font-medium text-[#FAF9F6]">
+      <Text class="text-[11.5px] leading-[16px] font-medium text-primary-foreground dark:text-foreground">
         {resolvedLabel()}
       </Text>
       <If when={Boolean(shortcutDisplay())}>
-        <View class="rounded bg-white/15 px-1.5 py-0.5">
-          <Text class="text-[10px] leading-[12px] font-mono text-[#E7E5DF]">
+        <View class="rounded bg-white/15 dark:bg-muted px-1.5 py-0.5">
+          <Text class="text-[10px] leading-[12px] font-mono text-primary-foreground/85 dark:text-muted-foreground">
             {shortcutDisplay()}
           </Text>
         </View>

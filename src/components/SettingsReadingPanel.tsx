@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SelectionSettings 配置常用、更多和隐藏。ArtRatio/ArtToggle 配置金句海报。FontChipStrip/EnglishFontChipStrip/EnglishSizeOffsetControl 提供中英阅读字体与英文字号偏移切换。depends on nsh primitives (signal, Text, View), Input from "nsh/base", sipApi, appStore, bookStore, Icons, SipButton
- * [OUTPUT]: exports SettingsReadingSection unifying Typography & Layout, Bilingual & Selection Translation Defaults, Selection Toolbar, and Poster/Card Export Directories
+ * [OUTPUT]: exports SettingsReadingSection unifying Typography & Layout (including ebook top-bar reading timer visibility toggle), Bilingual & Selection Translation Defaults, Selection Toolbar, and Poster/Card Export Directories (including default card ratio, target count, and brand)
  * [POS]: Mounted as Settings › 阅读、双语与输出 inside SettingsView
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -8,6 +8,7 @@ import { computed, effect, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
+  invalidateTranslatedTitles,
   notify,
   sipSettings,
   unifiedSettings,
@@ -25,7 +26,22 @@ import {
   resolveEnglishFontSize,
   resolveFontFamily,
 } from "../utils/fonts";
-import { ArtRatio, ArtToggle } from "./ArtControls";
+import {
+  ArtRatio,
+  ArtToggle,
+  CARD_COUNT_MAX,
+  CARD_COUNT_MIN,
+  CARD_COUNT_PRESETS,
+  isPresetCardCount,
+  normalizeCardTargetCount,
+} from "./ArtControls";
+import {
+  DEFAULT_GLOBAL_CLIP_SHORTCUT,
+  GLOBAL_CLIP_SHORTCUT_PRESETS,
+  formatShortcutLabel,
+  globalClipError,
+  globalClipRegistered,
+} from "../utils/globalClipper";
 import {
   Check,
   Columns2,
@@ -49,6 +65,19 @@ export function SettingsReadingSection() {
   const ratio = signal(cfg?.posterRatio || "3:4");
   const cardAspectRatio = computed<"3:4" | "4:5" | "1:1" | "16:9" | "9:16">(
     () => sipSettings().cardAspectRatio ?? "3:4"
+  );
+  const cardTargetCount = computed<number | null>(() =>
+    normalizeCardTargetCount(sipSettings().cardTargetCount)
+  );
+  const customCountOpen = signal(false);
+  const customCountInput = signal(
+    (() => {
+      const n = normalizeCardTargetCount(cfg?.cardTargetCount ?? sipSettings().cardTargetCount);
+      return n !== null ? String(n) : "";
+    })()
+  );
+  const isCustomCountActive = computed(
+    () => customCountOpen() || (cardTargetCount() !== null && !isPresetCardCount(cardTargetCount()))
   );
   const cardBrandMode = computed<"auto" | "custom" | "hidden">(
     () => sipSettings().cardBrandMode ?? "auto"
@@ -307,6 +336,22 @@ export function SettingsReadingSection() {
               慢慢读，深度思考——每一个好想法，都始于一句安静的话。
             </Text>
           </View>
+        </View>
+
+        {/* Ebook Top-Bar Reading Timer Toggle */}
+        <View class="pt-3 border-t border-border gap-1">
+          <ArtToggle
+            id="toggle-book-reading-timer"
+            label="显示电子书顶栏阅读计时器"
+            value={() => bookAppearance().showReadingTimer === true}
+            change={(v) => {
+              void updateBookAppearance({ showReadingTimer: v });
+              notify(v ? "已开启顶栏阅读计时器" : "已隐藏顶栏阅读计时器（后台仍累计时长）");
+            }}
+          />
+          <Text class="text-[11px] text-muted-foreground">
+            关闭后仍正常累计阅读时长，也可在读书页「···」切换。
+          </Text>
         </View>
       </View>
 
@@ -577,7 +622,7 @@ export function SettingsReadingSection() {
 
         <View class="pt-2 border-t border-border gap-2">
           <View class="gap-0.5">
-            <Text class="text-[12.5px] text-muted-foreground">英文难词标注与生词回显（100% 离线本地词典）</Text>
+            <Text class="text-[12.5px] text-muted-foreground">英文难词标注与生词回显（离线词典）</Text>
             <Text class="text-[11px] text-muted-foreground/80">
               {ENGLISH_LEVEL_OPTIONS.find((o) => o.id === (s().englishLevel ?? "off"))?.desc ?? ""}
             </Text>
@@ -624,6 +669,7 @@ export function SettingsReadingSection() {
             {(
               [
                 ["auto", "智能切换"],
+                ["bilibili", "B 站翻译"],
                 ["microsoft", "微软翻译"],
                 ["google", "Google 翻译"],
                 ["google2", "Google2"],
@@ -639,7 +685,10 @@ export function SettingsReadingSection() {
                 onPress={() => {
                   void updateBookAppearance({ translateEngine: id });
                   if (id !== "ai") {
-                    void sipApi.saveSettings({ subcast: { freeTranslateEngine: id } }).catch(() => {});
+                    void sipApi
+                      .saveSettings({ subcast: { freeTranslateEngine: id } })
+                      .then(() => invalidateTranslatedTitles())
+                      .catch(() => {});
                   }
                 }}
               />
@@ -732,6 +781,108 @@ export function SettingsReadingSection() {
           </View>
         </View>
 
+        <View class="gap-2 pt-2 border-t border-border">
+          <View class="flex-row flex-wrap items-center justify-between gap-3">
+            <Text class="text-[12.5px] text-muted-foreground">知识卡片默认张数</Text>
+            <View class="flex-row flex-wrap items-center gap-1">
+              {CARD_COUNT_PRESETS.map((opt) => {
+                const active = () => !customCountOpen() && cardTargetCount() === opt.value;
+                return (
+                  <View
+                    testID={`settings-card-count-${opt.id}`}
+                    onPress={() => {
+                      customCountOpen.set(false);
+                      void updateSipTypography({ cardTargetCount: opt.value });
+                    }}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class={
+                      active()
+                        ? "rounded-md bg-primary border border-transparent px-2.5 py-1 active:opacity-75"
+                        : "rounded-md border border-border bg-sidebar hover:bg-accent px-2.5 py-1 active:opacity-75"
+                    }
+                  >
+                    <Text
+                      class={
+                        active()
+                          ? "text-[11px] font-medium text-primary-foreground"
+                          : "text-[11px] text-muted-foreground"
+                      }
+                    >
+                      {opt.label}
+                    </Text>
+                  </View>
+                );
+              })}
+              <View
+                testID="settings-card-count-custom"
+                onPress={() => {
+                  const cur = cardTargetCount();
+                  if (cur !== null) customCountInput.set(String(cur));
+                  customCountOpen.set(true);
+                }}
+                role="button"
+                style={{ cursor: "pointer" }}
+                class={
+                  isCustomCountActive()
+                    ? "rounded-md bg-primary border border-transparent px-2.5 py-1 active:opacity-75"
+                    : "rounded-md border border-border bg-sidebar hover:bg-accent px-2.5 py-1 active:opacity-75"
+                }
+              >
+                <Text
+                  class={
+                    isCustomCountActive()
+                      ? "text-[11px] font-medium text-primary-foreground"
+                      : "text-[11px] text-muted-foreground"
+                  }
+                >
+                  {cardTargetCount() !== null && !isPresetCardCount(cardTargetCount())
+                    ? `${cardTargetCount()} 张`
+                    : "自定义"}
+                </Text>
+              </View>
+            </View>
+          </View>
+          <If when={isCustomCountActive()}>
+            <View class="flex-row items-center gap-2">
+              <View class="flex-1 rounded-xl border border-border bg-sidebar px-3 py-1.5">
+                <Input
+                  testID="settings-card-count-input"
+                  value={customCountInput()}
+                  placeholder={`输入 ${CARD_COUNT_MIN}–${CARD_COUNT_MAX} 张（如 8）`}
+                  onChange={(e) => customCountInput.set(e.value)}
+                  class="text-[12px] text-foreground"
+                />
+              </View>
+              <SipButton
+                label="应用"
+                size="xs"
+                variant="secondary"
+                onPress={async () => {
+                  const parsed = parseInt(customCountInput().trim(), 10);
+                  if (!Number.isFinite(parsed)) {
+                    notify(`请输入 ${CARD_COUNT_MIN} 到 ${CARD_COUNT_MAX} 之间的整数`, "error");
+                    return;
+                  }
+                  const clamped = normalizeCardTargetCount(parsed);
+                  if (clamped === null) {
+                    notify(`请输入 ${CARD_COUNT_MIN} 到 ${CARD_COUNT_MAX} 之间的整数`, "error");
+                    return;
+                  }
+                  customCountInput.set(String(clamped));
+                  customCountOpen.set(false);
+                  try {
+                    await updateSipTypography({ cardTargetCount: clamped });
+                    notify(`已将卡片默认张数设为 ${clamped} 张`);
+                  } catch (e) {
+                    notify(`保存失败：${String(e)}`, "error");
+                  }
+                }}
+              />
+            </View>
+          </If>
+        </View>
+
         <View class="gap-2">
           <View class="flex-row flex-wrap items-center justify-between gap-3">
             <Text class="text-[12.5px] text-muted-foreground">卡片底部来源品牌</Text>
@@ -776,7 +927,7 @@ export function SettingsReadingSection() {
                 <Input
                   testID="settings-card-brand-input"
                   value={cardBrandText()}
-                  placeholder="输入自定义底部品牌名（如 @向阳乔木 或 细品 · Sip）"
+                  placeholder="自定义底部品牌名（如 @向阳乔木）"
                   onChange={(e) => cardBrandText.set(e.value)}
                   class="text-[12px] text-foreground"
                 />
@@ -785,9 +936,14 @@ export function SettingsReadingSection() {
                 label="应用"
                 size="xs"
                 variant="secondary"
-                onPress={() =>
-                  void updateSipTypography({ cardBrandText: cardBrandText().trim() })
-                }
+                onPress={async () => {
+                  try {
+                    await updateSipTypography({ cardBrandText: cardBrandText().trim() });
+                    notify("已更新品牌标识");
+                  } catch (e) {
+                    notify(`保存失败：${String(e)}`, "error");
+                  }
+                }}
               />
             </View>
           </If>
@@ -817,10 +973,10 @@ export function SettingsReadingSection() {
             <View class="flex-row items-center justify-between">
               <Text class="text-[11.5px] font-medium text-muted-foreground">海报保存目录</Text>
               <View
-                onPress={() => void sipApi.openSystemPath(folder().trim() || "~/Downloads")}
+                onPress={() => void sipApi.openSystemPath(folder().trim() || "~/Downloads").catch((e) => notify(`打开目录失败：${String(e)}`, "error"))}
                 role="button"
                 style={{ cursor: "pointer" }}
-                class="rounded-md px-1.5 py-0.5 hover:bg-accent"
+                class="rounded-md px-1.5 py-0.5 hover:bg-accent active:opacity-75"
               >
                 <Text class="text-[11px] font-medium text-sip-accent">在访达中打开</Text>
               </View>
@@ -861,11 +1017,11 @@ export function SettingsReadingSection() {
               <Text class="text-[11.5px] font-medium text-muted-foreground">知识卡片导出目录</Text>
               <View
                 onPress={() =>
-                  void sipApi.openSystemPath(cardDirInput().trim() || "~/Downloads/Sip卡片")
+                  void sipApi.openSystemPath(cardDirInput().trim() || "~/Downloads/Sip卡片").catch((e) => notify(`打开目录失败：${String(e)}`, "error"))
                 }
                 role="button"
                 style={{ cursor: "pointer" }}
-                class="rounded-md px-1.5 py-0.5 hover:bg-accent"
+                class="rounded-md px-1.5 py-0.5 hover:bg-accent active:opacity-75"
               >
                 <Text class="text-[11px] font-medium text-sip-accent">在访达中打开</Text>
               </View>
@@ -915,6 +1071,97 @@ export function SettingsReadingSection() {
             onPress={() => void saveExportDirs()}
           />
         </View>
+      </View>
+
+      <View class="rounded-2xl border border-border bg-card p-4 gap-3.5">
+        <View class="gap-0.5">
+          <Text class="text-[13.5px] font-semibold text-foreground">心流加速与全局剪藏</Text>
+          <Text class="text-[11.5px] text-muted-foreground">
+            预热下两篇正文与双语，按快捷键静默剪藏
+          </Text>
+        </View>
+
+        <View class="gap-1">
+          <ArtToggle
+            id="reading-prefetch-toggle"
+            label="零等待静默预热"
+            value={() => s().prefetchEnabled !== false}
+            change={(v) => void updateSipTypography({ prefetchEnabled: v })}
+          />
+          <Text class="text-[11px] text-muted-foreground">
+            停留时后台预取下 2 篇全文与首屏译文
+          </Text>
+        </View>
+
+        <View class="h-[1px] bg-border" />
+
+        <View class="gap-1">
+          <ArtToggle
+            id="reading-global-clip-toggle"
+            label="全局快捷键静默剪藏"
+            value={() => s().globalClipEnabled !== false}
+            change={(v) => void updateSipTypography({ globalClipEnabled: v })}
+          />
+          <Text class="text-[11px] text-muted-foreground">
+            复制链接或文本后，按快捷键后台收入 Sip
+          </Text>
+        </View>
+
+        <If when={s().globalClipEnabled !== false}>
+          <View class="gap-2 pl-0.5">
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-[11.5px] font-medium text-muted-foreground">触发快捷键</Text>
+              <Text
+                class={
+                  globalClipError()
+                    ? "text-[11px] text-red-500"
+                    : "text-[11px] text-muted-foreground"
+                }
+              >
+                {globalClipError()
+                  ? globalClipError()!
+                  : globalClipRegistered()
+                    ? `已生效 · ${formatShortcutLabel(globalClipRegistered()!)}`
+                    : "待生效"}
+              </Text>
+            </View>
+            <View class="flex-row flex-wrap gap-1.5">
+              <Each of={GLOBAL_CLIP_SHORTCUT_PRESETS}>
+                {(preset) => {
+                  const active = () =>
+                    (s().globalClipShortcut || DEFAULT_GLOBAL_CLIP_SHORTCUT).toLowerCase() ===
+                    preset().value;
+                  return (
+                    <View
+                      onPress={() =>
+                        void updateSipTypography({
+                          globalClipShortcut: preset().value,
+                        })
+                      }
+                      role="button"
+                      style={{ cursor: "pointer" }}
+                      class={
+                        active()
+                          ? "rounded-lg border border-sip-accent bg-sip-accent/10 px-2.5 py-1"
+                          : "rounded-lg border border-border bg-sidebar px-2.5 py-1 hover:bg-accent"
+                      }
+                    >
+                      <Text
+                        class={
+                          active()
+                            ? "text-[11.5px] font-medium text-sip-accent"
+                            : "text-[11.5px] text-foreground"
+                        }
+                      >
+                        {preset().label}
+                      </Text>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
+        </If>
       </View>
     </View>
   );

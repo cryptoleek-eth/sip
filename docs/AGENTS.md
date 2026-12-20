@@ -1,16 +1,19 @@
 # docs/
 > L2 | Parent: ../AGENTS.md
 
-RELEASING.md: Sip 正式发布与 Apple 公证（Notarization / Stapling）操作手册、官网同步与重试步骤。
+RELEASING.md: Sip 正式发布与 Apple 公证手册。说明三端并行构建、候选包预备、公证与差分缓存验收、续跑和官网同步。
 UX_REVIEW_RUBRIC.md: Sip 屏幕与交互 UX 审查清单（按耗时分层反馈、静默退场、折叠箭头居左、Modal×Toast 层级、文案零夸大与直达补齐）。
-images/for-you.webp: 官网「为你推荐」文章列表截图。
-images/cards-progress.webp: 官网图文卡片生成进度截图。
-images/card-sample.webp: 官网图文卡片单页预览截图。
-images/workspace.webp: 官网三栏阅读截图。
-images/ai-companion.webp: 官网选文问答截图。
-images/verse.jpg: Joka 山水竖笺样张。
-images/vermilion.jpg: Joka 朱砂漆红样张。
-images/ticket.jpg: Joka 文艺票根样张。
-images/forest.jpg: Joka 墨绿书房样张。
+images/hero-workspace.webp: README 主图，三栏双语精读 + AI 对话内嵌可缩放思维导图 Artifact（2400×1543）。
+images/daily-briefing.webp: 「今日细品」每日 3+10 杂志简报截图（2400×1543）。
+images/media-studio.webp: 播客与视频精听工作台截图，含画面内双语字幕与右侧时间戳逐字稿（2400×1543）。
+images/discover.webp: 书店式「探索发现」截图，含 TED 最新演讲、乔木精选栏目与主题订阅包（2400×1543）。
+images/ebook-reader.webp: 电子书 EPUB 内联双语精读与 AI 伴读栏截图（2400×1543）。
+images/ai-cards.webp: 双语播客标题与 8 页远山墨韵图文知识卡片预览截图（2400×1543）。
+images/vocab-atlas.webp: 知识本生词本词光插画 FSRS 闪卡截图（2400×1543）。
+images/learning-stats.webp: 跨模态学习统计、知识食谱与 24 小时学习生物钟截图（2400×1543）。
+images/poster-verse.webp: Joka 山水竖笺高清金句海报（900×1200）。
+images/poster-vermilion.webp: Joka 朱砂漆红高清金句海报（900×1200）。
+images/poster-ticket.webp: Joka 文艺票根高清双语播客海报（900×1200）。
+images/poster-forest.webp: Joka 墨绿书房高清金句海报（900×1200）。
 
 [PROTOCOL]: Update this header on change, then check AGENTS.md

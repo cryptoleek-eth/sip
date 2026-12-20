@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on state::SipState, discovery::{featured_rss, wechat_rss, media_picks, independent_blogs}, hackerbooks::top, serde_json
- * [OUTPUT]: exports ExternalCandidate and collect_external_candidates pulling unsubscribed curated RSS/WeChat/1,342 Independent Blogs, 62 SubCast Video/Podcast picks, and embedded Hacker Books Top rankings
+ * [OUTPUT]: exports ExternalCandidate and collect_external_candidates pulling unsubscribed curated RSS/WeChat/894 Independent Blogs, 62 SubCast Video/Podcast picks, and embedded Hacker Books Top rankings
  * [POS]: External discovery pool feeding recommender.rs so "为你推荐" & "换一批" always have rich, high-signal, non-repeating content beyond the user's existing subscriptions
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -55,7 +55,7 @@ pub fn collect_external_candidates(
 ) -> Vec<ExternalCandidate> {
     let mut out = Vec::new();
 
-    // 1. Unsubscribed Curated RSS + WeChat + 1,342 Independent Blogs
+    // 1. Unsubscribed Curated RSS + WeChat + Independent Blogs
     if allow_article {
         let sub_feed_urls: HashSet<String> = state
             .rss_db
@@ -97,7 +97,7 @@ pub fn collect_external_candidates(
             });
         }
 
-        // Seeded slice of 1,342 independent blogs (prioritizing unseen blogs on each refresh!)
+        // Seeded slice of independent blogs (prioritizing unseen blogs on each refresh!)
         let blogs = discovery::independent_blogs();
         let mut blog_indices: Vec<usize> = (0..blogs.len())
             .filter(|&i| !sub_feed_urls.contains(&norm_url(&blogs[i].url)))
@@ -126,7 +126,7 @@ pub fn collect_external_candidates(
                 action_kind: "preview_rss".into(),
                 action_url: b.url.clone(),
                 reason_tag: "发现独立博客".into(),
-                reason_detail: "来自 1,342 个精选独立博客目录".into(),
+                reason_detail: format!("来自 {} 个精选独立博客目录", discovery::independent_blogs().len()),
                 corpus_text: format!("{} {} {}", b.name, b.description, b.tags.join(" ")),
                 quality_prior: 0.56,
             });

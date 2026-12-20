@@ -1,3 +1,7 @@
+# [INPUT]: 正式标签、指定提交或 release.sh 的版本与构建号。使用 NSH 0.10.1 的 runner 配置。
+# [OUTPUT]: 验证后的 Windows x64 ZIP 与 SHA-256。
+# [POS]: 检查与打包并行。候选包只传到 Actions。已带桌面包的发布不重复编译。
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 name: Build Windows Release
 
 on:
@@ -5,39 +9,95 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      candidate:
+        description: "Version and build for release.sh, for example 0.4.3+23. Never publishes."
+        required: false
+        default: ""
+        type: string
       release_tag:
         description: "Optional existing GitHub Release tag to attach the Windows zip to (e.g. v0.3.6). Leave blank to upload as a workflow artifact only."
         required: false
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  NSH_VERSION: v0.10.1
+  # rust-cache 会设置此值。命中原生程序时也须使用同一编译环境。
+  CARGO_INCREMENTAL: "0"
+  PYTHONUTF8: "1"
+  SIP_CANDIDATE: ${{ inputs.candidate }}
 
 concurrency:
-  group: build-windows-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-windows-${{ github.ref }}-${{ inputs.candidate || inputs.release_tag || 'regular' }}
+  cancel-in-progress: false
 
 jobs:
   build-windows:
-    name: Windows x86_64 (nsh package)
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.release.body, '<!-- sip:desktop-bundled -->')
+    name: Windows x86_64 (${{ matrix.task }})
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [check, package]
     runs-on: windows-latest
     timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
 
       - name: Set up Rust (stable MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Identify native inputs
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag == ''
+        id: identity
+        run: python -B scripts/check-build-cache.py key package
+      - name: Restore verified NSH executables
+        id: native
+        if: matrix.task == 'package' && steps.identity.outputs.key != ''
+        uses: actions/cache@v4
+        with: &programs
+          key: sip-native-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.NSH_VERSION }}-${{ steps.identity.outputs.key }}
+          path: |
+            .nsh/rust-describe/Cargo.lock
+            .nsh/rust-describe/.built
+            target/describe/nsh-app-*-describe.exe
+            target/runner/nsh-app-*-windows-app.exe
+
       - name: Cache Cargo registry and target
+        if: steps.native.outputs.cache-hit != 'true'
+        id: rust
         uses: Swatinem/rust-cache@v2
         with:
+          key: nsh-${{ env.NSH_VERSION }}-${{ matrix.task == 'package' && 'runner16' || 'check' }}-${{ hashFiles('nsh.lock') }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag == '' }}
+          # Cargo 从 ext 读取依赖。NSH 另在仓库根目录编译 describe 和 runner。
+          cache-directories: target
+          cache-all-crates: true
+          cache-bin: false
           workspaces: |
             ext/sip-native -> target
             ext/subcast-core -> target
+
+      # 检查任务要保留 cargo test 的库。先恢复依赖，再恢复带有 NSH 指纹的程序。
+      - name: Restore NSH executables for type-check
+        id: checkedNative
+        if: matrix.task == 'check' && steps.identity.outputs.key != ''
+        uses: actions/cache/restore@v4
+        with: *programs
 
       - name: Install LLVM 18 for bindgen
         uses: KyleMayes/install-llvm-action@v2
@@ -45,10 +105,18 @@ jobs:
           version: "18.1.8"
           directory: ${{ runner.temp }}\llvm18
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Set candidate version
+        if: github.event_name == 'workflow_dispatch' && inputs.candidate != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python -B scripts/desktop_release.py stage
+
+      - name: Measure restored Rust libraries
+        if: inputs.release_tag == ''
+        env:
+          CACHE_HIT: ${{ steps.rust.outputs.cache-hit }}
+          NATIVE_CACHE_HIT: ${{ steps.native.outputs.cache-hit == 'true' || steps.checkedNative.outputs.cache-hit == 'true' }}
+        run: python scripts/check-build-cache.py before ${{ matrix.task }}
 
       - name: Install Native Shell (nsh)
         shell: pwsh
@@ -73,20 +141,43 @@ jobs:
           python scripts/pack-hackerbooks.py --sample
 
       - name: Type-check and test Rust translation core
+        if: matrix.task == 'check'
         shell: pwsh
         env:
           LIBCLANG_PATH: ${{ runner.temp }}\llvm18\bin
         run: |
-          nsh check
-          cargo test --manifest-path ext/subcast-core/Cargo.toml translate
+          # 两个 Cargo 工作区使用不同的 target。必须等两项都完成。
+          $tests = Start-Process -FilePath cargo -NoNewWindow -PassThru -ArgumentList @(
+            'test', '--locked', '--manifest-path', 'ext/subcast-core/Cargo.toml', '--', 'translate', 'llm::', 'ai::tests::'
+          )
+          try {
+            $env:CARGO_PROFILE_RUNNER_LTO = 'off'
+            $env:CARGO_PROFILE_RUNNER_CODEGEN_UNITS = '16'
+            nsh check
+            $check = $LASTEXITCODE
+          } finally {
+            $tests.WaitForExit()
+          }
+          if ($check -ne 0 -or $tests.ExitCode -ne 0) {
+            throw "nsh check=$check, cargo test=$($tests.ExitCode)"
+          }
 
       - name: Package Windows x86_64 zip
+        if: matrix.task == 'package'
         shell: pwsh
         env:
           LIBCLANG_PATH: ${{ runner.temp }}\llvm18\bin
+          SIP_SAVE_NATIVE: ${{ steps.identity.outputs.key }}
+          CARGO_PROFILE_RUNNER_LTO: 'off'
+          CARGO_PROFILE_RUNNER_CODEGEN_UNITS: '16'
         run: |
-          nsh package --target windows
+          nsh package --target windows -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 首次生成 Cargo.lock 后，再让 NSH 为 describe 写入输入指纹。
+          if ($env:SIP_SAVE_NATIVE -and !(Test-Path '.nsh/rust-describe/.built/*profile-describe.json')) {
+            nsh build --release -o "$env:RUNNER_TEMP/sip-describe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           $zip = Get-ChildItem -Path ".nsh\out" -Filter "Sip-*-windows-x86_64.zip" | Select-Object -First 1
           if (-not $zip) {
             Write-Error "Expected Sip-*-windows-x86_64.zip in .nsh\out, found:"
@@ -103,24 +194,41 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "sha_path=$shaFile"
         id: pkg
 
+      - name: Measure Rust libraries after build
+        if: inputs.release_tag == ''
+        env:
+          NATIVE_CACHE_HIT: ${{ steps.native.outputs.cache-hit == 'true' || steps.checkedNative.outputs.cache-hit == 'true' }}
+          NATIVE_CHECK: ${{ matrix.task == 'package' && steps.identity.outputs.key || '' }}
+        run: python scripts/check-build-cache.py after ${{ matrix.task }}
+
       - name: Upload Windows build artifact
+        if: matrix.task == 'package'
         uses: actions/upload-artifact@v4
         with:
-          name: Sip-windows-x86_64
+          name: ${{ inputs.candidate && format('Sip-win-{0}', inputs.candidate) || 'Sip-windows-x86_64' }}
           path: |
             ${{ steps.pkg.outputs.zip_path }}
             ${{ steps.pkg.outputs.sha_path }}
           retention-days: 14
 
-      - name: Attach Windows zip to GitHub Release
-        if: github.event_name == 'release' || inputs.release_tag != ''
-        shell: pwsh
+  publish:
+    needs: build-windows
+    if: github.event_name == 'release' || (inputs.release_tag != '' && inputs.candidate == '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Sip-windows-x86_64
+          path: dist
+      - name: Verify and attach Windows zip
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        working-directory: dist
         run: |
-          Write-Host "Uploading ${{ steps.pkg.outputs.zip_name }} to release $env:TARGET_TAG ..."
-          gh release upload "$env:TARGET_TAG" `
-            "${{ steps.pkg.outputs.zip_path }}" `
-            "${{ steps.pkg.outputs.sha_path }}" `
-            --clobber
+          set -euo pipefail
+          sha256sum -c Sip-*-windows-x86_64.zip.sha256
+          unzip -tq Sip-*-windows-x86_64.zip
+          gh release upload "$TARGET_TAG" Sip-*-windows-x86_64.zip Sip-*-windows-x86_64.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber

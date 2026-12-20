@@ -1,13 +1,13 @@
 /**
- * [INPUT]: SubscriptionManagement.tsx 提供离线全模态订阅宿主。
- * [OUTPUT]: 验证目录与已订阅源分离、探索发现书店式浏览/预览/Readwise榜单/返回、Cmd+K 回车直接搜索、X 书签显隐开关、设置页全类型订阅筛选/退订/恢复，以及侧栏直达订阅整理台（平台/状态筛选、反选、批量静默/标已读/确认退订与一键撤销）。
+ * [INPUT]: 中文界面断言指定 zh-CN。SubscriptionManagement.tsx 提供离线全模态订阅宿主。
+ * [OUTPUT]: 验证列表查找与退出。验证全局搜索同词去重和频道、内容搜索的失败提示。验证搜索换词、失败重试和批量写入部分失败后的撤销范围。验证目录与已订阅源分离、探索发现书店式浏览/预览/Readwise榜单/返回、Cmd+K 回车直接搜索、X 书签显隐开关、设置页全类型订阅筛选/退订/恢复，以及侧栏直达订阅整理台（平台/状态筛选、反选、批量静默/标已读/确认退订与一键撤销）。
  * [POS]: 订阅管理工作流自动化 UI 回归。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { open, test, expect } from "nsh/test";
 
 test("目录与侧栏订阅分离，探索发现和设置页支持统一管理与恢复", async () => {
-  using app = await open("./SubscriptionManagement.tsx", { platform: "macos" });
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
   await app.setViewport(1180, 820);
   await app.waitFor("text:乔木精选");
 
@@ -16,7 +16,7 @@ test("目录与侧栏订阅分离，探索发现和设置页支持统一管理�
   await app.waitFor("text:微信公众号");
   expect(app.shows("text:36氪")).toBe(false);
   await app.press("text:探索发现");
-  await app.waitFor("text:乔木精选推荐栏目");
+  await app.waitFor("text:乔木精选 · 栏目");
   // 验证 Readwise X 高被引榜卡片展示与预览
   await app.waitFor("text:X 高被引创作者（Readwise 热藏榜）");
   await app.waitFor("text:Sahil Bloom");
@@ -34,7 +34,7 @@ test("目录与侧栏订阅分离，探索发现和设置页支持统一管理�
   await app.press("id:discover-qiaomu-sub-wechat-36kr");
   await app.waitFor("text:已订阅「36氪」");
   await app.press("id:discover-back-overview-btn");
-  await app.waitFor("text:乔木精选推荐栏目");
+  await app.waitFor("text:乔木精选 · 栏目");
 
   // 2. 验证 Cmd+K 形态 2：输入关键词进入宽屏发现式搜索画布，回车原地搜不误跳，点击卡片打开文章
   await app.press("id:sidebar-cmd-btn");
@@ -248,4 +248,174 @@ test("Cmd+K 宽屏搜索支持 ↑/↓/Enter 全键盘直达，且打开深层�
   await app.waitFor("id:highlights-view");
   await app.waitFor("id:highlight-focused-badge-hl-deep-50");
   expect(app.shows("text:注意力是你唯一真正拥有的稀缺货币。")).toBe(true);
+});
+
+test("改变搜索范围撤销旧退订确认，旧选项不会随清空搜索重新勾上", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1080, 680);
+  await app.waitFor("id:sidebar-more-btn");
+  await app.press("id:sidebar-more-btn");
+  await app.chooseMenuItem("批量管理订阅…");
+  await app.waitFor("id:sub-filter-social");
+  await app.press("id:sub-filter-social");
+  await app.press("id:sub-select-all");
+  await app.press("id:sub-batch-unsubscribe");
+  await app.waitFor("id:sub-batch-confirm-unsubscribe");
+  await app.type("id:subscription-search", "Andy");
+  expect(app.shows("id:sub-batch-confirm-unsubscribe")).toBe(false);
+  await app.clear("id:subscription-search");
+  expect(app.shows("id:sub-batch-unsubscribe")).toBe(false);
+  await app.type("id:subscription-search", "absent");
+  await app.press("id:sub-reset-filters");
+  await app.waitFor("id:sub-check-social:soc-jike-err");
+  expect(app.value("id:subscription-search")).toBe("");
+});
+
+test("批量移组部分失败仅保留失败项，重试时不重复已完成的操作", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1180, 820);
+  await app.waitFor("id:sidebar-more-btn");
+  await app.press("id:sidebar-more-btn");
+  await app.chooseMenuItem("批量管理订阅…");
+  await app.waitFor("id:sub-select-all");
+  await app.press("id:sub-select-all");
+  await app.press("id:sub-batch-move");
+  await app.chooseMenuItem("+ 新建分组并移入…");
+  await app.type("id:sub-batch-new-folder-input", "模拟移组失败");
+  await app.press("id:sub-batch-new-folder-confirm");
+  await app.waitFor("id:sub-inline-error");
+  expect(app.shows("text:已选 4 项")).toBe(true);
+  expect(app.shows("id:sub-inline-feedback")).toBe(false);
+  await app.press("id:sub-batch-move");
+  await app.chooseMenuItem("移至「AI 前沿」");
+  await app.waitFor("id:sub-inline-feedback");
+  expect(app.shows("id:sub-batch-move")).toBe(false);
+});
+
+test("发现换词立即移除旧卡片，晚到响应不回填，搜索失败能原词重试", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1080, 680);
+  await app.waitFor("text:探索发现");
+  await app.press("text:探索发现");
+  const field = "id:discover-search-input";
+  await app.waitFor(field);
+  await app.type(field, "blog:latent");
+  await app.submit(field);
+  await app.waitFor("text:Latent Space Notes");
+  await app.type(field, "new");
+  expect(app.shows("text:Latent Space Notes")).toBe(false);
+  await app.press("id:discover-search-clear");
+  await app.type(field, "slow");
+  await app.submit(field);
+  await app.clear(field);
+  await app.type(field, "timeout");
+  await app.submit(field);
+  await app.waitFor("id:discover-search-retry");
+  await app.wait(450);
+  expect(app.shows("text:Latent Space Notes")).toBe(false);
+  await app.press("id:discover-search-retry");
+  await app.waitFor("text:Latent Space Notes");
+  expect(app.shows("id:discover-search-retry")).toBe(false);
+  await app.press("id:discover-search-clear");
+  await app.press("id:discover-tab-blogs");
+  await app.type("id:discover-blogs-filter-input", "latent");
+  await app.waitFor("text:Latent Space Notes");
+  await app.type("id:discover-blogs-filter-input", "new");
+  expect(app.shows("text:Latent Space Notes")).toBe(false);
+});
+
+test("混合退订只恢复成功项，失败订阅保持勾选，音视频提前说明无法撤销", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1180, 820);
+  await app.waitFor("id:sidebar-more-btn");
+  await app.press("id:sidebar-more-btn");
+  await app.chooseMenuItem("批量管理订阅…");
+  const rss = "id:sub-check-rss:rss-simon";
+  const featured = "id:sub-check-qiaomu:importai";
+  await app.waitFor(rss);
+  await app.press(rss);
+  await app.press(featured);
+  await app.press("id:sub-batch-unsubscribe");
+  await app.press("id:sub-batch-confirm-unsubscribe");
+  await app.waitFor("text:1 项完成，1 项失败");
+  expect(app.shows(featured)).toBe(false);
+  expect(app.shows(rss)).toBe(true);
+  expect(app.shows("text:已选 1 项")).toBe(true);
+  await app.press("id:sub-undo-btn");
+  await app.waitFor(featured);
+  expect(app.shows("id:sub-undo-btn")).toBe(false);
+  await app.press("id:sub-batch-unsubscribe");
+  await app.press("id:sub-batch-confirm-unsubscribe");
+  await app.waitFor("id:sub-undo-btn");
+  expect(app.shows(rss)).toBe(false);
+  await app.press("id:sub-undo-btn");
+  await app.waitFor(rss);
+  await app.press("id:sub-check-show:show-1");
+  await app.press("id:sub-batch-unsubscribe");
+  await app.waitFor("text:音视频退订会移除未转写的单集，无法撤销。");
+  await app.press("id:sub-batch-cancel-unsubscribe");
+  expect(app.shows("id:sub-check-show:show-1")).toBe(true);
+});
+
+test("文章列表可直接查找、清空并退出，关闭后不保留空白查询", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.waitFor("id:article-stream-list");
+  await app.keyboard.press("mod+f");
+  const field = "id:stream-search-input";
+  await app.waitFor(field);
+  await app.type(field, "AI");
+  await app.submit(field);
+  await app.press("id:stream-search-clear");
+  expect(app.value(field)).toBe("");
+  await app.type(field, "  ");
+  await app.keyboard.press("escape");
+  expect(app.shows(field)).toBe(false);
+  await app.press("id:stream-search-toggle");
+  await app.waitFor(field);
+  expect(app.value(field)).toBe("");
+});
+
+test("全局搜索在新词等待期丢弃旧响应，回车不重复提交", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1180, 820);
+  await app.waitFor("id:sidebar-cmd-btn");
+  await app.press("id:sidebar-cmd-btn");
+  const input = "id:command-input";
+  await app.waitFor(input);
+  await app.type(input, "slow");
+  await app.submit(input);
+  await app.wait(290);
+  await app.type(input, "x");
+  await app.wait(140);
+  expect(app.value(input)).toBe("slowx");
+  expect(app.shows("text:Latent Space Notes")).toBe(false);
+  await app.press("id:command-clear-btn");
+  await app.type(input, "slow");
+  await app.submit(input);
+  await app.submit(input);
+  await app.waitFor("text:Latent Space Notes");
+  expect(app.shows("text:重复请求")).toBe(false);
+});
+
+test("发现频道和内容搜索区分网络失败与零条结果，保留查询供重试", async () => {
+  using app = await open("./SubscriptionManagement.tsx", { platform: "macos", locale: "zh-CN" });
+  await app.setViewport(1080, 680);
+  await app.waitFor("text:探索发现");
+  await app.press("text:探索发现");
+  const input = "id:discover-search-input";
+  await app.waitFor(input);
+  await app.type(input, "yt:offline");
+  await app.submit(input);
+  await app.waitFor("id:discover-search-retry");
+  expect(app.value(input)).toBe("offline");
+  expect(app.shows("id:discover-media-empty")).toBe(false);
+  await app.press("id:discover-search-retry");
+  await app.waitFor("id:discover-media-empty");
+  expect(app.shows("id:discover-search-retry")).toBe(false);
+  await app.clear(input);
+  await app.type(input, "content-error");
+  await app.submit(input);
+  await app.press("id:discover-mode-content");
+  await app.waitFor("id:discover-search-retry");
+  expect(app.shows("id:discover-content-empty")).toBe(false);
 });

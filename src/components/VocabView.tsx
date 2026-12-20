@@ -8,10 +8,14 @@ import { fetchWordAtlasCached, PronounceButton, vocabSource } from "./WordCard";
 import { VocabDetailDialog, vocabMasteryLabel } from "./VocabDetailDialog";
 import { VocabSpellingStage } from "./VocabSpellingStage";
 import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
-import { Clipboard, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
+import { t } from "../utils/i18n";
+import { Clipboard, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
+  activeChannel,
+  commandOpen,
+  escapeDismissTick,
   loadVocabBook,
   notify,
   notifyFileSaved,
@@ -36,7 +40,9 @@ import {
   X,
 } from "./Icons";
 import { Popup, popupAnchor } from "./Popup";
+import { openSipDialogCount } from "./SipDialog";
 import { createReviewBlink } from "./SipPixelFriend";
+import { SipButton } from "./SipButton";
 import { SipEmptyState } from "./SipEmptyState";
 import { SipTooltip } from "./SipTooltip";
 
@@ -86,14 +92,25 @@ export function VocabView(props: { embedded?: boolean } = {}) {
   const currentCard = computed(() => dueList()[0] ?? null);
   const spellQueue = computed(() => (dueList().length > 0 ? dueList() : allWords()));
 
-  // Batch hydrate lightweight Word Atlas briefs (thumbnails + UK/US flags) for the word list
+  const batchWordKey = computed(() =>
+    Array.from(new Set(allWords().map((w) => w.word.trim().toLowerCase()).filter(Boolean)))
+      .sort()
+      .join("\0")
+  );
+
+  // Batch hydrate lightweight Word Atlas briefs only when viewing the All Words list
+  let lastBatchKey = "";
   effect(() => {
-    const words = allWords().map((w) => w.word);
+    if (mode() !== "all") return;
+    const key = batchWordKey();
+    if (key === lastBatchKey) return;
+    lastBatchKey = key;
     const ticket = ++batchTicket;
-    if (words.length === 0) {
+    if (!key) {
       atlasBriefs.set({});
       return;
     }
+    const words = key.split("\0");
     void sipApi
       .lookupWordAtlasBatch(words)
       .then((res) => {
@@ -101,7 +118,9 @@ export function VocabView(props: { embedded?: boolean } = {}) {
           atlasBriefs.set(res.items);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        lastBatchKey = "";
+      });
   });
 
   function briefFor(word: string): WordAtlasBrief | undefined {
@@ -110,6 +129,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
 
   effect(() => {
     const term = currentCard()?.word?.trim() ?? "";
+    const nextTerm = dueList()[1]?.word?.trim() ?? "";
     const ticket = ++cardAtlasTicket;
     cardAtlas.set(null);
     if (!term) return;
@@ -118,6 +138,57 @@ export function VocabView(props: { embedded?: boolean } = {}) {
         cardAtlas.set(meta);
       }
     });
+    if (nextTerm) {
+      void fetchWordAtlasCached(nextTerm).catch(() => {});
+    }
+  });
+
+  let lastVocabEsc = escapeDismissTick();
+  effect(() => {
+    const tick = escapeDismissTick();
+    if (tick !== lastVocabEsc) {
+      lastVocabEsc = tick;
+      lookupOpen.set(false);
+    }
+  });
+
+  effect(() => {
+    if (activeChannel().mode !== "vocab" || mode() !== "review") return;
+    const blocked = () =>
+      lookupOpen() ||
+      Boolean(detailWordId()) ||
+      commandOpen() ||
+      openSipDialogCount() > 0 ||
+      ratingBusy();
+    return keymap.bind(
+      {
+        space: () => {
+          if (blocked() || !currentCard() || revealed()) return;
+          revealed.set(true);
+        },
+        enter: () => {
+          if (blocked() || !currentCard() || revealed()) return;
+          revealed.set(true);
+        },
+        "1": () => {
+          if (blocked() || !currentCard() || !revealed()) return;
+          void handleRate(1);
+        },
+        "2": () => {
+          if (blocked() || !currentCard() || !revealed()) return;
+          void handleRate(2);
+        },
+        "3": () => {
+          if (blocked() || !currentCard() || !revealed()) return;
+          void handleRate(3);
+        },
+        "4": () => {
+          if (blocked() || !currentCard() || !revealed()) return;
+          void handleRate(4);
+        },
+      },
+      { when: "notEditing" }
+    );
   });
 
   const filteredWords = computed(() => {
@@ -286,18 +357,18 @@ export function VocabView(props: { embedded?: boolean } = {}) {
       <If when={!props.embedded}>
         <View
           desktop={{ windowDrag: true }}
-          class="flex-row items-center justify-between pr-5 border-b border-border bg-sidebar/65"
+          class="flex-row items-center justify-between pr-4 border-b border-border bg-background"
           style={{
-            height: 46,
-            paddingLeft: sidebarVisible() ? 20 : SIP_LAYOUT.TRAFFIC_LIGHT_SAFE_LEFT,
+            height: SIP_LAYOUT.TOP_BAR_H,
+            paddingLeft: sidebarVisible() ? 16 : SIP_LAYOUT.TRAFFIC_LIGHT_SAFE_LEFT,
           }}
         >
           <View class="flex-row items-center gap-2.5">
             <View
               onPress={() => sidebarVisible.update((v) => !v)}
               role="button"
-              accessibilityLabel={sidebarVisible() ? "收起边栏" : "展开边栏"}
-              tooltip={<SipTooltip label={() => (sidebarVisible() ? "收起边栏" : "展开边栏")} />}
+              accessibilityLabel={sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar")}
+              tooltip={<SipTooltip label={() => (sidebarVisible() ? t("common.collapseSidebar") : t("common.expandSidebar"))} />}
               style={{ cursor: "pointer" }}
               class="p-1.5 rounded-md hover:bg-accent active:opacity-75"
             >
@@ -308,7 +379,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
               />
             </View>
             <Ico icon={GraduationCap} size={15} class={SIP_ACCENT.icon} />
-            <Text class="text-[14px] font-semibold text-foreground">生词与闪卡</Text>
+            <Text class="text-[14.5px] font-semibold text-foreground">{t("vocab.title")}</Text>
           </View>
         </View>
       </If>
@@ -317,68 +388,68 @@ export function VocabView(props: { embedded?: boolean } = {}) {
       <View class="border-b border-border/60 bg-background px-8 py-2.5 items-center">
         <View class="w-full flex-row flex-wrap items-center justify-between gap-2.5" style={{ maxWidth: 880 }}>
           {/* Segmented Mode Switch */}
-          <View class="flex-row items-center gap-0.5 rounded-lg bg-muted/70 p-0.5 border border-border/50">
+          <View class="flex-row items-center gap-0.5 rounded-lg bg-muted p-0.5">
             <View
               testID="vocab-mode-review"
               onPress={() => mode.set("review")}
               role="button"
-              style={{ cursor: "pointer" }}
+              style={{ cursor: "pointer", height: 24 }}
               class={
                 mode() === "review"
-                  ? "rounded-md bg-card border border-border/75 px-3 py-1 shadow-xs"
-                  : "rounded-md border border-transparent px-3 py-1 hover:bg-black/[0.03] dark:hover:bg-white/[0.05] active:opacity-75"
+                  ? "justify-center rounded-md bg-background px-3 shadow-xs"
+                  : "justify-center rounded-md px-3 hover:bg-background/50 active:opacity-75"
               }
             >
               <Text
                 class={
                   mode() === "review"
                     ? "text-[12px] font-medium text-foreground"
-                    : "text-[12px] text-muted-foreground"
+                    : "text-[12px] font-medium text-muted-foreground"
                 }
               >
-                闪卡复习 ({stats().dueCount})
+                {t("vocab.tabFlashcards", { n: stats().dueCount })}
               </Text>
             </View>
             <View
               testID="vocab-mode-spell"
               onPress={() => mode.set("spell")}
               role="button"
-              style={{ cursor: "pointer" }}
+              style={{ cursor: "pointer", height: 24 }}
               class={
                 mode() === "spell"
-                  ? "rounded-md bg-card border border-border/75 px-3 py-1 shadow-xs"
-                  : "rounded-md border border-transparent px-3 py-1 hover:bg-black/[0.03] dark:hover:bg-white/[0.05] active:opacity-75"
+                  ? "justify-center rounded-md bg-background px-3 shadow-xs"
+                  : "justify-center rounded-md px-3 hover:bg-background/50 active:opacity-75"
               }
             >
               <Text
                 class={
                   mode() === "spell"
                     ? "text-[12px] font-medium text-foreground"
-                    : "text-[12px] text-muted-foreground"
+                    : "text-[12px] font-medium text-muted-foreground"
                 }
               >
-                拼写练习
+                {t("vocab.tabSpelling")}
               </Text>
             </View>
             <View
               testID="vocab-mode-all"
               onPress={() => mode.set("all")}
               role="button"
-              style={{ cursor: "pointer" }}
+              style={{ cursor: "pointer", height: 24 }}
               class={
                 mode() === "all"
-                  ? "rounded-md bg-card border border-border/75 px-3 py-1 shadow-xs"
-                  : "rounded-md border border-transparent px-3 py-1 hover:bg-black/[0.03] dark:hover:bg-white/[0.05] active:opacity-75"
+                  ? "justify-center rounded-md bg-background px-3 shadow-xs"
+                  : "justify-center rounded-md px-3 hover:bg-background/50 active:opacity-75"
               }
             >
               <Text
                 class={
                   mode() === "all"
                     ? "text-[12px] font-medium text-foreground"
-                    : "text-[12px] text-muted-foreground"
+                    : "text-[12px] font-medium text-muted-foreground"
                 }
               >
-                全部生词 ({stats().total})
+                {t("vocab.tabAllWords", { n: stats().total })}
               </Text>
             </View>
           </View>
@@ -386,7 +457,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
           {/* Progress Caption + Lookup Toggle + Overflow Export/Sync Menu */}
           <View class="flex-row items-center gap-2.5">
             <Text class="text-[11.5px] text-muted-foreground">
-              今日已复习 {stats().todayReviewed} · 已掌握 {stats().masteredCount}
+              {t("vocab.todayProgress", { reviewed: stats().todayReviewed, mastered: stats().masteredCount })}
             </Text>
 
             <View
@@ -409,7 +480,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                 class="text-primary-foreground"
               />
               <Text class="text-[12px] font-medium text-primary-foreground">
-                {lookupOpen() || lookupResult() !== null ? "收起查词" : "查词"}
+                {lookupOpen() || lookupResult() !== null ? t("vocab.closeLookup") : t("vocab.lookup")}
               </Text>
             </View>
 
@@ -422,7 +493,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
               class="flex-row items-center gap-1 rounded-lg border border-border/75 bg-card px-2.5 py-1.5 hover:bg-muted/60 active:opacity-75"
             >
               <Ico icon={Download} size={12.5} class="text-muted-foreground" />
-              <Text class="text-[12px] text-foreground">导出与同步</Text>
+              <Text class="text-[12px] text-foreground">{t("vocab.exportAndSync")}</Text>
               <Ico icon={ChevronDown} size={11.5} class="text-muted-foreground" />
             </View>
           </View>
@@ -443,7 +514,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
             >
               <Ico icon={RefreshCw} size={13} class={SIP_ACCENT.icon} />
               <Text class="text-[12.5px] text-foreground">
-                {ankiSyncBusy() ? "同步中…" : "同步 AnkiConnect"}
+                {ankiSyncBusy() ? t("stream.syncing") : t("vocab.syncAnki")}
               </Text>
             </View>
             <View
@@ -453,7 +524,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
               class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-muted/70 active:opacity-75"
             >
               <Ico icon={Download} size={13} class="text-muted-foreground" />
-              <Text class="text-[12.5px] text-foreground">导出 Anki (.apkg)</Text>
+              <Text class="text-[12.5px] text-foreground">{t("vocab.exportAnki")}</Text>
             </View>
             <View
               onPress={() => void handleCopyCsv()}
@@ -462,7 +533,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
               class="flex-row items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-muted/70 active:opacity-75"
             >
               <Ico icon={Copy} size={13} class="text-muted-foreground" />
-              <Text class="text-[12.5px] text-foreground">复制 CSV</Text>
+              <Text class="text-[12.5px] text-foreground">{t("vocab.copyCsv")}</Text>
             </View>
           </View>
         </Popup>
@@ -624,6 +695,20 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                         }}
                         class="flex-1 text-[12px] text-foreground"
                       />
+                      <If when={wordFilter().length > 0}>
+                        <View
+                          onPress={() => {
+                            wordFilter.set("");
+                            wordLimit.set(WORDS_PAGE_SIZE);
+                          }}
+                          role="button"
+                          accessibilityLabel="清除筛选"
+                          style={{ cursor: "pointer" }}
+                          class="rounded p-0.5 hover:bg-accent active:opacity-75"
+                        >
+                          <Ico icon={X} size={11.5} class="text-muted-foreground" />
+                        </View>
+                      </If>
                     </View>
                     <View class="flex-row items-center gap-1">
                       {(
@@ -835,6 +920,20 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                     : stats().total > 0 ? `已收藏 ${stats().total} 个生词，查词可以继续添加`
                     : "在文章中选中英文，或点击字幕，查词后即可收藏。"}
                 >
+                  <If when={stats().total > 0}>
+                    <SipButton
+                      label="去拼写练习"
+                      size="sm"
+                      variant="primary"
+                      onPress={() => mode.set("spell")}
+                    />
+                    <SipButton
+                      label="查看全部生词"
+                      size="sm"
+                      variant="secondary"
+                      onPress={() => mode.set("all")}
+                    />
+                  </If>
                   <View
                     onPress={() => void loadVocabBook()}
                     role="button"
@@ -848,21 +947,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
             >
               {(card) => (
                 <View class="w-full rounded-2xl border border-border/75 bg-card p-7 gap-5 items-center">
-                  {/* Illustrated Visual Anchor (Word Atlas) */}
-                  <If when={!!cardAtlas()?.imagePath}>
-                    <View
-                      class="rounded-2xl overflow-hidden border border-border/60 bg-muted/40"
-                      style={{ width: 152, height: 152 }}
-                    >
-                      <Image
-                        src={cardAtlas()!.imagePath!}
-                        style={{ width: 152, height: 152 }}
-                        class="object-cover"
-                      />
-                    </View>
-                  </If>
-
-                  {/* Word + Inline IPA / Pronounce Controls Row */}
+                  {/* Word + Inline IPA / Pronounce Controls Row (never jumps when atlas loads) */}
                   <View class="items-center gap-2">
                     <Text class="text-[32px] font-bold tracking-tight text-foreground text-center">
                       {card().word}
@@ -921,7 +1006,19 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                     }
                   >
                     <View class="w-full gap-4 items-center">
-                      <View class="w-full border-t border-border/60 pt-4 items-center gap-2">
+                      <View class="w-full border-t border-border/60 pt-4 items-center gap-3">
+                        <If when={!!cardAtlas()?.imagePath}>
+                          <View
+                            class="rounded-2xl overflow-hidden border border-border/60 bg-muted/40"
+                            style={{ width: 140, height: 140 }}
+                          >
+                            <Image
+                              src={cardAtlas()!.imagePath!}
+                              style={{ width: 140, height: 140 }}
+                              class="object-cover"
+                            />
+                          </View>
+                        </If>
                         <Text class="text-[16px] font-medium text-foreground text-center">
                           {card().meaning}
                         </Text>
@@ -985,7 +1082,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                           class="flex-1 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/75 dark:bg-rose-950/35 py-2.5 items-center hover:opacity-90 active:opacity-75"
                         >
                           <Text class="text-[12px] font-medium text-rose-700 dark:text-rose-300">
-                            重来
+                            {t("vocab.rateAgain")}
                           </Text>
                         </View>
                         <View
@@ -995,7 +1092,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                           class="flex-1 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50/75 dark:bg-amber-950/35 py-2.5 items-center hover:opacity-90 active:opacity-75"
                         >
                           <Text class="text-[12px] font-medium text-amber-800 dark:text-amber-300">
-                            困难
+                            {t("vocab.rateHard")}
                           </Text>
                         </View>
                         <View
@@ -1005,7 +1102,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                           class="flex-1 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/75 dark:bg-emerald-950/35 py-2.5 items-center hover:opacity-90 active:opacity-75"
                         >
                           <Text class="text-[12px] font-medium text-emerald-800 dark:text-emerald-300">
-                            良好
+                            {t("vocab.rateGood")}
                           </Text>
                         </View>
                         <View
@@ -1015,7 +1112,7 @@ export function VocabView(props: { embedded?: boolean } = {}) {
                           class="flex-1 rounded-xl border border-sky-200 dark:border-sky-900 bg-sky-50/75 dark:bg-sky-950/35 py-2.5 items-center hover:opacity-90 active:opacity-75"
                         >
                           <Text class="text-[12px] font-medium text-sky-800 dark:text-sky-300">
-                            掌握
+                            {t("vocab.rateEasy")}
                           </Text>
                         </View>
                       </View>

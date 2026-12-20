@@ -1,10 +1,10 @@
 /**
  * [INPUT]: depends on nsh primitives (computed, effect, keymap, Scroll, signal, Text, View), Dialog/Input from "nsh/base", sipApi, appStore, bookStore, hackerBooks, discoverSearch, commandCatalog, CommandSearchCanvas, PreviewDrawer, SipArt (SipSpinner), Icons, format utilities, tokens
- * [OUTPUT]: 形态 2 宽屏 Spotlight 搜索浮层与命令面板（空输入/> 为紧凑命令面板；输入关键词平滑展开为 920×680 书店式全站+全网发现搜索画布，支持 ↑/↓/回车 全键盘选择并打开或预览结果，点击金句直达目标金句定位，点击预览在浮层内切入 PreviewDrawer 并可按 Esc 分层返回搜索结果，订阅原地生效不关窗）。exports CommandModal, dismissCommandStep
- * [POS]: In-place wide search studio and command launcher mounted inside SipShell
+ * [OUTPUT]: 形态 2 宽屏 Spotlight 搜索浮层与命令面板（按需挂载 + animation="none" 瞬时唤起 + 紧凑态固定 620×520 防首帧高度跳变；空输入/> 为紧凑命令面板且支持 keywords 隐藏词检索；输入关键词平滑展开为 920×680 书店式全站+全网发现搜索画布，支持 ↑/↓/回车 全键盘选择并打开或预览结果，点击金句直达目标金句定位，点击预览在浮层内切入 PreviewDrawer 并可按 Esc 分层返回搜索结果，订阅原地生效不关窗）。exports CommandModal, dismissCommandStep
+ * [POS]: SipShell 内的全局搜索。输入变化即作废上一次请求，同词并发提交只查一次。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, keymap, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
@@ -37,10 +37,10 @@ import type {
 } from "../types";
 import { buildLinkDirectSpec, type CommandSearchScope, normDiscoverUrl } from "../utils/discoverSearch";
 import { looksLikeLink } from "../utils/format";
-import { SIP_ACCENT, SIP_BACKDROP } from "../utils/tokens";
+import { SIP_ACCENT } from "../utils/tokens";
 import { buildCommandCatalog, type CommandAction } from "./commandCatalog";
 import { type CommandNavItem, CommandSearchCanvas } from "./CommandSearchCanvas";
-import { loadCatalog, type Catalog } from "./hackerBooks";
+import { loadCatalog, matchesBookName, type Catalog } from "./hackerBooks";
 import { CommandIcon, Ico, Link2, Search, X } from "./Icons";
 import { PreviewDrawer } from "./PreviewDrawer";
 import { SipSpinner } from "./SipArt";
@@ -59,6 +59,8 @@ export function CommandModal() {
   const localCatalogQuery = signal("");
   const previewTarget = signal<DiscoverPreviewTarget | null>(null);
   const linkSubscribing = signal(false);
+  const wechatDajialaConfigured = signal(false);
+  const wechatMpConfigured = signal(false);
   const knowledgeHits = signal<BrainSearchHit[]>([]);
   const knowledgeTotal = signal(0);
   const liveMediaResults = signal<MediaSearchResult[]>([]);
@@ -78,6 +80,8 @@ export function CommandModal() {
   const cmdNavigated = signal(false);
   const wideNavItems = signal<CommandNavItem[]>([]);
   const wideNavIdx = signal(-1);
+  const searchPending = signal(false);
+  const cmdItemRefs = new Map<string, ViewRef>();
 
   const mediaResults = computed<MediaSearchResult[]>(() => {
     const base = liveMediaResults();
@@ -92,8 +96,10 @@ export function CommandModal() {
   );
 
   let searchSeq = 0;
+  let runningQuery = "";
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let localQueryTimer: ReturnType<typeof setTimeout> | null = null;
+  let socialConfigFetched = false;
 
   function clearTimer() {
     if (searchTimer) {
@@ -109,6 +115,7 @@ export function CommandModal() {
   function clearSearchResults() {
     clearTimer();
     searchSeq++;
+    runningQuery = "";
     knowledgeHits.set([]);
     knowledgeTotal.set(0);
     liveMediaResults.set([]);
@@ -120,6 +127,7 @@ export function CommandModal() {
     searchingSocial.set(false);
     searchingMedia.set(false);
     searchingRss.set(false);
+    searchPending.set(false);
     loadingMoreScope.set(null);
     deepFetchedKeys.set({});
   }
@@ -137,7 +145,7 @@ export function CommandModal() {
     wideNavIdx.set(-1);
   }
 
-  activeCommandStepDismisser = () => {
+  const dismissStep = () => {
     if (previewTarget()) {
       previewTarget.set(null);
       return true;
@@ -146,6 +154,13 @@ export function CommandModal() {
     closeModal();
     return true;
   };
+
+  activeCommandStepDismisser = dismissStep;
+  cleanup(() => {
+    clearTimer();
+    searchSeq++;
+    if (activeCommandStepDismisser === dismissStep) activeCommandStepDismisser = null;
+  });
 
   effect(() => {
     if (!commandOpen()) {
@@ -160,6 +175,18 @@ export function CommandModal() {
       wideNavItems.set([]);
       wideNavIdx.set(-1);
       return;
+    }
+    if (!socialConfigFetched) {
+      socialConfigFetched = true;
+      void sipApi
+        .getSocialConfig()
+        .then((c) => {
+          wechatDajialaConfigured.set(Boolean(c.wechatDajialaConfigured));
+          wechatMpConfigured.set(Boolean(c.wechatMpConfigured));
+        })
+        .catch(() => {
+          socialConfigFetched = false;
+        });
     }
     if (!hbCatalog()) {
       void loadCatalog()
@@ -178,15 +205,33 @@ export function CommandModal() {
     () => Boolean(previewTarget()) || (query().trim() !== "" && !isCommandOnlyMode())
   );
 
+  const ESSENTIAL_COMMAND_IDS = [
+    "nav-inbox",
+    "nav-recommend",
+    "nav-bookshelf",
+    "act-activity-center",
+    "act-ai-memory",
+    "act-manage-subscriptions",
+  ];
+
   const visibleCommands = computed<CommandAction[]>(() => {
     const raw = query().trim();
     const list = allCommands();
-    if (!raw) return list.slice(0, 18);
+    if (!raw) {
+      const byId = new Map(list.map((c) => [c.id, c]));
+      const picked = ESSENTIAL_COMMAND_IDS.map((id) => byId.get(id)).filter(
+        (c): c is CommandAction => Boolean(c)
+      );
+      return picked.length > 0 ? picked : list.slice(0, 6);
+    }
     if (!raw.startsWith(">")) return [];
     const q = raw.slice(1).trim().toLowerCase();
     if (!q) return list.slice(0, 22);
     const matched = list.filter(
-      (c) => c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q)
+      (c) =>
+        c.label.toLowerCase().includes(q) ||
+        c.group.toLowerCase().includes(q) ||
+        (c.keywords ?? "").toLowerCase().includes(q)
     );
     const strong = matched.filter((c) => {
       const lbl = c.label.toLowerCase();
@@ -206,10 +251,13 @@ export function CommandModal() {
   const bookMatches = computed<HackerBookEntry[]>(() => {
     const q = localCatalogQuery().trim().toLowerCase();
     if (!q || isCommandOnlyMode() || isLinkMode()) return [];
-    const entries = hbCatalog()?.entries ?? [];
-    return entries
-      .filter((b) => `${b.t} ${b.tz ?? ""} ${(b.a || []).join(" ")}`.toLowerCase().includes(q))
-      .slice(0, 24);
+    const matches: HackerBookEntry[] = [];
+    for (const book of hbCatalog()?.entries ?? []) {
+      if (!matchesBookName(book, q)) continue;
+      matches.push(book);
+      if (matches.length === 24) break;
+    }
+    return matches;
   });
 
   async function runUnifiedSearch(rawQ: string) {
@@ -219,8 +267,11 @@ export function CommandModal() {
       clearSearchResults();
       return;
     }
+    if (runningQuery === q) return;
+    runningQuery = q;
     const seq = ++searchSeq;
     const socialOn = sipSettings().showSocial !== false;
+    searchPending.set(false);
     searchingLocal.set(true);
     searchingRss.set(true);
     searchingMedia.set(true);
@@ -296,9 +347,9 @@ export function CommandModal() {
       : Promise.resolve();
 
     const mediaPromise = Promise.all([
-      sipApi.searchMedia(q).catch((e) => ({
+      sipApi.searchMedia(q).catch(() => ({
         results: [] as MediaSearchResult[],
-        warning: String(e) as string | null,
+        warning: "音视频暂时无法加载，请稍后重试",
       })),
       sipApi.bilibiliSearch(q, "channel", 8).catch(() => ({ results: [], signedIn: false })),
       sipApi.youtubeSearch(q, "channel", 8).catch(() => ({ results: [], signedIn: false })),
@@ -357,7 +408,11 @@ export function CommandModal() {
         if (seq === searchSeq) searchingMedia.set(false);
       });
 
-    await Promise.all([localPromise, discoveryPromise, socialPromise, mediaPromise]);
+    try {
+      await Promise.all([localPromise, discoveryPromise, socialPromise, mediaPromise]);
+    } finally {
+      if (seq === searchSeq) runningQuery = "";
+    }
   }
 
   async function handleLoadMore(scope: CommandSearchScope, socialPlatform: string) {
@@ -399,7 +454,7 @@ export function CommandModal() {
     } catch {
       // Keep current results intact on transient failure
     } finally {
-      if (loadingMoreScope() === key) loadingMoreScope.set(null);
+      if (seq === searchSeq && loadingMoreScope() === key) loadingMoreScope.set(null);
     }
   }
 
@@ -409,12 +464,11 @@ export function CommandModal() {
     selectedCmdIdx.set(0);
     cmdNavigated.set(false);
     wideNavIdx.set(-1);
-    clearTimer();
-    if (!rawQ || rawQ.startsWith(">") || looksLikeLink(rawQ)) {
-      localCatalogQuery.set("");
-      clearSearchResults();
-      return;
-    }
+    // 在等待新词输入完成前，让旧词的所有响应和键盘目标失效。
+    localCatalogQuery.set("");
+    clearSearchResults();
+    if (!rawQ || rawQ.startsWith(">") || looksLikeLink(rawQ)) return;
+    searchPending.set(true);
     localQueryTimer = setTimeout(() => {
       localCatalogQuery.set(rawQ);
     }, 80);
@@ -425,18 +479,12 @@ export function CommandModal() {
   });
 
   effect(() => {
-    if (!commandOpen()) return;
-    return keymap.bind(
-      "escape",
-      () => {
-        if (previewTarget()) {
-          previewTarget.set(null);
-          return;
-        }
-        closeModal();
-      },
-      { when: "always" }
-    );
+    if (!commandOpen() || previewTarget() || isWideSearchMode()) return;
+    const list = visibleCommands();
+    const cur = list[selectedCmdIdx()];
+    if (cur && cmdNavigated()) {
+      cmdItemRefs.get(cur.id)?.reveal({ vertical: "nearest", animated: true });
+    }
   });
 
   effect(() => {
@@ -469,6 +517,17 @@ export function CommandModal() {
         },
       },
       { when: "always", repeat: true }
+    );
+  });
+
+  effect(() => {
+    if (!commandOpen() || previewTarget()) return;
+    return keymap.bind(
+      "enter",
+      () => {
+        handleSubmit();
+      },
+      { when: "notEditing" }
     );
   });
 
@@ -618,37 +677,40 @@ export function CommandModal() {
   }
 
   return (
-    <Dialog
-      open={commandOpen()}
-      closeOnBackdropPress={false}
-      closeOnEscape={false}
-      onOpenChange={(e) => {
-        if (!e.open) closeModal();
-      }}
-      animation="fade"
-      backdropStyle={{ backgroundColor: "rgba(20, 19, 17, 0.36)" }}
-      class="flex-1 items-center pt-12 px-4 relative"
-    >
-      <View
-        testID="command-backdrop"
-        onPress={closeModal}
-        focusable={false}
-        class="absolute inset-0"
-      />
-      <View
-        onPress={() => {}}
-        macos={SIP_BACKDROP.popover}
-        class="w-full rounded-2xl bg-popover/95 border border-border overflow-hidden flex-col shadow-2xl"
-        style={
-          isWideSearchMode()
-            ? { width: 920, maxWidth: "94%", height: 680, maxHeight: "86%" }
-            : { width: 620, maxWidth: "92%", maxHeight: 540 }
-        }
+    <If when={commandOpen()}>
+      <Dialog
+        open={true}
+        closeOnBackdropPress={false}
+        closeOnEscape={false}
+        onOpenChange={(e) => {
+          if (!e.open) closeModal();
+        }}
+        animation="none"
+        backdropStyle={{ backgroundColor: "rgba(20, 19, 17, 0.36)" }}
+        class="flex-1 items-center pt-12 px-4 relative"
       >
-        <If
-          when={previewTarget()}
-          else={
-            <>
+        <View
+          testID="command-backdrop"
+          onPress={() => {
+            if (!linkSubscribing()) closeModal();
+          }}
+          focusable={false}
+          class="absolute inset-0"
+        />
+        <View
+          onPress={() => {}}
+          focusable={false}
+          class="rounded-2xl bg-card border border-border overflow-hidden flex-col shadow-2xl"
+          style={
+            isWideSearchMode()
+              ? { width: 920, maxWidth: "94%", height: 680, maxHeight: "86%" }
+              : { width: 620, maxWidth: "92%", height: 520, maxHeight: "82%" }
+          }
+        >
+        <View
+          class="flex-1 flex-col min-h-0"
+          style={{ display: previewTarget() ? "none" : "flex" }}
+        >
               {/* Top Search Input Row */}
               <View class="flex-row items-center gap-2.5 px-4 py-3 border-b border-border">
                 <Ico
@@ -660,12 +722,12 @@ export function CommandModal() {
                   testID="command-input"
                   value={query()}
                   autoFocus
-                  placeholder="搜站内文章/单集/书架、全网播客/博主/博客，粘贴链接，或输入 > 搜命令…"
+                  placeholder="搜内容、粘贴链接，或 > 搜命令"
                   onChange={(e) => query.set(e.value)}
                   onSubmit={handleSubmit}
                   class="flex-1 text-[14px] text-foreground"
                 />
-                <If when={searchingLocal() || searchingDiscover()}>
+                <If when={searchPending() || searchingLocal() || searchingDiscover()}>
                   <SipSpinner size={13} color={SIP_ACCENT.mark} />
                 </If>
                 <If when={isWideSearchMode() && !isLinkMode()}>
@@ -726,6 +788,7 @@ export function CommandModal() {
                           return (
                             <View
                               testID={cmd().id}
+                              ref={(r) => cmdItemRefs.set(cmd().id, r)}
                               onPress={() => runCommand(cmd())}
                               role="button"
                               style={{ cursor: "pointer" }}
@@ -766,7 +829,7 @@ export function CommandModal() {
                 <CommandSearchCanvas
                   query={() => query()}
                   isLinkMode={() => isLinkMode()}
-                  searchingLocal={() => searchingLocal()}
+                  searchingLocal={() => searchingLocal() || searchPending()}
                   searchingDiscover={() => searchingDiscover()}
                   searchingSocial={() => searchingSocial()}
                   searchingMedia={() => searchingMedia()}
@@ -783,6 +846,8 @@ export function CommandModal() {
                   bookMatches={() => bookMatches()}
                   subscribingKey={() => subscribingKey()}
                   linkSubscribing={() => linkSubscribing()}
+                  wechatDajialaConfigured={() => wechatDajialaConfigured()}
+                  wechatMpConfigured={() => wechatMpConfigured()}
                   selectedKey={() => {
                     const idx = wideNavIdx();
                     return idx >= 0 ? (wideNavItems()[idx]?.key ?? null) : null;
@@ -828,15 +893,14 @@ export function CommandModal() {
                   <Ico icon={CommandIcon} size={11} class="text-muted-foreground" />
                   <Text class="text-[11px] text-muted-foreground">
                     {isWideSearchMode()
-                      ? "↑↓ 选择结果 · ↵ 打开/预览 · 点订阅原地生效 · > 切换命令面板"
-                      : "↑↓ 选择命令 · ↵ 执行 · 直接输入关键词搜索全站与全网"}
+                      ? "↑↓ 选择 · ↵ 打开 · > 搜命令"
+                      : "↑↓ 选择 · ↵ 执行 · 输入关键词即搜"}
                   </Text>
                 </View>
                 <Text class="text-[11px] text-muted-foreground">ESC 关闭</Text>
               </View>
-            </>
-          }
-        >
+        </View>
+        <If when={previewTarget()}>
           {(t) => (
             <PreviewDrawer
               target={t}
@@ -847,7 +911,8 @@ export function CommandModal() {
             />
           )}
         </If>
-      </View>
-    </Dialog>
+        </View>
+      </Dialog>
+    </If>
   );
 }

@@ -468,14 +468,14 @@ export function SocialXTab(props: {
         <View class="rounded-xl border border-border bg-sidebar overflow-hidden">
           <SettingsSwitchRow
             title="同步时自动保存推文里的外链文章"
-            desc="遇到带博客或文章链接的书签，自动把原文和图片存到本机，原网页失效也能看"
+            desc="遇到带文章链接的书签，自动存原文与图片到本机"
             checked={() => Boolean(xStatus()?.settings.autoArchiveLinks)}
             onToggle={() => void toggleBookmarkSetting("autoArchiveLinks")}
           />
           <SettingsSwitchRow
             borderedTop
             title="在 Sip 删除时同步取消 X 收藏"
-            desc="关闭后，在 Sip 删除只会从本机移除，不会改动你在 X 上的收藏"
+            desc="关闭后，仅从 Sip 移除，不影响 X 收藏"
             checked={() => xStatus()?.settings.allowRemoteUnbookmark !== false}
             onToggle={() => void toggleBookmarkSetting("allowRemoteUnbookmark")}
           />
@@ -512,7 +512,7 @@ export function SocialXTab(props: {
                     乔木剪藏 Chrome 扩展自动同步
                   </Text>
                   <Text class="text-[11px] text-muted-foreground">
-                    复制连接码后粘贴到 Chrome「乔木剪藏 → 设置」，刷 X 点收藏自动入库。
+                    安装乔木剪藏扩展后自动连接本机 Sip，刷 X 点收藏自动入库。
                   </Text>
                 </View>
                 <SipButton
@@ -773,7 +773,7 @@ export function SocialXTab(props: {
                     <SettingsSwitchRow
                       testID="social-x-prefer-official-toggle"
                       title="时间线优先使用官方 X API"
-                      desc="开启后优先通过官方 X API 拉取 X 博主动态（默认开启）；关闭则优先使用已登录的 X 账号。"
+                      desc="开启后优先用官方 X API 拉取动态；关闭则用登录态"
                       checked={preferOfficial}
                       onToggle={() =>
                         void props.onSavePatch(
@@ -785,7 +785,7 @@ export function SocialXTab(props: {
                     <SettingsSwitchRow
                       borderedTop
                       title="每 30 分钟后台自动同步书签"
-                      desc="Sip 打开时自动检查新收藏，只拉取新增条目以节省 API 用量"
+                      desc="打开时自动增量检查新收藏，节省 API 用量"
                       checked={() => Boolean(xStatus()?.settings.apiAutoSync)}
                       onToggle={() => void toggleBookmarkSetting("apiAutoSync")}
                     />

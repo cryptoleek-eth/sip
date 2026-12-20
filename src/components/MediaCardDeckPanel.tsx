@@ -1,14 +1,23 @@
 /**
  * [INPUT]: Popup 在根层显示菜单。SIP_ACCENT 提供品牌橙。depends on ArtControls, nsh primitives (Dialog, cleanup, computed, effect, Image, Scroll, signal, Text, View), sipApi, appStore (cardDeckNavTick, companionPrefs, hasAiReady, isProviderReadyInSettings, localAgents, notify, openSettingsPage, previewSession, sipSettings, startAiStreamPoll, unifiedSettings), Icons, SipAiCraftStage, SipArt (SipSpinner), SipButton, SipEmptyState
- * [OUTPUT]: exports MediaCardDeckPanel and clearCardDeckMemoryCache unified full-width Joka-style 3:4 Xiaohongshu multi-slide workspace for Media Episodes, RSS Articles, Social Posts, and Preview Clips (honoring cardsProvider/cardsModel scenario routing, live CLI queue/progress & cancellation, anti-fallback cache healing, keyboard ←/→ paging, and full-screen Lightbox)
+ * [OUTPUT]: exports MediaCardDeckPanel and clearCardDeckMemoryCache unified full-width Joka-style 3:4 Xiaohongshu multi-slide workspace for Media Episodes, RSS Articles, Social Posts, and Preview Clips (honoring cardsProvider/cardsModel scenario routing, configurable target card count or unlimited auto mode, live CLI queue/progress & cancellation, anti-fallback cache healing, keyboard ←/→ paging, and full-screen Lightbox)
  * [POS]: Inline "卡片" tab inside both MediaCompanionPanel and ArticleReader right inspector
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { Popup, popupAnchor } from "./Popup";
 import { SIP_ACCENT } from "../utils/tokens";
 import { cleanup, computed, effect, Image, Scroll, signal, Text, View } from "nsh";
-import { ArtFonts, DEFAULT_THEMES, type JokaThemeInfo } from "./ArtControls";
-import { Dialog } from "nsh/base";
+import {
+  ArtFonts,
+  CARD_COUNT_MAX,
+  CARD_COUNT_MIN,
+  CARD_COUNT_PRESETS,
+  DEFAULT_THEMES,
+  isPresetCardCount,
+  normalizeCardTargetCount,
+  type JokaThemeInfo,
+} from "./ArtControls";
+import { Dialog, Input } from "nsh/base";
 import { sipApi } from "../api/client";
 import {
   cardDeckNavTick,
@@ -62,6 +71,8 @@ interface CachedCardDeck {
   images: string[];
   themeId: string;
   fontId: string;
+  aspectRatio?: string;
+  targetCount: number | null;
   currentIdx: number;
   showTitle: string;
   episodeTitle: string;
@@ -111,6 +122,20 @@ export function MediaCardDeckPanel(props: {
   const activeFont = signal<string>("auto");
   const ratioOverride = signal<string | null>(null);
   const activeRatio = computed(() => ratioOverride() ?? sipSettings().cardAspectRatio ?? "3:4");
+  const countOverride = signal<number | null | undefined>(undefined);
+  const activeTargetCount = computed<number | null>(() =>
+    countOverride() !== undefined
+      ? normalizeCardTargetCount(countOverride()!)
+      : normalizeCardTargetCount(sipSettings().cardTargetCount)
+  );
+  const loadedTargetCount = signal<number | null>(null);
+  const customCountOpen = signal(false);
+  const customCountInput = signal("");
+  const isCustomCountActive = computed(
+    () =>
+      customCountOpen() ||
+      (activeTargetCount() !== null && !isPresetCardCount(activeTargetCount()))
+  );
   const activeBrandMode = computed(() => sipSettings().cardBrandMode ?? "auto");
   const activeBrandText = computed(() => sipSettings().cardBrandText ?? "");
   const numericAspectRatio = computed(() => {
@@ -168,6 +193,7 @@ export function MediaCardDeckPanel(props: {
   let lastTargetKey: string | null = null;
   let lastEngineKey = "";
   let loadSeq = 0;
+  let renderSeq = 0;
   let lastNavN = cardDeckNavTick().n;
   let lastLightboxNavN = lightboxNavTick().n;
   let lastEscTick = escapeDismissTick();
@@ -225,8 +251,13 @@ export function MediaCardDeckPanel(props: {
     }
   });
 
+  function deckCacheKey(k: string, id: string, count: number | null) {
+    return `${k}:${id}:${count ?? "auto"}`;
+  }
+
   function syncMemoryCache() {
-    const key = `${kind()}:${targetId()}`;
+    const count = loadedTargetCount();
+    const key = deckCacheKey(kind(), targetId(), count);
     if (!targetId() || slides().length === 0 || images().length === 0) return;
     if (aiWarning()) return;
     rememberDeck(key, {
@@ -234,6 +265,8 @@ export function MediaCardDeckPanel(props: {
       images: images(),
       themeId: activeTheme(),
       fontId: activeFont(),
+      aspectRatio: activeRatio(),
+      targetCount: count,
       currentIdx: currentIdx(),
       showTitle: showTitle(),
       episodeTitle: episodeTitle(),
@@ -276,6 +309,9 @@ export function MediaCardDeckPanel(props: {
     epTitle: string
   ) {
     if (list.length === 0) return;
+    const reqRender = ++renderSeq;
+    const reqTarget = targetId();
+    const reqRatio = activeRatio();
     rendering.set(true);
     try {
       const res = await sipApi.renderXhsSlides({
@@ -284,17 +320,21 @@ export function MediaCardDeckPanel(props: {
         fontId,
         showTitle: sTitle,
         episodeTitle: epTitle,
-        aspectRatio: activeRatio(),
+        aspectRatio: reqRatio,
         brandMode: activeBrandMode(),
         brandText: activeBrandText(),
       });
+      if (reqRender !== renderSeq || targetId() !== reqTarget) return;
       images.set(res.images);
       activeTheme.set(res.themeId);
+      exportedDir.set(null);
       syncMemoryCache();
     } catch (e) {
-      errorMsg.set(`渲染卡片失败：${String(e)}`);
+      if (reqRender === renderSeq && targetId() === reqTarget) {
+        errorMsg.set(`渲染卡片失败：${String(e)}`);
+      }
     } finally {
-      rendering.set(false);
+      if (reqRender === renderSeq) rendering.set(false);
     }
   }
 
@@ -302,6 +342,7 @@ export function MediaCardDeckPanel(props: {
     if (!id) return;
     const reqSeq = ++loadSeq;
     const currentKind = kind();
+    const reqCount = activeTargetCount();
     stopStreamPoll?.();
     stopStreamPoll = null;
     queueStatus.set("");
@@ -314,7 +355,7 @@ export function MediaCardDeckPanel(props: {
     errorMsg.set(null);
     exportedDir.set(null);
     if (regenerate) {
-      DECK_MEMORY_CACHE.delete(`${currentKind}:${id}`);
+      DECK_MEMORY_CACHE.delete(deckCacheKey(currentKind, id, reqCount));
       images.set([]);
     }
     const streamKey =
@@ -351,7 +392,8 @@ export function MediaCardDeckPanel(props: {
               fast,
               cacheOnly,
               articleSnap,
-              streamKey
+              streamKey,
+              reqCount
             )
           : await sipApi.generateXhsSlides(
               id,
@@ -360,7 +402,8 @@ export function MediaCardDeckPanel(props: {
               undefined,
               fast,
               cacheOnly,
-              streamKey
+              streamKey,
+              reqCount
             );
       if (reqSeq !== loadSeq || targetId() !== id) return;
       if (res.themes && res.themes.length > 0) {
@@ -371,6 +414,7 @@ export function MediaCardDeckPanel(props: {
         images.set([]);
         showTitle.set(res.showTitle);
         episodeTitle.set(res.episodeTitle);
+        loadedTargetCount.set(reqCount);
         notGenerated.set(true);
         return;
       }
@@ -383,6 +427,7 @@ export function MediaCardDeckPanel(props: {
       showTitle.set(res.showTitle);
       episodeTitle.set(res.episodeTitle);
       sourceLabel.set(res.source);
+      loadedTargetCount.set(reqCount);
       currentIdx.set(0);
       await renderDeck(res.slides, activeTheme(), activeFont(), res.showTitle, res.episodeTitle);
     } catch (e) {
@@ -408,23 +453,29 @@ export function MediaCardDeckPanel(props: {
 
   effect(() => {
     const id = targetId();
-    const key = `${kind()}:${id}`;
+    const baseKey = `${kind()}:${id}`;
     const eng = resolvedCardsEngine();
-    if (id && key !== lastTargetKey) {
-      lastTargetKey = key;
+    if (id && baseKey !== lastTargetKey) {
+      lastTargetKey = baseKey;
       lastEngineKey = eng.key;
+      countOverride.set(undefined);
+      customCountOpen.set(false);
       exportedDir.set(null);
       lightboxOpen.set(false);
       errorMsg.set(null);
       aiWarning.set(null);
       notGenerated.set(false);
-      const cached = DECK_MEMORY_CACHE.get(key);
+      const wantCount = normalizeCardTargetCount(sipSettings().cardTargetCount);
+      const cacheKey = deckCacheKey(kind(), id, wantCount);
+      const cached = DECK_MEMORY_CACHE.get(cacheKey);
       const staleFallback = Boolean(cached?.isFallback && eng.ready && cached.engineKey !== eng.key);
       if (cached && cached.images.length > 0 && !staleFallback) {
         slides.set(cached.slides);
         images.set(cached.images);
         activeTheme.set(cached.themeId);
         activeFont.set(cached.fontId);
+        if (cached.aspectRatio) ratioOverride.set(cached.aspectRatio);
+        loadedTargetCount.set(cached.targetCount);
         currentIdx.set(Math.min(cached.currentIdx, cached.images.length - 1));
         showTitle.set(cached.showTitle);
         episodeTitle.set(cached.episodeTitle);
@@ -432,10 +483,11 @@ export function MediaCardDeckPanel(props: {
         return;
       }
       if (staleFallback) {
-        DECK_MEMORY_CACHE.delete(key);
+        DECK_MEMORY_CACHE.delete(cacheKey);
       }
       slides.set([]);
       images.set([]);
+      loadedTargetCount.set(wantCount);
       currentIdx.set(0);
       const shouldAuto = Boolean(sipSettings().autoGenerateCards);
       void loadDeck(id, false, false, !shouldAuto);
@@ -449,7 +501,7 @@ export function MediaCardDeckPanel(props: {
       isFallbackSourceLabel(sourceLabel())
     ) {
       lastEngineKey = eng.key;
-      DECK_MEMORY_CACHE.delete(key);
+      DECK_MEMORY_CACHE.delete(deckCacheKey(kind(), id, loadedTargetCount()));
       const shouldAuto = Boolean(sipSettings().autoGenerateCards);
       void loadDeck(id, false, false, !shouldAuto);
     }
@@ -536,6 +588,11 @@ export function MediaCardDeckPanel(props: {
             <Text class="text-[11.5px] font-medium text-foreground">
               {themes().find((t) => t.id === activeTheme())?.name || "远山墨韵"}
             </Text>
+            <If when={activeTargetCount() !== null}>
+              <Text class="text-[10.5px] text-muted-foreground">
+                · {activeTargetCount()} 张
+              </Text>
+            </If>
             <Ico icon={ChevronDown} size={11} class="text-muted-foreground" />
           </View>
 
@@ -563,13 +620,21 @@ export function MediaCardDeckPanel(props: {
                       const selected = () => activeTheme() === t().id;
                       return (
                         <View
-                          onPress={() => switchTheme(t().id)}
+                          onPress={() => {
+                            if (rendering()) return;
+                            switchTheme(t().id);
+                          }}
                           role="button"
-                          style={{ cursor: "pointer" }}
+                          accessibilityState={{ disabled: rendering() }}
+                          style={{ cursor: rendering() ? "not-allowed" : "pointer" }}
                           class={
-                            selected()
-                              ? "flex-row items-center gap-1.5 rounded-lg bg-primary border border-transparent px-2.5 py-1 active:opacity-75"
-                              : "flex-row items-center gap-1.5 rounded-lg border border-border bg-muted hover:bg-accent px-2.5 py-1 active:opacity-75"
+                            rendering()
+                              ? selected()
+                                ? "flex-row items-center gap-1.5 rounded-lg bg-primary/70 border border-transparent px-2.5 py-1 opacity-70"
+                                : "flex-row items-center gap-1.5 rounded-lg border border-border bg-muted px-2.5 py-1 opacity-55"
+                              : selected()
+                                ? "flex-row items-center gap-1.5 rounded-lg bg-primary border border-transparent px-2.5 py-1 active:opacity-75"
+                                : "flex-row items-center gap-1.5 rounded-lg border border-border bg-muted hover:bg-accent px-2.5 py-1 active:opacity-75"
                           }
                         >
                           <View
@@ -618,14 +683,16 @@ export function MediaCardDeckPanel(props: {
                         <View
                           testID={`card-ratio-opt-${r}`}
                           onPress={() => {
+                            if (rendering()) return;
                             ratioOverride.set(r);
+                            exportedDir.set(null);
                             moreStylesOpen.set(false);
                             if (slides().length > 0) {
                               void renderDeck(slides(), activeTheme(), activeFont(), showTitle(), episodeTitle());
                             }
                           }}
                           role="button"
-                          style={{ cursor: "pointer" }}
+                          style={{ cursor: rendering() ? "not-allowed" : "pointer" }}
                           class={
                             active()
                               ? "rounded-md bg-primary border border-transparent px-2 py-0.5 active:opacity-75"
@@ -645,6 +712,123 @@ export function MediaCardDeckPanel(props: {
                       );
                     })}
                   </View>
+                </View>
+
+                <View class="pt-2 border-t border-border gap-1.5">
+                  <View class="flex-row items-center justify-between">
+                    <Text class="text-[11px] font-medium text-muted-foreground">生成张数</Text>
+                    <Text class="text-[10px] text-muted-foreground">
+                      {activeTargetCount() !== null ? `当前 ${activeTargetCount()} 张` : "按内容自动"}
+                    </Text>
+                  </View>
+                  <View class="flex-row flex-wrap gap-1">
+                    {CARD_COUNT_PRESETS.map((opt) => {
+                      const active = () => !customCountOpen() && activeTargetCount() === opt.value;
+                      return (
+                        <View
+                          testID={`card-count-opt-${opt.id}`}
+                          onPress={() => {
+                            customCountOpen.set(false);
+                            countOverride.set(opt.value);
+                          }}
+                          role="button"
+                          style={{ cursor: "pointer" }}
+                          class={
+                            active()
+                              ? "rounded-md bg-primary border border-transparent px-2 py-0.5 active:opacity-75"
+                              : "rounded-md border border-border bg-muted hover:bg-accent px-2 py-0.5 active:opacity-75"
+                          }
+                        >
+                          <Text
+                            class={
+                              active()
+                                ? "text-[10.5px] font-medium text-primary-foreground"
+                                : "text-[10.5px] text-muted-foreground"
+                            }
+                          >
+                            {opt.label}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                    <View
+                      testID="card-count-opt-custom"
+                      onPress={() => {
+                        const cur = activeTargetCount();
+                        if (cur !== null) customCountInput.set(String(cur));
+                        customCountOpen.set(true);
+                      }}
+                      role="button"
+                      style={{ cursor: "pointer" }}
+                      class={
+                        isCustomCountActive()
+                          ? "rounded-md bg-primary border border-transparent px-2 py-0.5 active:opacity-75"
+                          : "rounded-md border border-border bg-muted hover:bg-accent px-2 py-0.5 active:opacity-75"
+                      }
+                    >
+                      <Text
+                        class={
+                          isCustomCountActive()
+                            ? "text-[10.5px] font-medium text-primary-foreground"
+                            : "text-[10.5px] text-muted-foreground"
+                        }
+                      >
+                        {activeTargetCount() !== null && !isPresetCardCount(activeTargetCount())
+                          ? `${activeTargetCount()} 张`
+                          : "自定义"}
+                      </Text>
+                    </View>
+                  </View>
+                  <If when={isCustomCountActive()}>
+                    <View class="flex-row items-center gap-1.5 pt-0.5">
+                      <View class="flex-1 rounded-lg border border-border bg-muted px-2 py-1">
+                        <Input
+                          testID="card-count-custom-input"
+                          value={customCountInput()}
+                          placeholder={`${CARD_COUNT_MIN}–${CARD_COUNT_MAX}`}
+                          onChange={(e) => customCountInput.set(e.value)}
+                          class="text-[11px] text-foreground"
+                        />
+                      </View>
+                      <SipButton
+                        label="确定"
+                        size="xs"
+                        variant="secondary"
+                        onPress={() => {
+                          const parsed = parseInt(customCountInput().trim(), 10);
+                          const clamped = Number.isFinite(parsed)
+                            ? normalizeCardTargetCount(parsed)
+                            : null;
+                          if (clamped === null) {
+                            notify(`请输入 ${CARD_COUNT_MIN} 到 ${CARD_COUNT_MAX} 之间的整数`, "error");
+                            return;
+                          }
+                          customCountInput.set(String(clamped));
+                          customCountOpen.set(false);
+                          countOverride.set(clamped);
+                        }}
+                      />
+                    </View>
+                  </If>
+                  <If when={slides().length > 0 && activeTargetCount() !== loadedTargetCount()}>
+                    <View class="pt-1">
+                      <SipButton
+                        label={
+                          activeTargetCount() !== null
+                            ? `按 ${activeTargetCount()} 张重绘`
+                            : "按不限张数重绘"
+                        }
+                        icon={RefreshCw}
+                        size="xs"
+                        variant="primary"
+                        disabled={generating}
+                        onPress={() => {
+                          moreStylesOpen.set(false);
+                          void loadDeck(targetId(), true, false);
+                        }}
+                      />
+                    </View>
+                  </If>
                 </View>
               </View>
             </Popup>
@@ -691,10 +875,16 @@ export function MediaCardDeckPanel(props: {
                         hint={notGenerated() ? "提炼整篇核心观点，生成可分享的图文卡片" : "正在检查缓存…"}
                       >
                         <SipButton
-                          label="生成卡片"
+                          label={
+                            activeTargetCount() !== null
+                              ? `生成 ${activeTargetCount()} 张卡片`
+                              : "生成卡片"
+                          }
                           icon={Feather}
                           size="sm"
                           variant="primary"
+                          loading={() => !notGenerated()}
+                          loadingLabel="检查缓存中…"
                           onPress={() => void loadDeck(targetId(), false, false, false)}
                         />
                         <SipButton
@@ -754,10 +944,7 @@ export function MediaCardDeckPanel(props: {
                     </View>
 
                     <If when={rendering()}>
-                      <View
-                        class="absolute inset-0 items-center justify-center gap-2"
-                        style={{ backgroundColor: "rgba(255,255,255,0.68)" }}
-                      >
+                      <View class="absolute inset-0 items-center justify-center gap-2 bg-background/75">
                         <SipSpinner size={22} color={SIP_ACCENT.mark} trackColor="rgba(233,111,26,0.2)" />
                         <Text class="text-[11.5px] font-medium text-foreground">渲染新风格…</Text>
                       </View>
@@ -1037,7 +1224,7 @@ export function MediaCardDeckPanel(props: {
                       <Text
                         class={
                           selected()
-                            ? "text-[11px] font-medium text-foreground"
+                            ? "text-[11px] font-medium text-[#181715]"
                             : "text-[11px] text-white/85"
                         }
                       >

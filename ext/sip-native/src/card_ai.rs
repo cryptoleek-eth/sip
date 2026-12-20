@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on cards::XhsSlide, media::resolve_scenario_provider, state::SipState, regex, serde_json, subcast_core::{agents, llm, ops, settings}
- * [OUTPUT]: exports CardContentKind, CardAiOutcome, distill_cards_with_ai, parse_slides_json, is_mechanical_fallback_deck, and has_ready_cards_provider
+ * [OUTPUT]: exports CardContentKind, CardAiOutcome, CARD_COUNT_MIN, CARD_COUNT_MAX, normalize_card_target_count, enforce_target_slide_count, distill_cards_with_ai, parse_slides_json, is_mechanical_fallback_deck, and has_ready_cards_provider
  * [POS]: Shared AI distillation, CLI-agent cooperative timeout/cancellation, resilient JSON parser, and anti-cache-poisoning guard for cards.rs
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -32,6 +32,44 @@ pub enum CardAiOutcome {
         source_note: String,
         warning: Option<String>,
     },
+}
+
+pub(crate) const CARD_COUNT_MIN: usize = 3;
+pub(crate) const CARD_COUNT_MAX: usize = 20;
+
+pub(crate) fn normalize_card_target_count(raw: Option<u32>) -> Option<usize> {
+    match raw {
+        None | Some(0) => None,
+        Some(n) => Some((n as usize).clamp(CARD_COUNT_MIN, CARD_COUNT_MAX)),
+    }
+}
+
+pub(crate) fn enforce_target_slide_count(
+    slides: Vec<XhsSlide>,
+    target_count: Option<usize>,
+) -> Vec<XhsSlide> {
+    let Some(n) = target_count else {
+        return slides;
+    };
+    if n < CARD_COUNT_MIN || slides.len() <= n {
+        return slides;
+    }
+    let last_idx = slides.len() - 1;
+    let need = n - 2;
+    let middle = &slides[1..last_idx];
+    let mut out = Vec::with_capacity(n);
+    out.push(slides[0].clone());
+    if need == 1 {
+        out.push(middle[0].clone());
+    } else if !middle.is_empty() {
+        let max_mid = middle.len() - 1;
+        for i in 0..need {
+            let pick = i * max_mid / (need - 1);
+            out.push(middle[pick].clone());
+        }
+    }
+    out.push(slides[last_idx].clone());
+    out
 }
 
 /// Detects mechanical fallback slide decks previously generated when AI was unconfigured or timed out,
@@ -91,7 +129,7 @@ pub(crate) fn build_xhs_system_prompt(kind: CardContentKind) -> String {
     format!(
         "你是顶级小红书知识博主兼平面排版编辑。请把用户提供的{kind_label}拆解成一套 3:4 竖版小红书图文卡片 PPT（纯 JSON 数组）。\n\n\
          核心要求：\n\
-         1. {count_rule}，不遗漏核心论点、反常识洞察、案例与关键数据。\n\
+         1. 默认{count_rule}（若用户消息指定了具体总张数，则严格以用户指定的总张数为准），不遗漏核心论点、反常识洞察、案例与关键数据。\n\
          2. 每张卡片聚焦 1 个独立主题，文字精炼有呼吸感，适合手机一屏阅读。\n\
          3. 严格输出纯 JSON 数组（禁止 markdown 代码块与多余解释），元素格式：\n\
          {{\n\
@@ -160,6 +198,7 @@ pub(crate) async fn distill_cards_with_ai(
     provider_id: Option<&str>,
     model: Option<&str>,
     stream_key: Option<&str>,
+    target_count: Option<usize>,
 ) -> Result<CardAiOutcome> {
     if material.trim().is_empty() {
         return Ok(CardAiOutcome::Fallback {
@@ -197,8 +236,15 @@ pub(crate) async fn distill_cards_with_ai(
         CardContentKind::Article | CardContentKind::Social => "article",
     };
     let system = build_xhs_system_prompt(kind);
+    let count_instruction = match target_count {
+        Some(n) => format!(
+            "请严格提炼恰好 {n} 张小红书图文卡片（共 {n} 个 JSON 数组元素：第 1 张 kind=\"cover\"，中间 {} 张 kind=\"point\"，最后 1 张 kind=\"summary\"；不要多于也不要少于 {n} 张），直接输出纯 JSON 数组。",
+            n.saturating_sub(2)
+        ),
+        None => "请提炼完整小红书图文卡片 JSON 数组（不限张数，按内容体量与干货密度自然分卡，直接输出纯 JSON 数组）。".to_string(),
+    };
     let user_content = format!(
-        "来源：{source_name}\n标题：{title}\n\n<{tag}>\n{clipped_material}\n</{tag}>\n\n请提炼完整小红书图文卡片 JSON 数组（按内容体量自然分卡，直接输出纯 JSON 数组）。"
+        "来源：{source_name}\n标题：{title}\n\n<{tag}>\n{clipped_material}\n</{tag}>\n\n{count_instruction}"
     );
     let msgs = [llm::Message {
         role: "user".to_string(),
@@ -225,6 +271,12 @@ pub(crate) async fn distill_cards_with_ai(
         subcast_ctx.cancel(&req_id_watch);
     });
 
+    let max_tokens: u32 = match target_count {
+        Some(n) if n <= 6 => 4096,
+        Some(n) if n <= 12 => 6144,
+        Some(_) | None => 8192,
+    };
+
     let chat_res = tokio::time::timeout(
         Duration::from_secs(timeout_secs + 6),
         ops::llm_chat(
@@ -233,7 +285,7 @@ pub(crate) async fn distill_cards_with_ai(
             &resolved.provider,
             &system,
             &msgs,
-            Some(4096),
+            Some(max_tokens),
             // Pass json_mode=true for CLI agents (adds JSON-only reminder without OpenAI object-only response_format).
             Some(is_cli),
             None,
@@ -252,7 +304,7 @@ pub(crate) async fn distill_cards_with_ai(
         Ok(Ok(raw)) => {
             if let Some(parsed) = parse_slides_json(&raw) {
                 Ok(CardAiOutcome::Slides {
-                    slides: parsed,
+                    slides: enforce_target_slide_count(parsed, target_count),
                     model_label: full_label,
                 })
             } else {
@@ -547,6 +599,50 @@ mod tests {
             },
         ];
         assert!(!is_mechanical_fallback_deck(&real_ai));
+    }
+
+    #[test]
+    fn normalizes_card_target_count_and_enforces_upper_bound() {
+        assert_eq!(normalize_card_target_count(None), None);
+        assert_eq!(normalize_card_target_count(Some(0)), None);
+        assert_eq!(normalize_card_target_count(Some(1)), Some(CARD_COUNT_MIN));
+        assert_eq!(normalize_card_target_count(Some(6)), Some(6));
+        assert_eq!(normalize_card_target_count(Some(99)), Some(CARD_COUNT_MAX));
+
+        let make = |kind: &str, title: &str| XhsSlide {
+            kind: kind.into(),
+            kicker: String::new(),
+            title: title.into(),
+            subtitle: String::new(),
+            bullets: vec![],
+            quote: String::new(),
+            timestamp: String::new(),
+            image_url: String::new(),
+        };
+        let deck = vec![
+            make("cover", "C"),
+            make("point", "P1"),
+            make("point", "P2"),
+            make("point", "P3"),
+            make("point", "P4"),
+            make("point", "P5"),
+            make("summary", "S"),
+        ];
+
+        assert_eq!(enforce_target_slide_count(deck.clone(), None).len(), 7);
+        assert_eq!(enforce_target_slide_count(deck.clone(), Some(10)).len(), 7);
+
+        let trimmed4 = enforce_target_slide_count(deck.clone(), Some(4));
+        assert_eq!(
+            trimmed4.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            vec!["C", "P1", "P5", "S"]
+        );
+
+        let trimmed3 = enforce_target_slide_count(deck, Some(3));
+        assert_eq!(
+            trimmed3.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            vec!["C", "P1", "S"]
+        );
     }
 
     #[test]

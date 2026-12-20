@@ -198,6 +198,7 @@ export function PronounceButton(p:{
   atlasId?:string;
   audioKind?:"uk"|"us"|"ex"|"ex2";
   label?:string;
+  onAfterPress?:()=>void;
 }){
   const fetching=signal(false),playing=signal(false),repeat=signal(false);
   const failed=signal(false);
@@ -263,7 +264,7 @@ export function PronounceButton(p:{
   return <If when={p.clip?!!p.clip.episodeId && !p.clip.episodeId.startsWith("article:") && p.clip.end>p.clip.start && p.clip.end-p.clip.start<=40:!!englishTerm(p.word)||!!p.atlasId}>
     <View class="flex-row items-center">
     <SipButton size="xs" variant="ghost" testID={p.testID} icon={playing()?Square:Volume2}
-      label={()=>fetching()?"加载中…":playing()?"停止":failed()?`重试${baseLabel()}`:baseLabel()} onPress={speak}/>
+      label={()=>fetching()?"加载中…":playing()?"停止":failed()?`重试${baseLabel()}`:baseLabel()} onPress={()=>{void speak();p.onAfterPress?.();}}/>
     <If when={!!p.clip && playing()}>
       <SipButton size="xs" variant={()=>repeat()?"accent":"ghost"} label={()=>repeat()?"取消循环":"循环"}
         onPress={()=>{repeat.set(!repeat());if(player)player.loop=repeat();}}/>

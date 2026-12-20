@@ -39,6 +39,7 @@ pub struct ClippingEntry {
     pub is_note: bool,
     pub location: String,
     pub body: String,
+    pub color: String,
 }
 
 fn normalize_match_key(raw: &str) -> String {
@@ -381,9 +382,104 @@ pub fn parse_kindle_clippings(raw: &str) -> Vec<ClippingEntry> {
             is_note,
             location,
             body,
+            color: "amber".to_string(),
         });
     }
     entries
+}
+
+fn map_kindle_notebook_color(raw: &str) -> &'static str {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.contains("blue") || low.contains("蓝") {
+        "sky"
+    } else if low.contains("pink") || low.contains("red") || low.contains("粉") || low.contains("红") {
+        "rose"
+    } else if low.contains("green") || low.contains("绿") {
+        "emerald"
+    } else if low.contains("purple") || low.contains("紫") {
+        "violet"
+    } else {
+        "amber"
+    }
+}
+
+/// Parses Kindle App exported Notebook HTML (`.bookTitle`, `.authors`, `.noteHeading`, `.noteText`).
+pub fn parse_kindle_notebook_html(raw: &str) -> Vec<ClippingEntry> {
+    let doc = dom_query::Document::from(raw);
+    let title = {
+        let t = doc.select(".bookTitle").text().to_string();
+        let clean = t.trim();
+        if !clean.is_empty() {
+            clean.to_string()
+        } else {
+            let tt = doc.select("title").text().to_string();
+            let tc = tt.trim();
+            if !tc.is_empty() { tc.to_string() } else { "Kindle Notebook".to_string() }
+        }
+    };
+    let author = doc.select(".authors").text().trim().to_string();
+    let mut entries = Vec::new();
+
+    for heading in doc.select(".noteHeading").iter() {
+        let label = heading.text().trim().to_string();
+        let label_low = label.to_ascii_lowercase();
+        let is_note = label_low.starts_with("note") || label.starts_with("笔记");
+        let is_highlight = label_low.starts_with("highlight") || label.starts_with("标注") || label.starts_with("高亮");
+        if !is_note && !is_highlight {
+            continue;
+        }
+        // Locate next sibling element with class `noteText`
+        let mut body_text = String::new();
+        if let Some(node) = heading.nodes().first() {
+            let mut sib = node.next_sibling();
+            while let Some(s) = sib {
+                if s.is_element() {
+                    let sel = dom_query::Selection::from(s);
+                    let cls = sel.attr("class").map(|v| v.to_string()).unwrap_or_default();
+                    if cls.contains("noteText") {
+                        body_text = sel.text().trim().to_string();
+                        break;
+                    }
+                    if cls.contains("noteHeading") || cls.contains("sectionHeading") {
+                        break;
+                    }
+                }
+                sib = s.next_sibling();
+            }
+        }
+        if body_text.is_empty() {
+            continue;
+        }
+        let color_raw = heading
+            .select("[class^=\"highlight_\"]")
+            .text()
+            .to_string();
+        let location = label
+            .split('-')
+            .nth(1)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| label.clone());
+
+        entries.push(ClippingEntry {
+            title: title.clone(),
+            author: author.clone(),
+            is_note,
+            location,
+            body: body_text,
+            color: map_kindle_notebook_color(&color_raw).to_string(),
+        });
+    }
+    entries
+}
+
+pub fn parse_kindle_any(file_name_hint: &str, raw: &str) -> Vec<ClippingEntry> {
+    let lower_name = file_name_hint.to_ascii_lowercase();
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    if lower_name.ends_with(".html") || lower_name.ends_with(".htm") || trimmed.starts_with('<') {
+        parse_kindle_notebook_html(raw)
+    } else {
+        parse_kindle_clippings(raw)
+    }
 }
 
 fn split_clipping_title_author(header: &str) -> (String, String) {
@@ -559,14 +655,28 @@ pub fn kindle_sync_pull(state: &SipState, payload: &Value) -> Result<Value> {
         let raw = std::fs::read_to_string(&expanded)
             .map_err(|e| anyhow!("无法读取 Clippings 文件：{e}"))?;
         device_files_scanned = 1;
-        import_clippings_text(
+        let mut matched_articles: Vec<String> = Vec::new();
+        let mut all_existing = existing_keys.clone();
+        if let Ok(art_hls) = state.rss_db.lock().list_highlights(Some("article"), None) {
+            for h in art_hls {
+                all_existing.insert((h.source_id, normalize_quote_key(&h.quote_orig)));
+            }
+        }
+        if let Ok(obs_hls) = state.rss_db.lock().list_highlights(Some("obsidian"), None) {
+            for h in obs_hls {
+                all_existing.insert((h.source_id, normalize_quote_key(&h.quote_orig)));
+            }
+        }
+        import_clippings_text_with_articles(
             state,
+            &expanded.to_string_lossy(),
             &raw,
             &books,
-            &mut existing_keys,
+            &mut all_existing,
             &mut highlights_added,
             &mut highlights_skipped,
             &mut matched_books,
+            &mut matched_articles,
         )?;
         return Ok(json!({
             "ok": true,
@@ -577,6 +687,7 @@ pub fn kindle_sync_pull(state: &SipState, payload: &Value) -> Result<Value> {
             "highlightsAdded": highlights_added,
             "highlightsSkipped": highlights_skipped,
             "matchedBooks": matched_books,
+            "matchedArticles": matched_articles,
         }));
     }
 
@@ -822,17 +933,61 @@ fn apply_koreader_meta(
     Ok(())
 }
 
-fn import_clippings_text(
+fn match_article_for_clipping<'a>(
+    articles: &'a [crate::rss_db::RssArticle],
+    clip_title: &str,
+    quote_body: &str,
+) -> Option<&'a crate::rss_db::RssArticle> {
+    let target = normalize_match_key(clip_title);
+    if !target.is_empty() {
+        for a in articles {
+            let at = normalize_match_key(&a.title);
+            let azt = a.title_zh.as_deref().map(normalize_match_key).unwrap_or_default();
+            if (!at.is_empty() && at == target) || (!azt.is_empty() && azt == target) {
+                return Some(a);
+            }
+        }
+        if target.chars().count() >= 5 {
+            for a in articles {
+                let at = normalize_match_key(&a.title);
+                if !at.is_empty() && (at.contains(&target) || target.contains(&at)) {
+                    return Some(a);
+                }
+            }
+        }
+    }
+    // Digest fallback: search stored article body for distinctive quote slice
+    let q_norm = normalize_quote_key(quote_body);
+    let probe: String = q_norm.chars().take(28).collect();
+    if probe.chars().count() >= 10 {
+        for a in articles {
+            let hay = normalize_quote_key(
+                a.content_html
+                    .as_deref()
+                    .or(a.translation_md.as_deref())
+                    .unwrap_or(&a.summary),
+            );
+            if hay.contains(&probe) {
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
+pub fn import_clippings_text_with_articles(
     state: &SipState,
+    file_name_hint: &str,
     raw: &str,
     books: &[BookItem],
     existing_keys: &mut HashSet<(String, String)>,
     highlights_added: &mut usize,
     highlights_skipped: &mut usize,
     matched_books: &mut Vec<String>,
+    matched_articles: &mut Vec<String>,
 ) -> Result<()> {
-    let entries = parse_kindle_clippings(raw);
-    // Attach standalone note entries to the preceding highlight of the same book
+    let entries = parse_kindle_any(file_name_hint, raw);
+    // Attach standalone note entries to the preceding highlight of the same book/article
     let mut merged: Vec<(ClippingEntry, String)> = Vec::new();
     for entry in entries {
         if entry.is_note {
@@ -849,37 +1004,72 @@ fn import_clippings_text(
         merged.push((entry, String::new()));
     }
 
+    let articles = state
+        .rss_db
+        .lock()
+        .list_articles(None, None, None, None, false, false, None, 1000)
+        .unwrap_or_default();
+
     let now = chrono::Utc::now().timestamp_millis();
-    let mut book_map_cache: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut target_cache: HashMap<String, (String, String, String, String, String)> = HashMap::new();
 
     for (idx, (entry, note_text)) in merged.into_iter().enumerate() {
         let title_key = normalize_match_key(&entry.title);
-        let (source_id, source_title, source_author) = book_map_cache
-            .entry(title_key.clone())
-            .or_insert_with(|| {
-                if let Some(book) = match_book_for_device(books, &entry.title) {
-                    if !matched_books.contains(&book.title) {
-                        matched_books.push(book.title.clone());
-                    }
-                    (book.id.clone(), book.title.clone(), book.author.clone())
-                } else {
-                    (
-                        format!("kindle:{title_key}"),
-                        entry.title.clone(),
-                        if entry.author.is_empty() {
-                            "Kindle".to_string()
-                        } else {
-                            entry.author.clone()
-                        },
-                    )
-                }
-            })
-            .clone();
-
         let qk = normalize_quote_key(&entry.body);
         if qk.is_empty() {
             continue;
         }
+
+        let (source_kind, source_id, source_title, source_author, source_url) =
+            if let Some(cached) = target_cache.get(&title_key) {
+                cached.clone()
+            } else if let Some(book) = match_book_for_device(books, &entry.title) {
+                if !matched_books.contains(&book.title) {
+                    matched_books.push(book.title.clone());
+                }
+                let val = (
+                    "book".to_string(),
+                    book.id.clone(),
+                    book.title.clone(),
+                    book.author.clone(),
+                    format!("sip://book/{}", book.id),
+                );
+                target_cache.insert(title_key.clone(), val.clone());
+                val
+            } else if let Some(art) = match_article_for_clipping(&articles, &entry.title, &entry.body) {
+                let kind = if art.origin == "obsidian" { "obsidian" } else { "article" };
+                if !matched_articles.contains(&art.title) {
+                    matched_articles.push(art.title.clone());
+                }
+                let val = (
+                    kind.to_string(),
+                    art.id.clone(),
+                    art.title.clone(),
+                    art.source_name.clone(),
+                    art.link.clone(),
+                );
+                // Only cache article by title if title actually matched (digest titles map per quote)
+                if normalize_match_key(&art.title) == title_key {
+                    target_cache.insert(title_key.clone(), val.clone());
+                }
+                val
+            } else {
+                let id = format!("kindle:{title_key}");
+                let val = (
+                    "book".to_string(),
+                    id.clone(),
+                    entry.title.clone(),
+                    if entry.author.is_empty() {
+                        "Kindle".to_string()
+                    } else {
+                        entry.author.clone()
+                    },
+                    format!("sip://book/{id}"),
+                );
+                target_cache.insert(title_key.clone(), val.clone());
+                val
+            };
+
         if !existing_keys.insert((source_id.clone(), qk)) {
             *highlights_skipped += 1;
             continue;
@@ -889,22 +1079,32 @@ fn import_clippings_text(
         } else {
             format!("Kindle · {}", entry.location)
         };
+        let color = if entry.color.trim().is_empty() {
+            "amber".to_string()
+        } else {
+            entry.color.clone()
+        };
+        let anchor_json = json!({
+            "quote": { "exact": entry.body },
+            "origin": "kindle",
+        })
+        .to_string();
         let item = HighlightItem {
             id: format!("hl:kd:{}:{}", now, idx),
-            source_kind: "book".to_string(),
+            source_kind,
             source_id: source_id.clone(),
             source_title,
             source_author,
-            source_url: format!("sip://book/{source_id}"),
+            source_url,
             quote_orig: entry.body,
             quote_zh: String::new(),
             note: note_text.trim().to_string(),
             time_label: label,
             timestamp_sec: None,
             created_at: now + idx as i64,
-            color: "amber".to_string(),
+            color,
             tags: Vec::new(),
-            anchor_json: "{}".to_string(),
+            anchor_json,
             position_order: idx as f64,
             external_id: format!("kindle:{source_id}:{idx}"),
         };
@@ -912,6 +1112,29 @@ fn import_clippings_text(
         *highlights_added += 1;
     }
     Ok(())
+}
+
+fn import_clippings_text(
+    state: &SipState,
+    raw: &str,
+    books: &[BookItem],
+    existing_keys: &mut HashSet<(String, String)>,
+    highlights_added: &mut usize,
+    highlights_skipped: &mut usize,
+    matched_books: &mut Vec<String>,
+) -> Result<()> {
+    let mut matched_articles = Vec::new();
+    import_clippings_text_with_articles(
+        state,
+        "My Clippings.txt",
+        raw,
+        books,
+        existing_keys,
+        highlights_added,
+        highlights_skipped,
+        matched_books,
+        &mut matched_articles,
+    )
 }
 
 /// Pushes a single Sip book's progress fraction back to its KOReader `.sdr` metadata file via SSH.
@@ -1054,5 +1277,29 @@ Play long-term games with long-term people.\r\n\
         assert!(list[1].is_note);
         assert_eq!(list[2].title, "The Almanack");
         assert_eq!(list[2].author, "Naval Ravikant");
+    }
+
+    #[test]
+    fn parses_kindle_notebook_html_with_colors_and_notes() {
+        let html = r#"<!doctype html><html><body>
+          <div class="bookTitle">Sip 精选文摘</div>
+          <div class="authors">向阳乔木</div>
+          <div class="noteHeading">Highlight (<span class="highlight_blue">blue</span>) - Location 42</div>
+          <div class="noteText">A reading list is years of your attention.</div>
+          <div class="noteHeading">Note - Location 42</div>
+          <div class="noteText">Worth revisiting when building Sip.</div>
+          <div class="noteHeading">Highlight (<span class="highlight_pink">pink</span>) - Location 88</div>
+          <div class="noteText">Every article is archived in full.</div>
+        </body></html>"#;
+
+        let list = parse_kindle_any("notebook.html", html);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].title, "Sip 精选文摘");
+        assert_eq!(list[0].author, "向阳乔木");
+        assert_eq!(list[0].color, "sky");
+        assert!(!list[0].is_note);
+        assert!(list[1].is_note);
+        assert_eq!(list[1].body, "Worth revisiting when building Sip.");
+        assert_eq!(list[2].color, "rose");
     }
 }

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SipButton 和调用方传入的主题、字体、比例与品牌偏好。
- * [OUTPUT]: 提供共用模板表、ArtFonts、ArtRatio 与 ArtToggle。
+ * [OUTPUT]: 提供共用模板表、CARD_COUNT_MIN/MAX/PRESETS、normalizeCardTargetCount、isPresetCardCount、ArtFonts、ArtRatio 与 ArtToggle。
  * [POS]: 多页卡片和海报共用选项。调用方决定何时重新渲染或保存偏好。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -33,6 +33,25 @@ const CARD_FONTS = [
   { id: "sans", label: "思源黑体" },
   { id: "smiley", label: "得意黑" },
 ] as const;
+
+export const CARD_COUNT_MIN = 3;
+export const CARD_COUNT_MAX = 20;
+export const CARD_COUNT_PRESETS = [
+  { id: "auto", label: "不限", value: null as number | null },
+  { id: "4", label: "4 张", value: 4 },
+  { id: "6", label: "6 张", value: 6 },
+  { id: "9", label: "9 张", value: 9 },
+  { id: "12", label: "12 张", value: 12 },
+] as const;
+
+export function normalizeCardTargetCount(v?: number | null): number | null {
+  if (v === null || v === undefined || !Number.isFinite(v) || v <= 0) return null;
+  return Math.min(CARD_COUNT_MAX, Math.max(CARD_COUNT_MIN, Math.round(v)));
+}
+
+export function isPresetCardCount(v: number | null): boolean {
+  return v === null || v === 4 || v === 6 || v === 9 || v === 12;
+}
 
 type Choice = { value: () => string; change: (value:string) => void };
 export function ArtFonts(p:Choice) {

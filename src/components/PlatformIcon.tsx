@@ -5,6 +5,7 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { Image, View, type ImageAsset } from "nsh";
+import { Globe, Ico } from "./Icons";
 import bilibiliIcon from "../../assets/platforms/bilibili.png";
 import blueskyIcon from "../../assets/platforms/bluesky.png";
 import githubIcon from "../../assets/platforms/github.png";
@@ -12,8 +13,8 @@ import hnIcon from "../../assets/platforms/hn.png";
 import jikeIcon from "../../assets/platforms/jike.png";
 import mastodonIcon from "../../assets/platforms/mastodon.png";
 import redditIcon from "../../assets/platforms/reddit.png";
-import rsshubIcon from "../../assets/platforms/rsshub.png";
 import substackIcon from "../../assets/platforms/substack.png";
+import tedIcon from "../../assets/platforms/ted.png";
 import threadsIcon from "../../assets/platforms/threads.png";
 import v2exIcon from "../../assets/platforms/v2ex.png";
 import weiboIcon from "../../assets/platforms/weibo.png";
@@ -36,14 +37,14 @@ export const PLATFORM_ICON_ASSETS: Record<string, ImageAsset> = {
   substack: substackIcon,
   v2ex: v2exIcon,
   bilibili: bilibiliIcon,
-  rsshub: rsshubIcon,
+  ted: tedIcon,
 };
 
-const LIGHT_BACKED_PLATFORMS = new Set(["weibo", "bilibili", "bluesky", "reddit"]);
+const LIGHT_BACKED_PLATFORMS = new Set(["weibo", "bilibili", "bluesky", "reddit", "ted"]);
 
-function platformKey(platform?: string | null): string {
+function platformKey(platform?: string | null): string | null {
   const key = (platform ?? "").trim().toLowerCase();
-  return key in PLATFORM_ICON_ASSETS ? key : "rsshub";
+  return key in PLATFORM_ICON_ASSETS ? key : null;
 }
 
 export function PlatformIcon(props: {
@@ -56,8 +57,14 @@ export function PlatformIcon(props: {
 }) {
   const sz = () => props.size ?? 14;
   const key = () => platformKey(props.platform);
-  const src = () => PLATFORM_ICON_ASSETS[key()];
-  const needsLightBacking = () => LIGHT_BACKED_PLATFORMS.has(key());
+  const src = () => {
+    const k = key();
+    return k ? PLATFORM_ICON_ASSETS[k] : null;
+  };
+  const needsLightBacking = () => {
+    const k = key();
+    return k ? LIGHT_BACKED_PLATFORMS.has(k) : false;
+  };
   const radius = () => (props.bordered ? Math.ceil(sz() / 2) : Math.max(3, Math.round(sz() * 0.24)));
 
   if (props.variant === "glyph") {
@@ -71,12 +78,17 @@ export function PlatformIcon(props: {
           flexShrink: 0,
         }}
       >
-        <Image
-          src={src()}
-          fadeDuration={0}
-          class="object-cover"
-          style={{ width: sz(), height: sz() }}
-        />
+        <If
+          when={Boolean(src())}
+          else={<Ico icon={Globe} size={Math.max(10, Math.round(sz() * 0.78))} class="text-muted-foreground" />}
+        >
+          <Image
+            src={src()!}
+            fadeDuration={0}
+            class="object-cover"
+            style={{ width: sz(), height: sz() }}
+          />
+        </If>
       </View>
     );
   }
@@ -87,7 +99,7 @@ export function PlatformIcon(props: {
   return (
     <View
       class={`overflow-hidden items-center justify-center ${
-        needsLightBacking() ? "bg-white" : "bg-transparent"
+        needsLightBacking() ? "bg-white" : src() ? "bg-transparent" : "bg-muted"
       } ${
         props.bordered ? `border ${props.ringBgClass ?? "border-white dark:border-[#181715]"}` : ""
       }`}
@@ -100,16 +112,21 @@ export function PlatformIcon(props: {
         flexShrink: 0,
       }}
     >
-      <Image
-        src={src()}
-        fadeDuration={0}
-        class="object-cover"
-        style={{
-          width: imgSz(),
-          height: imgSz(),
-          borderRadius: props.bordered ? Math.ceil(imgSz() / 2) : Math.max(2, radius() - 1),
-        }}
-      />
+      <If
+        when={Boolean(src())}
+        else={<Ico icon={Globe} size={Math.max(9, Math.round(imgSz() * 0.72))} class="text-muted-foreground" />}
+      >
+        <Image
+          src={src()!}
+          fadeDuration={0}
+          class="object-cover"
+          style={{
+            width: imgSz(),
+            height: imgSz(),
+            borderRadius: props.bordered ? Math.ceil(imgSz() / 2) : Math.max(2, radius() - 1),
+          }}
+        />
+      </If>
     </View>
   );
 }

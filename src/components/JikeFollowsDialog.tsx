@@ -1,7 +1,7 @@
 /**
  * [INPUT]: depends on nsh primitives (computed, effect, Image, ScrollView, signal, Text, View), nsh/base (Input), sipApi, appStore (notify, personalFeeds, socialLoginPrompt, subscribeSmart), SipDialog, SipButton, SipSpinner, and Icons
- * [OUTPUT]: exports JikeFollowsDialog, WeiboFollowsDialog, and ZhihuFollowsDialog modals sharing SocialFollowsDialog for browsing and batch-importing a logged-in user's followed creators and subscribed topics/SuperTopics/columns
- * [POS]: Shared Jike, Weibo & Zhihu import modals invoked from DiscoverView and SocialSettingsCard
+ * [OUTPUT]: exports JikeFollowsDialog, WeiboFollowsDialog, ZhihuFollowsDialog, and RedditFollowsDialog modals sharing SocialFollowsDialog for browsing and batch-importing a logged-in user's followed creators and subscribed topics/SuperTopics/columns/subreddits
+ * [POS]: Shared Jike, Weibo, Zhihu & Reddit import modals invoked from DiscoverView and SettingsSocialPanel
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { computed, effect, Image, Scroll, signal, Text, View } from "nsh";
@@ -20,13 +20,16 @@ import { SipSpinner } from "./SipArt";
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
 
+type FollowsPlatform = "jike" | "weibo" | "zhihu" | "reddit";
+
 interface FollowsDialogCopy {
-  platform: "jike" | "weibo" | "zhihu";
+  platform: FollowsPlatform;
   prefix: string;
   platformName: string;
   userUnit: string;
   topicUnit: string;
   topicIdPrefix: string;
+  defaultTab?: "users" | "topics";
   title: string;
   defaultAccount: string;
   loggedOutSubtitle: string;
@@ -45,7 +48,7 @@ interface FollowsDialogCopy {
   loginReason: string;
 }
 
-const FOLLOWS_COPY: Record<"jike" | "weibo" | "zhihu", FollowsDialogCopy> = {
+const FOLLOWS_COPY: Record<FollowsPlatform, FollowsDialogCopy> = {
   jike: {
     platform: "jike",
     prefix: "jike-follows",
@@ -118,6 +121,31 @@ const FOLLOWS_COPY: Record<"jike" | "weibo" | "zhihu", FollowsDialogCopy> = {
     loadErrorPrefix: "读取知乎关注列表失败",
     loginReason: "登录知乎后，即可读取并批量导入你关注的答主与专栏",
   },
+  reddit: {
+    platform: "reddit",
+    prefix: "reddit-follows",
+    platformName: "Reddit",
+    userUnit: "用户",
+    topicUnit: "社区",
+    topicIdPrefix: "reddit:sub:",
+    defaultTab: "topics",
+    title: "导入已加入的 Reddit 社区",
+    defaultAccount: "已登录 Reddit 账号",
+    loggedOutSubtitle: "登录后可同步你在 Reddit 已加入的社区（Subreddits）与关注用户",
+    emptySelectHint: "勾选你想订阅的 Reddit 社区或用户",
+    tabUsers: "关注的用户",
+    tabTopics: "已加入社区",
+    filterPlaceholder: "筛选 r/社区名 或简介…",
+    loadingText: "正在拉取你已加入的 Reddit 社区…",
+    expiredDesc: "请重新登录 Reddit，完成后将自动同步你已加入的社区列表。",
+    loggedOutDesc: "登录 Reddit 账号后，即可把你已加入的所有 Subreddit 板块一键批量导入 Sip。",
+    loginBtn: "登录 Reddit",
+    emptyFilter: "没有匹配当前关键词的 Reddit 社区或用户",
+    emptyUsers: "当前账号暂无已关注的 Reddit 用户",
+    emptyTopics: "当前账号暂无已加入的 Reddit 社区",
+    loadErrorPrefix: "读取 Reddit 已加入社区失败",
+    loginReason: "登录 Reddit 后，即可读取并批量导入你已加入的社区板块",
+  },
 };
 
 export interface FollowsDialogProps {
@@ -139,9 +167,13 @@ export function ZhihuFollowsDialog(props: FollowsDialogProps) {
   return <SocialFollowsDialog {...props} platform="zhihu" />;
 }
 
-function SocialFollowsDialog(props: FollowsDialogProps & { platform: "jike" | "weibo" | "zhihu" }) {
+export function RedditFollowsDialog(props: FollowsDialogProps) {
+  return <SocialFollowsDialog {...props} platform="reddit" />;
+}
+
+function SocialFollowsDialog(props: FollowsDialogProps & { platform: FollowsPlatform }) {
   const c = FOLLOWS_COPY[props.platform];
-  const activeTab = signal<"users" | "topics">("users");
+  const activeTab = signal<"users" | "topics">(c.defaultTab ?? "users");
   const filterQuery = signal("");
   const loading = signal(false);
   let loadInFlight = false;
@@ -176,7 +208,9 @@ function SocialFollowsDialog(props: FollowsDialogProps & { platform: "jike" | "w
           ? await sipApi.getWeiboFollowing({ refresh })
           : props.platform === "zhihu"
             ? await sipApi.getZhihuFollowing({ refresh })
-            : await sipApi.getJikeFollowing({ refresh });
+            : props.platform === "reddit"
+              ? await sipApi.getRedditFollowing({ refresh })
+              : await sipApi.getJikeFollowing({ refresh });
       payload.set(res);
       if (refresh) {
         selectedUrls.set(new Set());

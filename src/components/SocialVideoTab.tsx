@@ -14,9 +14,10 @@ import { Download, Ellipsis, Ico, Play, Plus, RefreshCw, Search, Trash2, Tv } fr
 import { PlatformIcon } from "./PlatformIcon";
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
+import { openTedLogin, refreshTedAuthStatus, tedAuth } from "./TedLoginDialog";
 import { windowsYouTube, openWindowsChannels, openWindowsYouTubeLogout, openYouTubeLogin, refreshYouTubeAuthStatus, youtubeSignedIn } from "./YouTubeLoginDialog";
 
-export type ManagedVideoPlatform = "youtube" | "bilibili";
+export type ManagedVideoPlatform = "youtube" | "bilibili" | "ted";
 
 interface ImportAccountItem {
   id: string;
@@ -66,17 +67,25 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
   effect(() => {
     if (youtubeSignedIn() === null) void refreshYouTubeAuthStatus();
     if (bilibiliAuth() === null) void refreshBilibiliAuthStatus();
+    if (tedAuth() === null) void refreshTedAuthStatus();
   });
 
   const isYt = () => props.platform === "youtube";
+  const isTed = () => props.platform === "ted";
   const isConnected = () =>
-    isYt() ? Boolean(youtubeSignedIn()) : Boolean(bilibiliAuth()?.signedIn);
+    isYt()
+      ? Boolean(youtubeSignedIn())
+      : isTed()
+        ? Boolean(tedAuth()?.signedIn)
+        : Boolean(bilibiliAuth()?.signedIn);
 
   const platformShows = () =>
     mediaShows().filter((s) =>
       isYt()
         ? s.kind === "youtube" || s.feedUrl.toLowerCase().includes("youtube.com")
-        : s.kind === "bilibili" || s.feedUrl.toLowerCase().includes("bilibili.com")
+        : isTed()
+          ? s.kind === "ted" || s.feedUrl.toLowerCase().includes("ted.com")
+          : s.kind === "bilibili" || s.feedUrl.toLowerCase().includes("bilibili.com")
     );
 
   const filteredShows = () => {
@@ -93,6 +102,8 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
   function handleOpenLogin() {
     if (isYt()) {
       openYouTubeLogin(() => void refreshYouTubeAuthStatus());
+    } else if (isTed()) {
+      openTedLogin(() => void refreshTedAuthStatus());
     } else {
       openBilibiliLogin(() => void refreshBilibiliAuthStatus());
     }
@@ -107,6 +118,10 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
         await sipApi.youtubeSignOut();
         youtubeSignedIn.set(false);
         notify("已退出 YouTube 登录态");
+      } else if (isTed()) {
+        await sipApi.tedSignOut();
+        tedAuth.set({ signedIn: false, supported: true });
+        notify("已退出 TED 登录态（不影响 Google / YouTube 会话）");
       } else {
         await sipApi.bilibiliSignOut();
         bilibiliAuth.set({ signedIn: false });
@@ -191,6 +206,8 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
     if (!isConnected()) {
       if (isYt()) {
         openYouTubeLogin(() => void openImportModal());
+      } else if (isTed()) {
+        openTedLogin(() => void openImportModal());
       } else {
         openBilibiliLogin(() => void openImportModal());
       }
@@ -219,6 +236,21 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
       if (isYt()) {
         const res = await sipApi.youtubeSubscriptions();
         importItems.set(res.items as ImportAccountItem[]);
+        importTotal.set(res.total);
+        importHasMore.set(false);
+      } else if (isTed()) {
+        const res = await sipApi.tedMyList();
+        importItems.set(
+          res.items.map((it) => ({
+            id: it.id,
+            title: it.title,
+            author: it.author,
+            cover: it.cover,
+            feedUrl: it.feedUrl,
+            source: "ted" as const,
+            subscribed: it.subscribed,
+          }))
+        );
         importTotal.set(res.total);
         importHasMore.set(false);
       } else {
@@ -309,14 +341,14 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
           <View class="flex-row items-center gap-3 flex-1 min-w-0">
             <If
               when={isYt()}
-              else={<PlatformIcon platform="bilibili" size={30} variant="badge" />}
+              else={<PlatformIcon platform={isTed() ? "ted" : "bilibili"} size={30} variant="badge" />}
             >
               <YouTubeBrandIcon size={30} />
             </If>
             <View class="flex-1 min-w-0 gap-0.5">
               <View class="flex-row items-center gap-2">
                 <Text class="text-[14px] font-semibold text-foreground">
-                  {isYt() ? "YouTube 账号" : "B 站账号"}
+                  {isYt() ? "YouTube 账号" : isTed() ? "TED 账号" : "B 站账号"}
                 </Text>
                 <If
                   when={isConnected()}
@@ -331,7 +363,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
                   <View class="flex-row items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5">
                     <View class="rounded-full bg-emerald-500" style={{ width: 6, height: 6 }} />
                     <Text class="text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                      {!isYt() && bilibiliAuth()?.uname
+                      {!isYt() && !isTed() && bilibiliAuth()?.uname
                         ? `已连接 · ${bilibiliAuth()?.uname}`
                         : "已连接"}
                     </Text>
@@ -341,7 +373,9 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
               <Text class="text-[12px] text-muted-foreground">
                 {isYt()
                   ? windowsYouTube ? "确认网页登录后，点击「导入订阅」选择频道。登录不会自动添加频道。" : "登录后可一键导入你的 YouTube 订阅频道、搜索频道与单视频，并在代理触发机器人验证时自动复用会话。"
-                  : "扫码登录后可搜索 UP 主与视频、一键导入关注列表，并解锁 B 站高清播放流与官方/AI 字幕精读。"}
+                  : isTed()
+                    ? "支持 Google / Apple 或邮箱登录 TED，一键导入我的片单；所有公开 TED 演讲均自带官方英中双语字幕，免登录即可搜索与精听。"
+                    : "扫码登录后可搜索 UP 主与视频、一键导入关注列表，并解锁 B 站高清播放流与官方/AI 字幕精读。"}
               </Text>
             </View>
           </View>
@@ -354,7 +388,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
                   testID={`social-${props.platform}-login-btn`}
                   size="sm"
                   variant="primary"
-                  label={isYt() ? windowsYouTube ? "检测 / 登录 YouTube" : "登录 YouTube" : "扫码登录 B 站"}
+                  label={isYt() ? windowsYouTube ? "检测 / 登录 YouTube" : "登录 YouTube" : isTed() ? "登录 TED（支持 Google）" : "扫码登录 B 站"}
                   onPress={handleOpenLogin}
                 />
               }
@@ -364,7 +398,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
                 size="sm"
                 variant="secondary"
                 icon={Download}
-                label={isYt() ? "导入订阅" : "导入关注"}
+                label={isYt() ? "导入订阅" : isTed() ? "导入我的片单" : "导入关注"}
                 onPress={() => void openImportModal()}
               />
               <View
@@ -385,7 +419,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
         <View class="flex-row items-center justify-between gap-2">
           <View class="flex-row items-center gap-2">
             <Text class="text-[14px] font-semibold text-foreground">
-              {isYt() ? "已订阅的 YouTube 频道" : "已订阅的 B 站 UP 主"}
+              {isYt() ? "已订阅的 YouTube 频道" : isTed() ? "已订阅的 TED 主题" : "已订阅的 B 站 UP 主"}
             </Text>
             <View class="rounded-full bg-muted px-2 py-0.5">
               <Text class="text-[11px] font-medium text-muted-foreground">
@@ -404,8 +438,10 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
               value={addInput()}
               placeholder={
                 isYt()
-                  ? "粘贴 YouTube 频道链接或单条视频链接，如 https://www.youtube.com/@lexfridman"
-                  : "粘贴 B 站 UP 主主页链接或 BV 视频链接，如 https://space.bilibili.com/946974"
+                  ? "粘贴 YouTube 频道或视频链接…"
+                  : isTed()
+                    ? "粘贴 TED 演讲或主题链接…"
+                    : "粘贴 B 站 UP 主或 BV 视频链接…"
               }
               onChange={(e) => addInput.set(e.value)}
               onSubmit={() => void handleQuickAdd()}
@@ -428,7 +464,7 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
             <Ico icon={Search} size={13} class="text-muted-foreground" />
             <Input
               value={filter()}
-              placeholder={isYt() ? "筛选已订阅频道…" : "筛选已订阅 UP 主…"}
+              placeholder={isYt() ? "筛选已订阅频道…" : isTed() ? "筛选已订阅 TED 主题…" : "筛选已订阅 UP 主…"}
               onChange={(e) => filter.set(e.value)}
               class="flex-1 text-[12px] text-foreground"
             />
@@ -527,11 +563,21 @@ export function SocialVideoTab(props: { platform: ManagedVideoPlatform }) {
             onClose={() => {
               if (!importBusy()) importOpen.set(false);
             }}
-            title={isYt() ? "导入我的 YouTube 订阅" : "导入我的 B 站关注"}
+            title={
+              isYt()
+                ? "导入我的 YouTube 订阅"
+                : isTed()
+                  ? "导入我的 TED 片单"
+                  : "导入我的 B 站关注"
+            }
             subtitle={
               importTotal() > 0
-                ? `共检测到 ${importTotal()} 个账号，勾选后批量订阅到 Sip 视听库`
-                : "勾选你想在 Sip 里追更与字幕精读的创作者"
+                ? isTed()
+                  ? `共检测到 ${importTotal()} 条片单演讲，勾选后批量导入 Sip 视听库`
+                  : `共检测到 ${importTotal()} 个账号，勾选后批量订阅到 Sip 视听库`
+                : isTed()
+                  ? "勾选你想导入 Sip 视听库精听的 TED 演讲（自带官方英中双语字幕）"
+                  : "勾选你想在 Sip 里追更与字幕精读的创作者"
             }
             footerLeft={
               <View class="flex-row items-center gap-2">

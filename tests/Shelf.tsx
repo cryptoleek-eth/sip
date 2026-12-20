@@ -1,9 +1,12 @@
 /**
  * [INPUT]: BookshelfView、应用存储与本地合成书籍。
- * [OUTPUT]: 为书架测试挂载窗口，记录首屏实际读取过书名的书籍数。
+ * [OUTPUT]: 模拟书源延迟、空结果与失败。为书架测试挂载窗口，记录首屏实际读取过书名的书籍数。
  * [POS]: 只在测试入口替换发现、微信读书、单书策略和存储请求，生产入口不导入它。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+// 原生测试入口固定加载首次体验模块，避免动态分包回引入口。
+import "../src/store/firstTouch";
+import "../src/store/briefingVideo";
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { BookshelfView } from "../src/components/BookshelfView";
@@ -70,9 +73,23 @@ books.set(
 let loads = 0;
 let visits = 0;
 sipApi.hackerbooksFetch = async (kind) => ({
-  data: kind === "books" ? [{ id: "OL1W", t: "静态书目 " + ++loads, q: 1, a: [] }] : [],
+  data: kind === "books" ? [
+    { id: "OL1W", t: "静态书目 " + ++loads, q: 1, a: [] },
+    { id: "OL2W", t: "未评分新书", a: ["New Author"] },
+  ] : [],
 });
 sipApi.hackerbooksLists = async () => ({ want: ++visits > 1 ? ["OL1W"] : [], read: [] });
+// 让旧词比新词晚到，复现连续换词和跨书源返回。
+async function searchBooks(query: string) {
+  if (query === "slow") await new Promise<void>((resolve) => setTimeout(resolve, 1800));
+  if (query === "offline") throw new Error("离线");
+  return { results: query === "none" ? [] : [
+    { id: query, title: "书目 " + query, author: "作者", format: "epub", coverUrl: "", pageUrl: "" },
+  ] };
+}
+sipApi.gutenbergSearch = searchBooks;
+sipApi.qiaomuEbookStatus = async () => ({ activated: true });
+sipApi.qiaomuEbookSearch = searchBooks;
 sipApi.setWeReadMode=async(id,mode)=>{
   const bookModes={...weReadStatus()?.bookModes};
   if(mode==="active")delete bookModes[id];

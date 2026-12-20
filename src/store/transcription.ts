@@ -22,6 +22,19 @@ export function recognition(settings:UnifiedSettings|null, override?:string) {
   const local = preferred?.installed ? preferred : candidates.find(m=>m.installed) ?? preferred ?? candidates[0];
   const model = local?.id || "qwen3-asr";
   const language = typeof prefs?.asrLanguage==="string" && prefs.asrLanguage.trim()?prefs.asrLanguage.trim():"auto";
-  const label=cloud ? "云端 · "+cloud.name : "本机 · "+(local?.name || "Qwen3-ASR").replace("（推荐）","");
-  return {engine,model,language,label,unavailable:requested!=="local" && !cloud,installed:!!local?.installed};
+  const cleanName = (s: string) => s.replace(/（[^）]*推荐[^）]*）/g, "").replace(/\s+/g, " ").trim();
+  const localName = cleanName(local?.name || "Qwen3-ASR");
+  const shortLabel = cloud ? cleanName(cloud.name) : localName;
+  const label = cloud ? "云端 · " + shortLabel : "本机 · " + localName;
+  const requestedName = preset ? cleanName(preset.name) : requested === "local" ? localName : requested;
+  return {
+    engine,
+    model,
+    language,
+    label,
+    shortLabel,
+    requestedName,
+    unavailable: requested !== "local" && !cloud,
+    installed: !!local?.installed,
+  };
 }

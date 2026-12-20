@@ -1,11 +1,11 @@
 /**
  * [INPUT]: SIP_ACCENT 提供品牌橙。depends on nsh primitives (cleanup, computed, signal, Text, View), Clipboard from "nsh", Icons, SipSpinner, appStore.notify
- * [OUTPUT]: exports AiThinkingPill, AiQuestionNavRail, classifyRhythmStep, AiAnswerActionBar, AiSourceStack, AiComposerModeBar, AiFollowUpChips, parseImageCommand, detectImageIntent, extractAnswerSources, buildDiagramPromptFromAnswer
+ * [OUTPUT]: 视频模式从伴读输入框打开语言、联网和制作选项。exports AiThinkingPill, AiQuestionNavRail, createChatAutoScroll, classifyRhythmStep, AiAnswerActionBar, AiSourceStack, AiComposerModeBar, AiFollowUpChips, parseImageCommand, detectImageIntent, extractAnswerSources, buildDiagramPromptFromAnswer
  * [POS]: Shared Designme.dev-inspired conversational AI primitives reused across ArticleReader, MediaCompanionPanel, and BookReaderInspector
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { SIP_ACCENT } from "../utils/tokens";
-import { cleanup, Clipboard, computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, keymap, Scroll, signal, Text, View, type ScrollEvent, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { escapeDismissTick, notify } from "../store/appStore";
 import {
@@ -33,6 +33,7 @@ import { Popup, popupAnchor } from "./Popup";
 import { QuickPromptsPopover } from "./QuickPromptsPopover";
 import { SipSpinner } from "./SipArt";
 import { SipTooltip } from "./SipTooltip";
+import { summarizeBuiltInPrompt } from "./AiUserMessageBubble";
 import {
   extractImageRatioFromText,
   IMAGE_ASPECT_RATIOS,
@@ -203,10 +204,107 @@ export function enrichImagePromptWithContext(
   return parts.join("\n\n");
 }
 
-/** Extract markdown links or timestamp references from an answer for the collapsible SourceStack pill. */
-export function extractAnswerSources(markdown: string): AiSourceRef[] {
+export interface VerifiedSourceAnchor {
+  key: string;
+  page?: number | null;
+  label?: string | null;
+  quote: string;
+}
+
+/**
+ * Split `<think>...</think>` reasoning trace from visible answer markdown (works during streaming too).
+ * Copying/saving notes should always use `body` so internal reasoning never pollutes notes.
+ */
+export function splitThinkingAndBody(raw: string): {
+  thinking: string;
+  body: string;
+  thinkingActive: boolean;
+} {
+  if (!raw) return { thinking: "", body: "", thinkingActive: false };
+  const openIdx = raw.indexOf("<think>");
+  if (openIdx === -1) return { thinking: "", body: raw, thinkingActive: false };
+  const closeIdx = raw.indexOf("</think>", openIdx + 7);
+  if (closeIdx === -1) {
+    return {
+      thinking: raw.slice(openIdx + 7).trim(),
+      body: raw.slice(0, openIdx).trim(),
+      thinkingActive: true,
+    };
+  }
+  const thinking = raw.slice(openIdx + 7, closeIdx).trim();
+  const body = (raw.slice(0, openIdx) + raw.slice(closeIdx + 8)).trim();
+  return { thinking, body, thinkingActive: false };
+}
+
+/** Client-side mirror of book_ai.rs `build_grounded_context` for live streaming `[S1]` clickable citations. */
+export function buildClientGroundedSources(
+  rawContext: string,
+  defaultPage?: number | null
+): VerifiedSourceAnchor[] {
+  const trimmed = (rawContext || "").trim();
+  if (!trimmed) return [];
+  const out: VerifiedSourceAnchor[] = [];
+  let curPage: number | null = defaultPage ?? null;
+  for (const rawBlock of trimmed.split("\n\n")) {
+    const block = rawBlock.trim();
+    if (!block) continue;
+    const firstLine = block.split("\n")[0]?.trim() || "";
+    const zhMatch = /第\s*(\d+)\s*页/.exec(firstLine);
+    const enMatch = /^\[?Page\s+(\d+)/i.exec(firstLine);
+    let body = block;
+    if (zhMatch) {
+      curPage = Number(zhMatch[1]);
+      body = block.split("\n").slice(1).join("\n").trim();
+      if (!body) continue;
+    } else if (enMatch) {
+      curPage = Number(enMatch[1]);
+      body = block.split("\n").slice(1).join("\n").trim();
+      if (!body) continue;
+    }
+    const key = `S${out.length + 1}`;
+    out.push({
+      key,
+      page: curPage,
+      label: curPage ? `第 ${curPage} 页` : null,
+      quote: body.slice(0, 180),
+    });
+    if (out.length >= 48) break;
+  }
+  return out;
+}
+
+/** Extract markdown links and verified `[S1]` source citations from an answer for the collapsible SourceStack pill. */
+export function extractAnswerSources(
+  markdown: string,
+  verifiedSources?: VerifiedSourceAnchor[]
+): AiSourceRef[] {
   const out: AiSourceRef[] = [];
   const seen = new Set<string>();
+
+  // 1. Verified `[S1]` source citations (anti-hallucination: only keys present in verifiedSources are clickable)
+  if (verifiedSources && verifiedSources.length > 0) {
+    const byKey = new Map(verifiedSources.map((s) => [s.key, s]));
+    const citeRe = /\[(S\d{1,2})\]/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = citeRe.exec(markdown)) !== null) {
+      const key = cm[1]!;
+      const hit = byKey.get(key);
+      if (!hit || seen.has(`cite:${key}`)) continue;
+      seen.add(`cite:${key}`);
+      const preview = hit.quote.replace(/\s+/g, " ").slice(0, 42);
+      const label = hit.label ? `[${key}] ${hit.label} · ${preview}` : `[${key}] ${preview}`;
+      const target = JSON.stringify({
+        kind: "book-citation",
+        key,
+        page: hit.page ?? undefined,
+        quote: hit.quote,
+      });
+      out.push({ id: `cite-${key}`, label, target });
+      if (out.length >= 12) break;
+    }
+  }
+
+  // 2. Standard markdown links
   const linkRe = /\[([^\]]{1,48})\]\(([^)\s]+)\)/g;
   let m: RegExpExecArray | null;
   while ((m = linkRe.exec(markdown)) !== null) {
@@ -219,7 +317,7 @@ export function extractAnswerSources(markdown: string): AiSourceRef[] {
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ id: `src-${out.length + 1}`, label, target });
-    if (out.length >= 8) break;
+    if (out.length >= 12) break;
   }
   return out;
 }
@@ -365,7 +463,9 @@ export function AiQuestionNavRail(props: {
             {(item, pos) => {
               const active = () => props.activeIndex?.() === item().index;
               const preview = () => {
-                const clean = item().label.replace(/\s+/g, " ").trim();
+                const raw = item().label;
+                const preset = summarizeBuiltInPrompt(raw);
+                const clean = (preset ? preset.label : raw).replace(/\s+/g, " ").trim();
                 return clean.length > 42 ? `${clean.slice(0, 42)}…` : clean;
               };
               return (
@@ -395,6 +495,134 @@ export function AiQuestionNavRail(props: {
             }}
           </Each>
         </Scroll>
+      </View>
+    </If>
+  );
+}
+
+export interface ChatAutoScrollController {
+  bottomRef: (r: ViewRef | null) => void;
+  onScroll: (e: ScrollEvent) => void;
+  onScrollDragStart: () => void;
+  scrollToBottom: (animated?: boolean, settle?: boolean) => void;
+  followIfPinned: (animated?: boolean) => void;
+  pauseForJump: () => void;
+  dispose: () => void;
+}
+
+/**
+ * Keeps an AI chat `<Scroll>` pinned to its latest message at the bottom when
+ * opening the drawer, switching sessions, asking about a selection, or streaming,
+ * while immediately yielding control when the user scrolls up or jumps via Q1..Qn.
+ */
+export function createChatAutoScroll(): ChatAutoScrollController {
+  let bottomEl: ViewRef | null = null;
+  let settleTimer1: ReturnType<typeof setTimeout> | null = null;
+  let settleTimer2: ReturnType<typeof setTimeout> | null = null;
+  let pinned = true;
+  let ignoreScrollUntil = 0;
+
+  function clearTimers() {
+    if (settleTimer1) {
+      clearTimeout(settleTimer1);
+      settleTimer1 = null;
+    }
+    if (settleTimer2) {
+      clearTimeout(settleTimer2);
+      settleTimer2 = null;
+    }
+  }
+
+  function revealBottom(animated: boolean) {
+    if (!bottomEl) return;
+    ignoreScrollUntil = Date.now() + (animated ? 220 : 120);
+    bottomEl.reveal({ vertical: "end", animated });
+  }
+
+  function scrollToBottom(animated = false, settle = false) {
+    pinned = true;
+    clearTimers();
+    revealBottom(animated);
+    if (settle) {
+      settleTimer1 = setTimeout(() => {
+        settleTimer1 = null;
+        if (pinned) revealBottom(false);
+      }, 90);
+      settleTimer2 = setTimeout(() => {
+        settleTimer2 = null;
+        if (pinned) revealBottom(false);
+      }, 240);
+    }
+  }
+
+  return {
+    bottomRef(r) {
+      bottomEl = r;
+      if (r) scrollToBottom(false, true);
+    },
+    onScroll(e) {
+      if (Date.now() < ignoreScrollUntil) return;
+      const dist = e.contentSize.height - (e.offset.y + e.size.height);
+      pinned = dist <= 72;
+    },
+    onScrollDragStart() {
+      clearTimers();
+      ignoreScrollUntil = 0;
+    },
+    scrollToBottom,
+    followIfPinned(animated = false) {
+      if (pinned) revealBottom(animated);
+    },
+    pauseForJump() {
+      pinned = false;
+      clearTimers();
+    },
+    dispose() {
+      clearTimers();
+      bottomEl = null;
+    },
+  };
+}
+
+/** Collapsible Trace panel for `<think>` reasoning process (expanded while thinking, auto-folded once answer lands). */
+export function AiReasoningTrace(props: {
+  thinking: () => string;
+  active?: () => boolean;
+}) {
+  const manualToggle = signal<boolean | null>(null);
+  const isOpen = () => {
+    const manual = manualToggle();
+    if (manual !== null) return manual;
+    return Boolean(props.active?.());
+  };
+  return (
+    <If when={props.thinking().length > 0}>
+      <View class="gap-1 pb-1">
+        <View
+          onPress={() => manualToggle.set(!isOpen())}
+          role="button"
+          style={{ cursor: "pointer" }}
+          class="self-start flex-row items-center gap-1.5 rounded-full border border-border bg-sidebar hover:bg-accent px-2.5 py-0.5 active:opacity-75"
+        >
+          <Ico icon={Layers} size={10} class="text-muted-foreground" />
+          <Text class="text-[10.5px] font-medium text-muted-foreground">
+            {props.active?.()
+              ? `正在推理… · ${props.thinking().length} 字`
+              : `推理过程 · ${props.thinking().length} 字`}
+          </Text>
+          <Ico
+            icon={isOpen() ? ChevronUp : ChevronDown}
+            size={10}
+            class="text-muted-foreground"
+          />
+        </View>
+        <If when={isOpen()}>
+          <View class="rounded-xl border border-border bg-sidebar p-2.5">
+            <Text class="text-[11.5px] leading-[18px] text-muted-foreground">
+              {props.thinking()}
+            </Text>
+          </View>
+        </If>
       </View>
     </If>
   );
@@ -1080,7 +1308,7 @@ export function AiUnifiedComposer(props: {
                       : "text-[10px] text-muted-foreground"
                   }
                 >
-                  比例 / 声音 / 字幕
+                  制片配置
                 </Text>
               </View>
             </If>
@@ -1095,7 +1323,7 @@ export function AiUnifiedComposer(props: {
               props.mode() === "draw"
                 ? "描述想生成的图解、概念图或配图…"
                 : props.mode() === "video"
-                  ? "输入想做成讲解视频的主题或角度（回车即生成 MP4）…"
+                  ? "输入讲解主题，回车生成视频…"
                   : props.placeholder()
             }
             onChange={(e) => {

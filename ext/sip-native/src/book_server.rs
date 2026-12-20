@@ -187,6 +187,13 @@ pub(crate) fn allowed_proxy_referer(url: &str) -> Option<&'static str> {
     {
         return Some("https://www.xiaohongshu.com/");
     }
+    // Keep TED media/thumbnail domains before generic CDN rules (e.g. akamaized.net for Bilibili).
+    if ["ted.com", "tedcdn.com", "talkstar-assets.s3.amazonaws.com"]
+        .iter()
+        .any(|d| host_matches(&host, d))
+    {
+        return Some("https://www.ted.com/");
+    }
     if [
         "bilivideo.com",
         "bilivideo.cn",
@@ -1215,6 +1222,18 @@ mod tests {
         assert_eq!(
             allowed_proxy_referer("https://upos-sz-mirror.bilivideo.com/upgcxcode/1.mp4"),
             Some("https://www.bilibili.com/")
+        );
+        assert_eq!(
+            allowed_proxy_referer("https://hls.ted.com/project_masters/1253/manifest.m3u8"),
+            Some("https://www.ted.com/")
+        );
+        assert_eq!(
+            allowed_proxy_referer("https://py.tedcdn.com/consus/projects/demo-1200k.mp4"),
+            Some("https://www.ted.com/")
+        );
+        assert_eq!(
+            allowed_proxy_referer("https://pi.tedcdn.com/r/talkstar-assets.s3.amazonaws.com/thumb.jpg"),
+            Some("https://www.ted.com/")
         );
         assert_eq!(
             allowed_proxy_referer("https://scontent.cdninstagram.com/v/t50/video.mp4"),

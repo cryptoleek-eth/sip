@@ -72,7 +72,7 @@ fn is_cjk(c: char) -> bool {
 }
 
 /// Fast bilingual tokenizer: lowercase ASCII words + CJK character bigrams.
-fn tokenize(text: &str) -> HashMap<String, f64> {
+pub(crate) fn tokenize(text: &str) -> HashMap<String, f64> {
     let mut counts: HashMap<String, f64> = HashMap::new();
     let stop_en: HashSet<&str> = STOP_EN.iter().copied().collect();
     let stop_zh: HashSet<&str> = STOP_ZH.iter().copied().collect();
@@ -133,7 +133,7 @@ fn tokenize(text: &str) -> HashMap<String, f64> {
     counts
 }
 
-fn cosine_sim(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
+pub(crate) fn cosine_sim(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
@@ -156,7 +156,7 @@ fn cosine_sim(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
     }
 }
 
-fn event_strength(event_type: &str, value: f64) -> f64 {
+pub(crate) fn event_strength(event_type: &str, value: f64) -> f64 {
     match event_type {
         "highlight" => 3.0,
         "bookmark" => 2.2,

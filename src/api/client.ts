@@ -1,9 +1,11 @@
 /**
- * [INPUT]: depends on SipEngine from "sip-native" and domain interfaces from ../types
- * [OUTPUT]: `generateXhsSlides`/`generateArticleXhsSlides`/`generateBookXhsSlides` 支持 `streamKey` 流式进度/取消与 `aiWarning` 诊断回传；新增 getSettingsWriteEpoch/bumpSettingsWriteEpoch 拦截 saveSettings 写入代次以防止慢返回读取覆盖最新设置；新增 listSystemFonts 与 deleteBookFont 字体接口（importBookFont 支持 applyToBook）。study 按单集连接原生精听操作。按快照标识恢复上一版单集。缓存分类清理与单集识别控制。文章列表（`listArticles`）与节目接口均提供 `offset` 偏移量与 `hasMore` 后续页标识，个人源与动态源刷新直接返回 `personalFeeds`。 独立保存 Cohere 选择。分组移动/拖拽排序与订阅桶排序（`reorderFolders`/`saveSubscriptionOrder`）返回保存后的顺序。新增 translateBilingualParagraphs 批量双语对照翻译、hydrateWeiboArticle 微博长文按需水合、restorePersonalFeeds 与 batchMarkSourcesRead 订阅批量整理接口。exports typed async sipApi methods covering local folders, Bootstrap, walk preview translation, RSS, Discovery, Media/ASR, Knowledge Highlights, WeRead book modes and chapters, poster preview and save, 选文翻译、查词、生词出处与复习、设置
+ * [INPUT]: 用 videoArtifacts 的任务和作品类型约束视频接口。depends on SipEngine from "sip-native" and domain interfaces from ../types
+ * [OUTPUT]: batchMarkArticlesRead 按文章 ID 标记列表已读。getArticle 允许预取时关闭已读写入。`generateXhsSlides`/`generateArticleXhsSlides`/`generateBookXhsSlides` 支持 `streamKey` 流式进度/取消与 `aiWarning` 诊断回传；新增 getSettingsWriteEpoch/bumpSettingsWriteEpoch 拦截 saveSettings 写入代次以防止慢返回读取覆盖最新设置；新增 listSystemFonts 与 deleteBookFont 字体接口（importBookFont 支持 applyToBook）。study 按单集连接原生精听操作。按快照标识恢复上一版单集。缓存分类清理与单集识别控制。文章列表（`listArticles`）与节目接口均提供 `offset` 偏移量与 `hasMore` 后续页标识，个人源与动态源刷新直接返回 `personalFeeds`。 独立保存 Cohere 选择。分组移动/拖拽排序与订阅桶排序（`reorderFolders`/`saveSubscriptionOrder`）返回保存后的顺序。新增 translateBilingualParagraphs 批量双语对照翻译、hydrateWeiboArticle 微博长文按需水合、restorePersonalFeeds 与 batchMarkSourcesRead 订阅批量整理接口。exports typed async sipApi methods covering local folders, Bootstrap, walk preview translation, RSS, Discovery, Media/ASR, Knowledge Highlights, WeRead book modes and chapters, poster preview and save, 选文翻译、查词、生词出处与复习、设置
  * [POS]: Single IPC gateway between TSX store/components and the Rust ext/sip-native engine
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+import type { AiVideoArtifactData, VideoAction, VideoGenOptions, ResearchMode } from "../utils/videoArtifacts";
+import type { VideoSource } from "../utils/videoSource";
 import { SipEngine } from "sip-native";
 import type {
   ActivityHistoryRecord,
@@ -29,6 +31,7 @@ import type {
   CalibreBookItem,
   ChatTurn,
   CustomFontEntry,
+  DiagnosticsReport,
   DiscoveryItem,
   DiscoveredVault,
   EpisodeDetail,
@@ -55,6 +58,9 @@ import type {
   QiaomuEbookCandidate,
   QiaomuSource,
   DailyBriefingPayload,
+  BriefingPrewarmedAssets,
+  BriefingVideoState,
+  StartBriefingVideoParams,
   RecommendFeedPayload,
   RemoteModelInfo,
   RssArticle,
@@ -63,8 +69,10 @@ import type {
   WordMemoryTipsResult,
   RssPreviewResult,
   SocialConfigStatus,
+  SocialContentItem,
   SocialPreviewResult,
   SocialSearchPerson,
+  StarterPack,
   StatsOverviewPayload,
   StatsRange,
   SystemFontEntry,
@@ -130,6 +138,13 @@ async function rpc<T>(route: string, body: Record<string, unknown> = {}): Promis
   }
 }
 
+interface BatchReadResult {
+  count: number;
+  personalFeeds: PersonalFeed[];
+  obsidianSources?: ObsidianSource[];
+  qiaomuSources?: QiaomuSource[];
+}
+
 export const sipApi = {
   study: <T>(id:string,action:string,params:Record<string,unknown>={})=>rpc<T>("/media/study",{...params,id,action}),
   readingCache: (clear?: "images"|"books") => rpc<{images:number;books:number}>("/cache",{clear}),
@@ -142,6 +157,7 @@ export const sipApi = {
       folders?: string[];
       showGroups?: Record<string, string>;
       shows: MediaShow[];
+      mediaCollections?: { linkCount: number; localCount: number };
       settings: UnifiedSettings;
       books?: BookItem[];
       bookAppearance?: BookAppearance;
@@ -168,8 +184,17 @@ export const sipApi = {
       record as unknown as Record<string, unknown>
     ),
 
-  clearCompletedActivityHistory: () =>
-    rpc<{ ok: boolean; deleted?: number }>("/activity/clear-completed"),
+  clearCompletedActivityHistory: (scope?: "all" | "tasks") =>
+    rpc<{ ok: boolean; deleted?: number }>(
+      "/activity/clear-completed",
+      scope ? { scope } : {}
+    ),
+
+  dismissActivityHistory: (id: string) =>
+    rpc<{ ok: boolean; deleted?: number }>("/activity/dismiss", { id }),
+
+  exportActivityArtifact: (payload: { path: string; title?: string }) =>
+    rpc<{ ok: boolean; path: string }>("/activity/export-artifact", payload),
 
   rescanActivityHistory: (limit = 100) =>
     rpc<{ added: number; items: ActivityHistoryRecord[] }>("/activity/rescan", {
@@ -181,6 +206,23 @@ export const sipApi = {
       "/activity/open-outputs",
       kind ? { kind } : {}
     ),
+
+  appendChatTurns: (payload: {
+    targetKey: string;
+    turns: Array<{
+      role: "user" | "assistant";
+      content: string;
+      model?: string;
+      createdAt?: number;
+    }>;
+    sessionId?: string;
+  }) =>
+    rpc<{
+      ok: boolean;
+      chat?: Array<{ role: "user" | "assistant"; content: string; model?: string; createdAt?: number }>;
+      session?: BookChatSession;
+      sessions?: BookChatSession[];
+    }>("/chat/append", payload),
 
   readAiStream: (key: string, offset?: number) =>
     rpc<{
@@ -217,12 +259,15 @@ export const sipApi = {
     onlyBookmarked?: boolean;
     onlyUnread?: boolean;
     query?: string;
+    sort?: "latest" | "recommended";
+    sessionId?: string;
+    refreshSeed?: number;
     limit?: number;
     offset?: number;
-  }) => rpc<{ articles: RssArticle[]; hasMore?: boolean }>("/rss/articles", opts),
+  }) => rpc<{ articles: RssArticle[]; hasMore?: boolean; sessionId?: string }>("/rss/articles", opts),
 
-  getArticle: (id: string) =>
-    rpc<{ article: RssArticle; chat?: ChatTurn[] }>("/rss/article", { id }),
+  getArticle: (id: string, { markRead = true } = {}) =>
+    rpc<{ article: RssArticle; chat?: ChatTurn[] }>("/rss/article", { id, markRead }),
 
   setArticleRead: (id: string, read: boolean) => rpc<{ ok: boolean }>("/rss/read", { id, read }),
 
@@ -284,12 +329,10 @@ export const sipApi = {
     ),
 
   batchMarkSourcesRead: (sourceIds: string[]) =>
-    rpc<{
-      count: number;
-      personalFeeds: PersonalFeed[];
-      obsidianSources?: ObsidianSource[];
-      qiaomuSources?: QiaomuSource[];
-    }>("/rss/sources/batch-read", { sourceIds }),
+    rpc<BatchReadResult>("/rss/sources/batch-read", { sourceIds }),
+
+  batchMarkArticlesRead: (articleIds: string[]) =>
+    rpc<BatchReadResult>("/rss/articles/batch-read", { articleIds }),
 
   deletePersonalFeed: (id: string) =>
     rpc<{ personalFeeds: PersonalFeed[] }>("/rss/personal/delete", { id }),
@@ -381,16 +424,67 @@ export const sipApi = {
   previewMedia: (input: string, cachedOnly = false) =>
     rpc<MediaPreviewResult>("/media/preview", { input, cachedOnly }),
 
-  listShows: () => rpc<{ shows: MediaShow[] }>("/media/shows"),
+  listShows: () =>
+    rpc<{ shows: MediaShow[]; collections?: { linkCount: number; localCount: number } }>("/media/shows"),
 
-  listEpisodes: (showId?: string, limit = 80, offset = 0) =>
-    rpc<{ episodes: MediaEpisode[]; hasMore: boolean }>("/media/episodes", { showId, limit, offset }),
+  listEpisodes: (
+    showId?: string,
+    limit = 80,
+    offset = 0,
+    collection?: "link" | "local",
+    platform?: string
+  ) =>
+    rpc<{ episodes: MediaEpisode[]; hasMore: boolean }>("/media/episodes", {
+      showId,
+      limit,
+      offset,
+      ...(collection ? { collection } : {}),
+      ...(platform ? { platform } : {}),
+    }),
+
+  deleteMediaEpisode: (id: string, deleteManagedFile = false) =>
+    rpc<{
+      deleted: boolean;
+      removedFile: boolean;
+      collections?: { linkCount: number; localCount: number };
+    }>("/media/episode/delete", { id, deleteManagedFile }),
+
+  renameMediaEpisode: (id: string, title: string) =>
+    rpc<{ updated: boolean; episode?: MediaEpisode | null }>("/media/episode/rename", { id, title }),
+
+  pickLocalMediaFiles: (multiple = true) =>
+    rpc<{ paths: string[] }>("/media/local/pick", { multiple }),
+
+  importLocalMedia: (paths: string[], mode: "managed" | "reference" = "managed") =>
+    rpc<{
+      imported: Array<{ episode: MediaEpisode; duplicate: boolean }>;
+      skipped: Array<{ path: string; reason: string }>;
+      collections?: { linkCount: number; localCount: number };
+    }>("/media/local/import", { paths, mode }),
+
+  relocateLocalMedia: (id: string, path: string) =>
+    rpc<{ ok: boolean; sourcePath: string }>("/media/local/relocate", { id, path }),
+
+  revealLocalMedia: (id: string) =>
+    rpc<{ ok: boolean; path: string }>("/media/local/reveal", { id }),
+
+  localMediaStats: () =>
+    rpc<{ localEpisodes: number; managedFiles: number; managedBytes: number }>("/media/local/stats"),
 
   subscribeMedia: (input: string) =>
     rpc<{
       added: { show?: MediaShow | null; episode?: MediaEpisode | null };
       shows: MediaShow[];
+      collections?: { linkCount: number; localCount: number };
     }>("/media/subscribe", { input }),
+
+  seedStarterMedia: (force = false) =>
+    rpc<{
+      seeded: boolean;
+      showId: string;
+      episodeId: string;
+      shows: MediaShow[];
+    }>("/media/seed-starter", { force }),
 
   refreshMedia: (showId?: string) => rpc<Record<string, unknown>>("/media/refresh", { showId }),
 
@@ -510,6 +604,92 @@ export const sipApi = {
       page: number;
       hasMore: boolean;
     }>("/media/bilibili/followings", { page, pageSize }),
+
+  tedAuthStatus: () =>
+    rpc<{
+      signedIn: boolean;
+      supported?: boolean;
+      windowOpen?: boolean;
+      userId?: string | null;
+      loginUrl?: string;
+    }>("/media/ted-auth/status"),
+  tedAuthRefresh: () =>
+    rpc<{
+      signedIn: boolean;
+      supported?: boolean;
+      windowOpen?: boolean;
+      userId?: string | null;
+      loginUrl?: string;
+    }>("/media/ted-auth/refresh"),
+  tedSignOut: () =>
+    rpc<{ ok: boolean; signedIn: boolean; clearedCookies?: number }>("/media/ted-auth/sign-out"),
+  tedSearch: (query: string, limit = 12) =>
+    rpc<{
+      results: Array<{
+        kind: "video";
+        id: string;
+        videoId: string;
+        slug: string;
+        title: string;
+        author: string;
+        authorUrl?: string | null;
+        intro?: string;
+        cover?: string | null;
+        feedUrl: string;
+        duration?: number | null;
+        views?: number | null;
+        publishedText?: string;
+        hasSubtitles?: boolean | null;
+        source: "ted";
+        subscribed: boolean;
+      }>;
+    }>("/media/ted/search", { query, limit }),
+  tedBrowse: (topic = "newest", limit = 16) =>
+    rpc<{
+      topic: string;
+      results: Array<{
+        kind: "video";
+        id: string;
+        videoId: string;
+        slug: string;
+        title: string;
+        author: string;
+        authorUrl?: string | null;
+        intro?: string;
+        cover?: string | null;
+        feedUrl: string;
+        duration?: number | null;
+        views?: number | null;
+        publishedText?: string;
+        hasSubtitles?: boolean | null;
+        source: "ted";
+        subscribed: boolean;
+      }>;
+    }>("/media/ted/browse", { topic, limit }),
+  tedMyList: () =>
+    rpc<{
+      items: Array<{
+        id: string;
+        slug: string;
+        title: string;
+        author: string;
+        cover?: string | null;
+        feedUrl: string;
+        source: "ted";
+        subscribed: boolean;
+      }>;
+      total: number;
+      hasMore: boolean;
+    }>("/media/ted/my-list"),
+  tedEnsureLatest: (force = false) =>
+    rpc<{
+      seeded: boolean;
+      alreadySubscribed?: boolean;
+      skipped?: boolean;
+      episodesCount?: number;
+      show?: MediaShow;
+      shows?: MediaShow[];
+    }>("/media/ted/ensure-latest", { force }),
   setBlueskyFilterBypass: (enabled?: boolean) =>
     rpc<{ bypassBlueskyFilter: boolean }>(
       "/labs/bluesky-filter",
@@ -562,8 +742,8 @@ export const sipApi = {
   translateWalk: (payload: { id: string; title?: string; summary?: string }) =>
     rpc<{ title?: string; summary?: string }>("/walk/translate", payload),
 
-  translateTitles: (items: { id: string; text: string }[]) =>
-    rpc<{ titles: Record<string, string> }>("/media/translate-titles", { items }),
+  translateTitles: (items: { id: string; text: string }[], force = false) =>
+    rpc<{ titles: Record<string, string> }>("/media/translate-titles", { items, force }),
 
   generateDeepArticle: (
     id: string,
@@ -587,7 +767,8 @@ export const sipApi = {
     model?: string,
     fast = false,
     cacheOnly = false,
-    streamKey?: string
+    streamKey?: string,
+    targetCount?: number | null
   ) =>
     rpc<{
       slides: {
@@ -605,6 +786,7 @@ export const sipApi = {
       source: string;
       aiWarning?: string | null;
       notGenerated?: boolean;
+      targetCount?: number | null;
       themes: { id: string; name: string; tag: string; bg: string; accent: string; dark: boolean }[];
     }>("/media/xhs-generate", {
       id,
@@ -614,6 +796,7 @@ export const sipApi = {
       fast,
       cacheOnly,
       ...(streamKey ? { streamKey } : {}),
+      ...(targetCount !== undefined ? { targetCount } : {}),
     }),
 
   generateArticleXhsSlides: (
@@ -624,7 +807,8 @@ export const sipApi = {
     fast = false,
     cacheOnly = false,
     article?: RssArticle,
-    streamKey?: string
+    streamKey?: string,
+    targetCount?: number | null
   ) =>
     rpc<{
       slides: {
@@ -642,6 +826,7 @@ export const sipApi = {
       source: string;
       aiWarning?: string | null;
       notGenerated?: boolean;
+      targetCount?: number | null;
       themes: { id: string; name: string; tag: string; bg: string; accent: string; dark: boolean }[];
     }>("/rss/xhs-generate", {
       id,
@@ -652,6 +837,7 @@ export const sipApi = {
       cacheOnly,
       ...(article ? { article } : {}),
       ...(streamKey ? { streamKey } : {}),
+      ...(targetCount !== undefined ? { targetCount } : {}),
     }),
 
   renderXhsSlides: (opts: {
@@ -773,6 +959,27 @@ export const sipApi = {
       elapsedMs: number;
     }>("/ai/image-gen", payload),
 
+  generateAiMemory: (payload: {
+    topics: string[];
+    avoidTopics: string[];
+    replyStyles: string[];
+    languagePrefs: string[];
+    extraNote?: string;
+    existingMarkdown?: string;
+    includeFootprint?: boolean;
+  }) =>
+    rpc<{
+      markdown: string;
+      model: string;
+      usedFootprint: boolean;
+      footprintCounts?: {
+        feeds: number;
+        shows: number;
+        books: number;
+        highlights: number;
+      };
+    }>("/ai/memory-generate", payload),
+
   fetchImageModels: (payload: {
     providerId: string;
     baseUrl?: string;
@@ -784,29 +991,18 @@ export const sipApi = {
       count?: number;
     }>("/ai/image-models", payload),
 
-  startChatVideo: (payload: {
+  startChatVideo: (payload: Partial<VideoGenOptions & VideoSource> & {
     prompt: string;
     title?: string;
-    sourceText?: string;
-    sourceHtml?: string;
     contentKind?: "article" | "media" | "book";
     images?: Array<{ url: string; caption?: string }>;
-    aspectRatio?: string;
-    quality?: string;
-    fps?: number;
-    durationSec?: number;
-    enableTts?: boolean;
-    showSubtitles?: boolean;
-    bilingualSubtitles?: boolean;
-    secondaryLang?: string;
-    creativeHint?: string;
-    enableKeyArt?: boolean;
-    enableVlmCritique?: boolean;
-    mode?: "create" | "restyle" | "refine";
+    useSourceImages?: boolean;
+    researchMode?: ResearchMode;
+    researchQuery?: string;
+    mode?: VideoAction["mode"];
     sourceJobId?: string;
+    sceneIndex?: number;
     refineInstruction?: string;
-    providerId?: string;
-    model?: string;
     ttsVoice?: string;
   }) => rpc<{ jobId: string }>("/ai/video-start", payload),
 
@@ -817,29 +1013,8 @@ export const sipApi = {
       stage: string;
       message: string;
       progress: number;
-      result?: {
-        id: string;
-        title: string;
-        archetype: string;
-        colorMood: string;
-        layoutMetaphor: string;
-        mp4Path: string;
-        mp4Url: string;
-        posterPath: string;
-        posterUrl: string;
-        stageHtmlPath: string;
-        aspectRatio: string;
-        width: number;
-        height: number;
-        fps: number;
-        durationSec: number;
-        hasAudio: boolean;
-        bilingual: boolean;
-        provider: string;
-        model: string;
-        elapsedMs: number;
-        warning?: string | null;
-      } | null;
+      previewPath?: string | null;
+      result?: AiVideoArtifactData | null;
       error?: string | null;
     }>("/ai/video-status", { jobId }),
 
@@ -849,8 +1024,8 @@ export const sipApi = {
   exportChatVideo: (payload: { path: string; title?: string }) =>
     rpc<{ path: string }>("/ai/video-export", payload),
 
-  revealChatVideo: (path: string) =>
-    rpc<{ ok: boolean; path: string }>("/ai/video-reveal", { path }),
+  revealChatVideo: (path: string, showKit = false) =>
+    rpc<{ ok: boolean; path: string }>("/ai/video-reveal", { path, showKit }),
 
   setEpisodeFavorite: (id: string, favorite: boolean) =>
     rpc<{ ok: boolean; isFavorite: boolean }>("/media/favorite", { id, favorite }),
@@ -1177,7 +1352,7 @@ export const sipApi = {
     passage?: string;
     bookTitle?: string;
     target?: string;
-    engine?: "auto" | "microsoft" | "google" | "google2" | "yandex" | "deepl" | "ai";
+    engine?: "auto" | "bilibili" | "microsoft" | "google" | "google2" | "yandex" | "deepl" | "ai";
   }) => rpc<BookLookupResponse>("/books/lookup", payload),
 
   exportBookReadingNote: (id: string) =>
@@ -1191,6 +1366,7 @@ export const sipApi = {
     providerId?: string;
     model?: string;
     streamKey?: string;
+    targetCount?: number | null;
   }) =>
     rpc<{
       slides: { kind: string; kicker: string; title: string; subtitle: string; body: string; bullets: string[]; quote: string; imageUrl?: string }[];
@@ -1198,6 +1374,7 @@ export const sipApi = {
       episodeTitle: string;
       source: string;
       aiWarning?: string | null;
+      targetCount?: number | null;
       themes: { id: string; name: string; accent: string }[];
     }>("/books/xhs-generate", payload),
 
@@ -1433,6 +1610,9 @@ export const sipApi = {
     metaText?: string;
   }) => rpc<{ ok: boolean }>("/recommend/event", payload),
 
+  recordImpressions: (items: Array<{ id: string; sourceId: string }>) =>
+    rpc<{ ok: boolean; count: number }>("/recommend/impressions", { items }),
+
   getDailyBriefing: (params?: { force?: boolean; useAi?: boolean; date?: string }) =>
     rpc<DailyBriefingPayload>("/recommend/daily-briefing", params ?? {}),
 
@@ -1447,6 +1627,38 @@ export const sipApi = {
       dismissedId,
       excludeIds,
     }),
+
+  exportBriefingAudio: (payload: {
+    title: string;
+    date?: string;
+    artist?: string;
+    album?: string;
+    segments: Array<{ path: string; label: string; section: string }>;
+  }) =>
+    rpc<{
+      path: string;
+      fileName: string;
+      bytes: number;
+      durationSec: number;
+      chaptersCount: number;
+      format: string;
+      normalized: boolean;
+    }>("/recommend/briefing/export-audio", payload),
+
+  prewarmBriefingVideoAssets: (params?: { date?: string; force?: boolean }) =>
+    rpc<BriefingPrewarmedAssets>("/recommend/briefing/video-assets", params ?? {}),
+
+  getBriefingVideoState: (date?: string) =>
+    rpc<BriefingVideoState>("/recommend/briefing/video-state", date ? { date } : {}),
+
+  startBriefingVideo: (params: StartBriefingVideoParams) =>
+    rpc<{ jobId: string; date: string }>(
+      "/recommend/briefing/video-start",
+      params as unknown as Record<string, unknown>
+    ),
+
+  exportBriefingVideoCover: (payload: { path: string; title?: string }) =>
+    rpc<{ path: string }>("/recommend/briefing/video-export-cover", payload),
 
   // ── Obsidian Folder Sources & Unified Article Meta ─
   discoverObsidianVaults: () => rpc<{ vaults: DiscoveredVault[] }>("/obsidian/discover"),
@@ -1520,7 +1732,20 @@ export const sipApi = {
     mode?: "highlights" | "full";
   }) => rpc<ObsidianExportResult>("/obsidian/export", payload),
 
-  getObsidianRevision: () => rpc<{ revision: number }>("/obsidian/revision"),
+  getObsidianRevision: () =>
+    rpc<{
+      revision: number;
+      pendingClip?: {
+        sourceId: string;
+        sourceName: string;
+        title: string;
+        articleId?: string | null;
+        imageCount?: number;
+        highlightsImported?: number;
+        openInSip?: boolean;
+        ts?: number;
+      } | null;
+    }>("/obsidian/revision"),
 
   updateArticleMeta: (payload: {
     id: string;
@@ -1581,7 +1806,22 @@ export const sipApi = {
     rpc<ArticleArchiveStatus>("/article/archive/status", { id }),
 
   getAmbientConnections: (params: { articleId?: string; text?: string; limit?: number }) =>
-    rpc<{ connections: AmbientConnection[] }>("/knowledge/ambient", params),
+    rpc<{
+      connections: AmbientConnection[];
+      engine?: "cache" | "ai" | "local";
+      cached?: boolean;
+      aiReady?: boolean;
+    }>("/knowledge/ambient", params),
+
+  refineAmbientConnections: (params: { articleId: string; limit?: number; force?: boolean }) =>
+    rpc<{
+      connections: AmbientConnection[];
+      engine?: "cache" | "ai" | "local";
+      cached?: boolean;
+    }>("/knowledge/ambient/refine", params),
+
+  dismissAmbientConnection: (params: { articleId: string; targetKey: string }) =>
+    rpc<{ ok: boolean }>("/knowledge/ambient/dismiss", params),
 
   hybridSearchKnowledge: (params: { query: string; sourceTypes?: string[]; limit?: number }) =>
     rpc<{ hits: BrainSearchHit[]; total: number }>("/knowledge/search", params),
@@ -1590,6 +1830,14 @@ export const sipApi = {
 
   selfTestMcp: () =>
     rpc<{ ok: boolean; toolsCount: number; status: McpStatusPayload }>("/mcp/self-test"),
+
+  runDiagnostics: () => rpc<DiagnosticsReport>("/diagnostics/run"),
+
+  listCapabilities: () =>
+    rpc<{
+      count: number;
+      capabilities: { name: string; route: string; access: "read" | "write"; description: string }[];
+    }>("/capabilities/list"),
 
   // ── X (Twitter) Bookmarks Sync, Native GraphQL & Bidirectional Delete ─────
   getXStatus: () => rpc<XBookmarksStatus>("/x/status"),
@@ -1677,42 +1925,91 @@ export const sipApi = {
     );
   },
 
-  // ── Social Subscriptions (X / Weibo / Bluesky / Jike / RSSHub) ────────────
+  // ── Social Subscriptions (X / Weibo / Bluesky / Jike / Zhihu / Reddit) ───
   getSocialConfig: () => rpc<SocialConfigStatus>("/social/config"),
 
   saveSocialConfig: (patch: {
     showSocial?: boolean;
-    rsshubBaseUrl?: string;
     weiboCookie?: string;
     twitterApiKey?: string;
     xCookie?: string;
     jikeCookie?: string;
     zhihuCookie?: string;
     xhsCookie?: string;
-    rsshubKey?: string;
+    redditCookie?: string;
+    wechatBridgeBaseUrl?: string;
+    wechatMpCookie?: string;
+    wechatMpToken?: string;
+    wechatDajialaKey?: string;
+    wechatDajialaVerifycode?: string;
     xTimelinePreferOfficialApi?: boolean;
   }) => rpc<SocialConfigStatus>("/social/config/save", patch),
 
   resetSocialCircuit: () => rpc<SocialConfigStatus>("/social/reset-circuit"),
 
-  captureSocialCookie: (platform: "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu") =>
-    rpc<{ captured: boolean; config: SocialConfigStatus }>("/social/capture-cookie", { platform }),
+  captureSocialCookie: (
+    platform: "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | "wechat" | "reddit",
+    token?: string,
+  ) =>
+    rpc<{
+      captured: boolean;
+      config: SocialConfigStatus;
+      supported?: boolean;
+      nativeWindowOpen?: boolean;
+      nativeError?: string | null;
+    }>("/social/capture-cookie", {
+      platform,
+      token,
+    }),
 
-  logoutSocialCookie: (platform: "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu") =>
+  logoutSocialCookie: (platform: "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | "wechat" | "reddit") =>
     rpc<{ ok: boolean; clearedCookies: number; config: SocialConfigStatus }>(
       "/social/logout-cookie",
       { platform }
     ),
 
-  clearSocialWebview: (platform: "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu") =>
+  clearSocialWebview: (platform: "x" | "weibo" | "jike" | "zhihu" | "xiaohongshu" | "wechat" | "reddit") =>
     rpc<{ ok: boolean; clearedCookies: number }>("/social/clear-webview", { platform }),
 
+  openNativeSocialLogin: (url: string, title: string) =>
+    rpc<{ ok: boolean }>("/social/open-native-login", { url, title }),
+
+  closeNativeSocialLogin: () =>
+    rpc<{ ok: boolean }>("/social/close-native-login"),
+
   testSocialConnection: (
-    platform: "weibo" | "x" | "jike" | "zhihu" | "xiaohongshu" | "bluesky" | "reddit" | "github" | "hn" | "v2ex" | "rsshub"
+    platform: "weibo" | "x" | "jike" | "zhihu" | "xiaohongshu" | "wechat" | "wechat_dajiala" | "bluesky" | "reddit" | "github" | "hn" | "v2ex"
   ) =>
     rpc<{ ok: boolean; ms: number; message: string; fetchMode?: string; notice?: string | null }>(
       "/social/test",
       { platform }
+    ),
+
+  searchWechatAccounts: (keyword: string, limit = 5) =>
+    rpc<{
+      accounts: import("../types").WechatSearchAccount[];
+      cached: boolean;
+      remainMoney?: number | null;
+      source?: string;
+    }>("/wechat/search", { keyword, limit }),
+
+  searchWechatArticles: (keyword: string) =>
+    rpc<{
+      articles: import("../types").WechatSearchArticle[];
+      cached: boolean;
+      remainMoney?: number | null;
+    }>("/wechat/search-articles", { keyword }),
+
+  subscribeWechatByName: (opts: {
+    name: string;
+    biz?: string;
+    ghid?: string;
+    avatar?: string | null;
+    group?: string;
+  }) =>
+    rpc<{ feed: PersonalFeed; count: number; personalFeeds: PersonalFeed[] }>(
+      "/wechat/subscribe-by-name",
+      opts,
     ),
 
   searchSocialPeople: (query: string, platform = "all", limit?: number) =>
@@ -1735,6 +2032,16 @@ export const sipApi = {
       limit === undefined ? { query, platform } : { query, platform, limit }
     ),
 
+  getStarterPacks: () => rpc<{ packs: StarterPack[] }>("/social/starter-packs"),
+
+  searchSocialContent: (query: string, platform: string, limit = 16) =>
+    rpc<{
+      platform: string;
+      items: SocialContentItem[];
+      notice?: string | null;
+      supportsContentSearch: boolean;
+    }>("/social/search-content", { query, platform, limit }),
+
   getJikeFollowing: (opts: { query?: string; refresh?: boolean } = {}) =>
     rpc<JikeFollowingResult>("/social/jike-following", opts),
 
@@ -1749,6 +2056,9 @@ export const sipApi = {
 
   getZhihuFollowing: (opts: { query?: string; refresh?: boolean } = {}) =>
     rpc<ZhihuFollowingResult>("/social/zhihu-following", opts),
+
+  getRedditFollowing: (opts: { query?: string; refresh?: boolean } = {}) =>
+    rpc<ZhihuFollowingResult>("/social/reddit-following", opts),
 
   getReadwiseLeaderboard: (
     opts: { mode?: "threads" | "tweets"; query?: string; limit?: number; refresh?: boolean } = {}
@@ -1849,4 +2159,107 @@ export const sipApi = {
 
   exportPdf: (title: string, html: string) =>
     rpc<{ path: string }>("/export/pdf", { title, html }),
+
+  saveAnnotatedPdf: (title: string, base64: string) =>
+    rpc<{ path: string; bytes: number }>("/export/annotated-pdf", { title, base64 }),
+
+  pdfLayoutModelStatus: () =>
+    rpc<{ name: string; installed: boolean; bytes: number; sha256: string; path: string }>(
+      "/pdf/layout-model/status"
+    ),
+
+  pdfLayoutModelEnsure: () =>
+    rpc<{ name: string; installed: boolean; bytes: number; sha256: string; path: string }>(
+      "/pdf/layout-model/ensure"
+    ),
+
+  // ── Article & Media Collection EPUB 3 Studio & Kindle Push ────────────────
+  exportArticlesEpub: (opts: {
+    items?: Array<{ kind: "article" | "episode"; id: string }>;
+    articleIds?: string[];
+    title: string;
+    author?: string;
+    coverTheme?: "paper" | "ink" | "terracotta" | "indigo";
+    contentMode?: "bilingual" | "translation" | "rewrite" | "original";
+    bilingualOrder?: "orig-first" | "zh-first";
+    fetchFulltext?: boolean;
+    includeHighlights?: boolean;
+    includeTranscript?: boolean;
+    addToBookshelf?: boolean;
+    outputDir?: string;
+  }) =>
+    rpc<{
+      ok: boolean;
+      path: string;
+      fileName: string;
+      title: string;
+      author: string;
+      articleCount: number;
+      imageCount: number;
+      bytes: number;
+      bookId?: string | null;
+    }>("/export/articles-epub", opts),
+
+  sendArticlesEpubToKindle: (opts: {
+    epubPath?: string;
+    items?: Array<{ kind: "article" | "episode"; id: string }>;
+    articleIds?: string[];
+    title?: string;
+    author?: string;
+    coverTheme?: "paper" | "ink" | "terracotta" | "indigo";
+    contentMode?: "bilingual" | "translation" | "rewrite" | "original";
+    bilingualOrder?: "orig-first" | "zh-first";
+    fetchFulltext?: boolean;
+    includeHighlights?: boolean;
+    includeTranscript?: boolean;
+  }) =>
+    rpc<{
+      ok: boolean;
+      mode: string;
+      converted: boolean;
+      fileName: string;
+      scanRequested?: boolean;
+      articleCount?: number;
+      bytes?: number;
+    }>("/kindle/send-articles-epub", opts),
+
+  // ── Universal Read-It-Later Importer & Full-Library Sovereign ZIP Export ─
+  previewLibraryImport: (payload: { path?: string; fileName?: string; base64?: string }) =>
+    rpc<{
+      ok: boolean;
+      fileName: string;
+      format: string;
+      formatLabel: string;
+      estimatedArticles: number;
+      estimatedHighlights: number;
+      sampleTitles: string[];
+    }>("/library/import/preview", payload),
+
+  runLibraryImport: (payload: { path?: string; fileName?: string; base64?: string }) =>
+    rpc<{
+      ok: boolean;
+      format: string;
+      formatLabel: string;
+      articlesAdded: number;
+      articlesSkipped: number;
+      highlightsAdded: number;
+      highlightsSkipped: number;
+      matchedBooks: string[];
+      matchedArticles: string[];
+    }>("/library/import/run", payload),
+
+  exportFullLibraryZip: (opts?: { outputDir?: string; includeOfflineHtml?: boolean }) =>
+    rpc<{
+      ok: boolean;
+      path: string;
+      fileName: string;
+      bytes: number;
+      articlesCount: number;
+      highlightsCount: number;
+      booksCount: number;
+      htmlCount: number;
+    }>("/library/export/zip", opts ?? {}),
+
+  revealPath: (path: string) =>
+    rpc<{ ok: boolean; path: string }>("/system/reveal-path", { path }),
 };

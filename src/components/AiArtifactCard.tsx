@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on Clipboard/signal/Text/View from "nsh", TextView from "nsh/base", aiArtifacts (AiArtifact, MindMapNode, splitAiArtifactSegments), appStore (notify, openAiArtifactModal, sipSettings), bookStore (bookAppearance, bookServer), fonts (resolveBookWebFont), tokens (SIP_ACCENT), Icons, SipTooltip, AiChatEmptyIntro (AiStreamCaret)
- * [OUTPUT]: exports AiArtifactCard (inline interactive preview card for mindmap/svg/html artifacts inside AI chat bubbles) and AiArtifactMessage (drop-in Markdown + Artifact renderer for Article, Media, and Book AI Q&A)
+ * [OUTPUT]: 统一转发视频编辑、换画幅、单镜重做与重绘。exports AiArtifactCard (inline interactive preview card for mindmap/svg/html artifacts inside AI chat bubbles) and AiArtifactMessage (drop-in Markdown + Artifact renderer for Article, Media, and Book AI Q&A)
  * [POS]: Shared AI Artifact presentation layer mounted inside all 3 AI chat panels; clicking expand opens global AiArtifactModal
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -21,7 +21,7 @@ import { AiStreamCaret } from "./AiChatEmptyIntro";
 import { AiImageArtifactCard } from "./AiImageArtifactCard";
 import { AiVideoArtifactCard } from "./AiVideoArtifactCard";
 import type { AiImageArtifactData, ImageAspectRatio } from "../utils/imageArtifacts";
-import type { AiVideoArtifactData } from "../utils/videoArtifacts";
+import type { VideoEditHandler } from "../utils/videoArtifacts";
 import {
   Check,
   ChevronDown,
@@ -49,9 +49,7 @@ export interface AiArtifactCardProps {
   artifact: () => AiArtifact;
   onSeekSeconds?: (seconds: number) => void;
   onImagePress?: (event: { image: { src: string } }) => void;
-  onRegenerateVideo?: (prompt: string) => void;
-  onRestyleVideo?: (video: AiVideoArtifactData) => void;
-  onRefineVideo?: (video: AiVideoArtifactData, instruction: string) => void;
+  onEditVideo?: VideoEditHandler;
   onRedrawImage?: (image: AiImageArtifactData, nextRatio: ImageAspectRatio) => void;
   onImageToVideo?: (image: AiImageArtifactData) => void;
 }
@@ -61,9 +59,7 @@ export function AiArtifactCard(props: AiArtifactCardProps) {
     return (
       <AiVideoArtifactCard
         video={() => props.artifact().video!}
-        onRegenerate={props.onRegenerateVideo}
-        onRestyle={props.onRestyleVideo}
-        onRefine={props.onRefineVideo}
+        onEdit={props.onEditVideo}
       />
     );
   }
@@ -399,9 +395,7 @@ export interface AiArtifactMessageProps {
   onImagePress?: (event: { image: { src: string } }) => void;
   onLinkPress?: (event: { url: string }) => void;
   onSeekSeconds?: (seconds: number) => void;
-  onRegenerateVideo?: (prompt: string) => void;
-  onRestyleVideo?: (video: AiVideoArtifactData) => void;
-  onRefineVideo?: (video: AiVideoArtifactData, instruction: string) => void;
+  onEditVideo?: VideoEditHandler;
   onRedrawImage?: (image: AiImageArtifactData, nextRatio: ImageAspectRatio) => void;
   onImageToVideo?: (image: AiImageArtifactData) => void;
 }
@@ -538,9 +532,7 @@ export function AiArtifactMessage(props: AiArtifactMessageProps) {
                 artifact={() => (seg() as { kind: "artifact"; artifact: AiArtifact }).artifact}
                 onSeekSeconds={props.onSeekSeconds}
                 onImagePress={props.onImagePress}
-                onRegenerateVideo={props.onRegenerateVideo}
-                onRestyleVideo={props.onRestyleVideo}
-                onRefineVideo={props.onRefineVideo}
+                onEditVideo={props.onEditVideo}
                 onRedrawImage={props.onRedrawImage}
                 onImageToVideo={props.onImageToVideo}
               />

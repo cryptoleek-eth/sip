@@ -4,7 +4,7 @@
  * [POS]: 侧栏直达弹窗与设置页共用的订阅及分组管理容器。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { Clipboard, computed, effect, signal, Text, View } from "nsh";
+import { Clipboard, computed, effect, Picker, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { sipApi } from "../api/client";
@@ -17,7 +17,7 @@ import {
   subscribedShows,
   subscribeSmart,
 } from "../store/appStore";
-import { ChevronDown, Plus } from "./Icons";
+import { ChevronDown, FolderOpen, Ico, Plus } from "./Icons";
 import {
   FeedGroups,
   groupDialogOpen,
@@ -28,8 +28,9 @@ import {
 import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
 import { SubscriptionManager } from "./SubscriptionManager";
+import { SettingsLibraryTransferCard } from "./SettingsLibraryTransferCard";
 
-const panel = "gap-3 rounded-xl p-5 border border-border bg-card";
+const panel = "gap-3 rounded-2xl p-5 border border-border bg-card";
 
 function GroupPicker(p: { current: string; select: (name: string) => void }) {
   function choose() {
@@ -42,18 +43,20 @@ function GroupPicker(p: { current: string; select: (name: string) => void }) {
     }));
     void Menu.popup(items);
   }
+  const display = () =>
+    Array.from(p.current).length > 10
+      ? Array.from(p.current).slice(0, 9).join("") + "…"
+      : p.current || "未分组";
   return (
-    <SipButton
-      size="xs"
-      variant="secondary"
-      icon={ChevronDown}
-      label={() =>
-        Array.from(p.current).length > 10
-          ? Array.from(p.current).slice(0, 9).join("") + "…"
-          : p.current || "未分组"
-      }
+    <View
       onPress={choose}
-    />
+      role="button"
+      style={{ cursor: "pointer", height: 26, flexShrink: 0 }}
+      class="flex-row items-center gap-1 rounded-lg border border-border bg-card px-2.5 hover:bg-muted active:opacity-75"
+    >
+      <Text class="text-[11px] font-medium text-foreground">{display()}</Text>
+      <Ico icon={ChevronDown} size={11} class="text-muted-foreground" />
+    </View>
   );
 }
 
@@ -153,10 +156,13 @@ export function SettingsFeedsSection() {
     }
   }
 
+  const opmlCopied = signal(false);
   async function handleExportOpml() {
     try {
       const { xml } = await sipApi.exportOpml();
       await Clipboard.write({ text: xml });
+      opmlCopied.set(true);
+      setTimeout(() => opmlCopied.set(false), 2000);
       notify("已复制 OPML");
     } catch (e) {
       notify(`导出失败：${String(e)}`, "error");
@@ -196,7 +202,7 @@ export function SettingsFeedsSection() {
           <Text class={groupTitle}>添加 RSS</Text>
           <View class="flex-row items-center gap-2">
             <SipButton size="xs" variant="ghost" label="导入 OPML" onPress={() => opmlOpen.set(true)} />
-            <SipButton size="xs" variant="ghost" label="复制 OPML" onPress={handleExportOpml} />
+            <SipButton size="xs" variant="ghost" label="复制 OPML" done={opmlCopied} doneLabel="已复制" onPress={handleExportOpml} />
           </View>
         </View>
         <View class="flex-row items-center gap-2">
@@ -213,12 +219,34 @@ export function SettingsFeedsSection() {
             variant="primary"
             icon={Plus}
             label="添加"
+            loadingLabel="添加中…"
             onPress={handleAddFeed}
             loading={addingFeed}
             disabled={() => !newFeedUrl().trim()}
           />
         </View>
         <If when={opmlOpen()}>
+          <View class="flex-row items-center justify-between gap-2">
+            <SipButton
+              size="xs"
+              variant="secondary"
+              icon={FolderOpen}
+              label="选择 OPML 文件…"
+              loading={importingOpml}
+              onPress={async () => {
+                const picked = await Picker.pickFiles({
+                  multiple: false,
+                  maxSize: 10 * 1024 * 1024,
+                  filters: [{ name: "OPML 订阅文件", extensions: ["opml", "xml"] }],
+                }).catch(() => []);
+                const first = picked[0];
+                if (!first || first.status !== "read" || !first.file) return;
+                opmlXml.set(await first.file.text());
+                await handleImportOpml();
+              }}
+            />
+            <Text class="text-[11px] text-muted-foreground">或直接粘贴 OPML 内容</Text>
+          </View>
           <Input
             class={inputClass}
             multiline
@@ -239,6 +267,8 @@ export function SettingsFeedsSection() {
           </View>
         </If>
       </View>
+
+      <SettingsLibraryTransferCard />
     </View>
   );
 }

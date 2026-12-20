@@ -1,3 +1,8 @@
+//! [INPUT]: depends on crate::model::{Segment, WordTiming}, crate::net, crate::vad, crate::wordalign, and local whisper/CrispASR binaries
+//! [OUTPUT]: provides local ASR model catalog, download/install helpers, audio decoding, whisper worker, and CrispASR streaming transcription
+//! [POS]: local speech-recognition engine inside subcast-core; called by ops.rs and shadow.rs
+//! [PROTOCOL]: Update this header on change, then check GEMINI.md
+//!
 //! Local transcription with whisper.cpp. The recogniser runs in a child process (this same executable started
 //! with `--asr-worker`) so a crash in native code never takes the app down. Audio stays on this computer and is
 //! deleted when the job ends; only the text is kept.
@@ -47,7 +52,7 @@ pub struct ModelInfo {
 pub fn models_dir(data: &Path) -> PathBuf { data.join("models") }
 
 pub fn list_models(data: &Path) -> Vec<ModelInfo> {
-    adopt_found(data);
+    spawn_adopt_found(data);
     let dir = models_dir(data);
     let mut out: Vec<ModelInfo> = MODELS.iter().map(|m| {
         let path = dir.join(m.file);
@@ -196,14 +201,26 @@ pub fn elsewhere() -> Vec<Elsewhere> { SEEN_ELSEWHERE.lock().clone() }
 pub fn rescan() { *SCANNED.lock() = None; }
 static SCANNED: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
 
-fn adopt_found(data: &Path) {
-    let last_scan = &SCANNED;
-
+fn spawn_adopt_found(data: &Path) {
     {
-        let mut last = last_scan.lock();
-        if last.is_some_and(|t| t.elapsed().as_secs() < 60) { return; }
+        let mut last = SCANNED.lock();
+        if last.is_some_and(|t| t.elapsed().as_secs() < 60) {
+            return;
+        }
         *last = Some(std::time::Instant::now());
     }
+    let data = data.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("subcast-asr-scan".into())
+        .spawn(move || {
+            if !data.exists() {
+                return;
+            }
+            adopt_found_inner(&data);
+        });
+}
+
+fn adopt_found_inner(data: &Path) {
     let dir = models_dir(data);
     let _ = std::fs::create_dir_all(&dir);
     let own = dir.canonicalize().unwrap_or(dir.clone());
@@ -1902,6 +1919,13 @@ async fn run_crispasr_one(bin: &Path, model: &Path, wav: &Path, offset: f64, sam
     Ok(segs)
 }
 
+/// 判断 CrispASR 的标准错误输出行是否表明 Silero VAD 未检测到人声。
+fn is_crispasr_no_speech_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("no speech detected")
+        || lower.contains("final speech segments after filtering: 0")
+}
+
 /// One CrispASR run over a WAV: its JSON output (full JSON, with word times, when `aligner` is given).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn crispasr_json(bin: &Path, model: &Path, wav: &Path, language: &str, ctx: &AsrContext, aligner: Option<&Path>, cancel: &AtomicBool, on_progress: &mut impl FnMut(f64)) -> Result<serde_json::Value> {
@@ -1928,12 +1952,14 @@ pub(crate) async fn crispasr_json(bin: &Path, model: &Path, wav: &Path, language
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     static RE_PROG: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| regex::Regex::new(r"progress\s*=\s*(\d+)%").unwrap());
     let mut tail: Vec<String> = Vec::new();
+    let mut no_speech = false;
     loop {
         // Checked every turn: with output arriving faster than the 300 ms tick, the tick branch would never run.
         if cancel.load(Ordering::Relaxed) { let _ = child.kill().await; return Err(anyhow!("已取消")); }
         tokio::select! {
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
+                if is_crispasr_no_speech_line(&line) { no_speech = true; }
                 if let Some(c) = RE_PROG.captures(&line) { on_progress(c[1].parse::<f64>().unwrap_or(0.0) / 100.0); }
                 else if !line.starts_with("ggml_") { tail.push(line); if tail.len() > 6 { tail.remove(0); } }
             }
@@ -1944,6 +1970,11 @@ pub(crate) async fn crispasr_json(bin: &Path, model: &Path, wav: &Path, language
     }
     let status = child.wait().await?;
     let json_path = out.with_extension("json");
+    // Silero VAD 判定该片段无人声时，CrispASR 会以退出码 0 结束且不生成 JSON；
+    // 返回空转录结果，避免单个纯音乐/静音片段中断整段识别，全片无人声时由上层统一提示。
+    if status.success() && !json_path.is_file() && no_speech {
+        return Ok(serde_json::json!({ "transcription": [] }));
+    }
     if !status.success() || !json_path.is_file() {
         return Err(anyhow!("Qwen3-ASR 识别失败：{}", tail.last().cloned().unwrap_or_default()));
     }
@@ -2873,7 +2904,21 @@ mod ytdlp_version_tests {
 
 #[cfg(test)]
 mod crisp_stream_tests {
-    use super::crisp_stream_chunks;
+    use super::{crisp_stream_chunks, is_crispasr_no_speech_line};
+
+    #[test]
+    fn detects_crispasr_no_speech_warnings() {
+        assert!(is_crispasr_no_speech_line(
+            "crispasr: warning: no speech detected in '/tmp/crisp-chunk-0.wav'"
+        ));
+        assert!(is_crispasr_no_speech_line(
+            "whisper_vad_segments_from_probs: Final speech segments after filtering: 0"
+        ));
+        assert!(!is_crispasr_no_speech_line(
+            "whisper_vad_segments_from_probs: Final speech segments after filtering: 3"
+        ));
+        assert!(!is_crispasr_no_speech_line("error: failed to load model"));
+    }
 
     #[test]
     fn crisp_stream_chunks_ramps_up_and_covers_long_audio() {

@@ -160,19 +160,29 @@ export function ReadingType(p: {
           <View
             onPress={() => void p.onType({ fontSize: Math.max(14, p.type().fontSize - 1) })}
             role="button"
-            style={{ cursor: "pointer" }}
-            class="rounded-md border border-border px-2.5 py-0.5 items-center justify-center"
+            style={{ cursor: p.type().fontSize <= 14 ? "not-allowed" : "pointer" }}
+            class={
+              p.type().fontSize <= 14
+                ? "rounded-md border border-border px-2.5 py-0.5 items-center justify-center opacity-40"
+                : "rounded-md border border-border px-2.5 py-0.5 items-center justify-center hover:bg-accent active:opacity-75"
+            }
           >
-            <Text class="text-[12px] text-foreground">A-</Text>
+            <Text class="text-[12px] font-medium text-foreground">A-</Text>
           </View>
-          <Text class="text-[12px] font-mono text-foreground">{p.type().fontSize}px</Text>
+          <Text class="text-[12px] font-mono text-foreground" style={{ fontVariant: ["tabular-nums"] }}>
+            {p.type().fontSize}px
+          </Text>
           <View
             onPress={() => void p.onType({ fontSize: Math.min(26, p.type().fontSize + 1) })}
             role="button"
-            style={{ cursor: "pointer" }}
-            class="rounded-md border border-border px-2.5 py-0.5 items-center justify-center"
+            style={{ cursor: p.type().fontSize >= 26 ? "not-allowed" : "pointer" }}
+            class={
+              p.type().fontSize >= 26
+                ? "rounded-md border border-border px-2.5 py-0.5 items-center justify-center opacity-40"
+                : "rounded-md border border-border px-2.5 py-0.5 items-center justify-center hover:bg-accent active:opacity-75"
+            }
           >
-            <Text class="text-[12px] text-foreground">A+</Text>
+            <Text class="text-[12px] font-medium text-foreground">A+</Text>
           </View>
         </View>
       </View>
@@ -191,13 +201,22 @@ export function ReadingType(p: {
               <View
                 onPress={() => void p.onType({ lineHeight: lh().v })}
                 role="button"
+                style={{ cursor: "pointer" }}
                 class={
                   Math.abs(p.type().lineHeight - lh().v) < 0.05
-                    ? "rounded-md border border-transparent bg-background px-2.5 py-0.5 items-center justify-center"
-                    : "rounded-md border border-transparent px-2.5 py-0.5 items-center justify-center"
+                    ? "rounded-md bg-background shadow-xs px-2.5 py-0.5 items-center justify-center"
+                    : "rounded-md px-2.5 py-0.5 items-center justify-center hover:bg-background/50 active:opacity-75"
                 }
               >
-                <Text class="text-[11px] text-foreground">{lh().label}</Text>
+                <Text
+                  class={
+                    Math.abs(p.type().lineHeight - lh().v) < 0.05
+                      ? "text-[11px] font-medium text-foreground"
+                      : "text-[11px] font-medium text-muted-foreground"
+                  }
+                >
+                  {lh().label}
+                </Text>
               </View>
             )}
           </Each>
